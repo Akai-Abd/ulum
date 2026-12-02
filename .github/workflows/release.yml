@@ -36,9 +36,37 @@ jobs:
         run: |
           ./scripts/build_deb.sh
 
+      - name: Generate Release Notes & SHA256
+        run: |
+          python3 - << 'EOF'
+          import glob, hashlib, pathlib, re
+          tag = "${{ github.ref_name }}".lstrip("v")
+          deb_path = sorted(glob.glob(f"dist/ulum_{tag}_*.deb") or glob.glob("dist/*.deb"))[0]
+          deb_name = pathlib.Path(deb_path).name
+          sha256 = hashlib.sha256(pathlib.Path(deb_path).read_bytes()).hexdigest()
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog)
+          notes = m.group(1).strip() if m else f"Release v{tag}"
+          body = (
+              f"{notes}\n\n---\n\n"
+              f"### 📦 Installation & Upgrade\n"
+              f"- **In-App**: Open ULUM → **Settings** → **Check GitHub Releases** → **Upgrade Application**\n"
+              f"- **CLI**: `ulum self-update`\n"
+              f"- **Manual**: `sudo dpkg -i {deb_name}`\n\n"
+              f"### 🔐 Cryptographic Verification\n"
+              f"- **Asset**: `{deb_name}`\n"
+              f"- **SHA256**: `{sha256}`\n"
+          )
+          pathlib.Path("dist/release_notes.md").write_text(body, encoding="utf-8")
+          EOF
+
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.deb
+          name: ULUM ${{ github.ref_name }}
+          body_path: dist/release_notes.md
+          files: dist/ulum_*_all.deb
+          draft: false
+          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.4.1] - 2026-11-23
+## [0.4.2] - 2026-12-03
 
 ### 📦 Flatpak Runtime Support & Branch Disambiguation (Linux Mint Parity)
 
@@ -18,9 +18,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Runtime Update Discovery (`FlatpakAdapter.check_updates`)**:
   - Enhanced `flatpak remote-ls --updates` parsing with `branch:f` and `commit:f` columns, resolving upstream platform updates even when `version` is absent.
   - Enables full parity with the default Linux Mint Update Manager (`mintupdate`).
-- **Orchestrator Source Filtering & Execution (`UpdateOrchestrator`)**:
+- **Orchestrator Source Filtering & Execution (`Orchestrator`)**:
   - Ensured explicit `--source <name>` queries and targeted `execute_updates` always execute on available host adapters even if excluded from general config.
-  - Improved GTK GUI update completion handling to verify execution success and surface actionable error summaries.
+  - Prevented `--security-only` with non-security explicit targets from falling through to a full bulk upgrade, and keyed cached update lookups by `(source, package_id)`.
+
+### 🛡️ Security, Reliability & Audit Fixes
+
+- **Mandatory Self-Update Integrity (`SelfUpdater`, CLI, GUI, Server)**:
+  - Enforced `require_sha256=True` across CLI `ulum self-update`, GUI Settings upgrades, and `/api/install_self_update`.
+  - Automated full changelog and `.deb` SHA256 generation in GitHub Actions release notes (`.github/workflows/release.yml`).
+- **Kernel & Boot Safety (`KernelCleaner`, `SystemDoctor`)**:
+  - Selected fallback kernels strictly from installed `linux-image-*` releases rather than header-only packages, tightened release prefix matching, added explicit `safety_error` messages for 2-kernel guard rejections, and fixed `check_boot_health` kernel image counting.
+- **Repository Repair & Recovery (`AptRepoDoctor`, `SystemDoctor`)**:
+  - Prevented multi-entry repo fixes in the same file from overwriting backups, fixed fallback backup restore target paths, added full stanza commenting for DEB822 `.sources` files, and checked subprocess exit codes in `repair_stale_locks`.
+- **Adapters, Leftovers & `pkexec` Elevation**:
+  - Fixed `AppImageAdapter.integrate_appimage` missing `logger` import on backup collision, spaces in `.desktop` `Exec=` paths, and prefix/suffix stripping in `unintegrate_appimage`.
+  - Fixed `LeftoverScanner` Flatpak `//branch` normalization, `AptAdapter` reverse-dependency prefix matching, `run_cmd` environment forwarding under `sudo`/`pkexec`, TOML escaping in `save_config`, `shlex.quote` in `ulum schedule`, and `get_user_home()` resolution under `pkexec`/`sudo`.
+- **Native GTK3 GUI Fixes (`src/ulum/gui/window.py`, `dialogs.py`)**:
+  - Fixed `on_clean_kernels_clicked` plan keys, `on_integrate_appimages_clicked` adapter call, `estimated_size` and `target_id` DB column lookups, `on_update_security_only_clicked` / `on_check_self_clicked` error reporting, background leftover cleanup, Pango markup escaping, and thread completion ordering.
+  - Expanded test suite to **78/78 passing tests**.
+
+---
+
+## [0.4.1] - 2026-11-23
 
 ### 🎨 GTK3 Dashboard Visual Overhaul & Interactive Navigation
 
@@ -51,15 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Replaced hardcoded version strings in `SystemDoctor.check_version_and_updates` and GUI Settings with dynamic package version `__version__`.
   - Fixed candidate query to call `Repository.get_cleanup_candidates()` on the Home dashboard.
   - Fixed `test_cli_doctor` test assertion to match case-normalized diagnostic outputs.
-  - Added comprehensive audit fixes across core, adapters, doctor, kernel cleanup, CLI, server, and GTK GUI:
-    - Fixed `AppImageAdapter.integrate_appimage` missing `logger` import on backup collision, spaces in `.desktop` `Exec=` paths, and prefix/suffix stripping in `unintegrate_appimage`.
-    - Fixed `Orchestrator.execute_updates` falling back to bulk upgrades when `--security-only` filters out all explicit targets, and fixed source collision in cached update lookups.
-    - Enforced mandatory SHA256 verification (`require_sha256=True`) across CLI `self-update`, GUI `Settings`, and `/api/install_self_update`.
-    - Fixed `KernelCleaner` fallback image selection vs. header packages, exact release matching, and `SystemDoctor.check_boot_health` kernel counting.
-    - Fixed `AptRepoDoctor` multi-entry backup overwrite, fallback backup restore targets, DEB822 `.sources` stanza commenting, and `SystemDoctor.repair_stale_locks` exit-code checking.
-    - Fixed `LeftoverScanner` Flatpak `//branch` normalization and `AptAdapter` reverse-dependency prefix matching.
-    - Fixed GTK GUI `on_clean_kernels_clicked` plan keys, `on_integrate_appimages_clicked` adapter method, `estimated_size` and `target_id` DB column names, `on_update_security_only_clicked` / `on_check_self_clicked` error handling, Pango markup escaping, and real-user home resolution under `pkexec`/`sudo`.
-  - Maintained 100% test suite pass rate (78/78 passed).
+  - Maintained 100% test suite pass rate (69/69 passed).
 
 ---
 

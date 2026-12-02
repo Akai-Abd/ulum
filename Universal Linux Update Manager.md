@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.4.1  
-**Status:** Complete (v0.4.1 Implemented, Audited & Verified)  
+**Document version:** 0.4.2  
+**Status:** Complete (v0.4.2 Implemented, Audited & Verified with Flatpak Runtime Support)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
