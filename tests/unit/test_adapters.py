@@ -178,3 +178,22 @@ def test_appimage_removal_without_cached_location(tmp_path, monkeypatch):
     res = adapter.execute_native_removal(plan)
     assert res.success is True
     assert not fake_app.exists()
+
+
+def test_apt_rdepends_does_not_drop_prefix_matched_packages(monkeypatch):
+    adapter = AptAdapter()
+    target = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0")
+
+    def mock_run_cmd(cmd, **kwargs):
+        stdout = "curl\nReverse Depends:\n  curl-loader\n  |git\n"
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+    import ulum.adapters.apt as apt_module
+    monkeypatch.setattr(apt_module, "run_cmd", mock_run_cmd)
+
+    plan = adapter.build_removal_plan(target, complete=False)
+    assert not plan.is_safe
+    assert any("curl-loader" in w for w in plan.safety_warnings)
+    deps = adapter.get_dependencies("curl")
+    assert "curl-loader" in deps["rdepends"]
+    assert "git" in deps["rdepends"]

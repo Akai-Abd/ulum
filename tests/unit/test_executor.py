@@ -196,3 +196,52 @@ def test_orchestrator_check_updates_cached(temp_db, monkeypatch):
     assert len(res2["updates"]) == 1
     assert res2["updates"][0].application.package_id == "curl"
 
+
+def test_orchestrator_security_only_with_non_security_target_does_not_bulk_update(temp_db, monkeypatch):
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"]))
+
+    sec_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    feat_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "vim", "vim", "2.0")
+    repo.save_updates([
+        UpdateRecord(sec_app, "1.1", urgency="Security"),
+        UpdateRecord(feat_app, "2.1", urgency="Unknown"),
+    ])
+
+    bulk_called = []
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(
+        orc.adapters["apt"],
+        "execute_update",
+        lambda targets=None: bulk_called.append(targets) or ExecutionResult(success=True, exit_code=0),
+    )
+
+    results = orc.execute_updates(targets=["apt:vim"], security_only=True, dry_run=False)
+    assert results == []
+    assert bulk_called == []
+
+
+def test_orchestrator_cached_updates_preserve_source_identity(temp_db):
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+    import datetime
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig())
+    apt_vlc = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "vlc", "vlc (apt)", "3.0")
+    snap_vlc = ApplicationRecord(SourceType.SNAP, ScopeType.SYSTEM, "vlc", "vlc (snap)", "3.1")
+    repo.save_applications([apt_vlc, snap_vlc])
+    repo.save_updates([UpdateRecord(snap_vlc, "3.2")])
+    repo.set_setting("last_check_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+    detailed = orc.check_updates_detailed(refresh=False)
+    assert detailed["is_cached"] is True
+    assert len(detailed["updates"]) == 1
+    assert detailed["updates"][0].application.source == SourceType.SNAP
+    assert detailed["updates"][0].application.display_name == "vlc (snap)"
+

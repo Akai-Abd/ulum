@@ -78,3 +78,24 @@ def test_leftover_scanner_protects_desktop_and_substring_apps(temp_db, tmp_path,
 
     assert len(candidates) == 1
     assert candidates[0].path == config_dir / "uninstalled-old-app"
+
+
+def test_leftover_scanner_respects_flatpak_branch_suffix(temp_db, tmp_path, monkeypatch):
+    repo, _ = temp_db
+    fake_home = tmp_path / "home"
+    var_app = fake_home / ".var" / "app"
+    var_app.mkdir(parents=True)
+    (var_app / "org.gnome.Platform").mkdir()
+
+    app = ApplicationRecord(
+        source=SourceType.FLATPAK,
+        source_scope=ScopeType.SYSTEM,
+        package_id="org.gnome.Platform//51",
+        display_name="GNOME Platform",
+        installed_version="51",
+    )
+    repo.save_applications([app])
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    scanner = LeftoverScanner(repo)
+    assert scanner.scan_leftovers() == []

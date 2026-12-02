@@ -4,6 +4,7 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from ulum.core.config import get_user_home
 from ulum.utils.logging import logger
 from ulum.utils.process import command_exists, run_cmd
 
@@ -108,7 +109,7 @@ class AptRepoDoctor:
     @classmethod
     def create_backup(cls, file_path: Path) -> Path:
         """Creates a timestamped backup before modifying any sources list."""
-        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup_path = file_path.parent / f"{file_path.name}.ulum-backup-{ts}"
         try:
             if os.geteuid() == 0 or os.access(file_path.parent, os.W_OK):
@@ -119,15 +120,20 @@ class AptRepoDoctor:
             return backup_path
         except Exception as e:
             logger.warning("Failed to create local backup in sources directory: %s", e)
-            fallback_dir = Path.home() / ".local" / "share" / "ulum" / "backups"
+            fallback_dir = get_user_home() / ".local" / "share" / "ulum" / "backups"
             fallback_dir.mkdir(parents=True, exist_ok=True)
             fallback_backup = fallback_dir / f"{file_path.name}.ulum-backup-{ts}"
             shutil.copy2(file_path, fallback_backup)
             return fallback_backup
 
     @classmethod
-    def disable_broken_entry(cls, entry: Dict[str, Any], dry_run: bool = False) -> Tuple[bool, str]:
-        """Disables the broken entry by commenting out the line after backing up."""
+    def disable_broken_entry(
+        cls,
+        entry: Dict[str, Any],
+        dry_run: bool = False,
+        backup_cache: Optional[Dict[str, str]] = None,
+    ) -> Tuple[bool, str]:
+        """Disables the broken entry by commenting out the line (or DEB822 stanza) after backing up."""
         file_path = Path(entry["file"])
         if not file_path.exists():
             return False, f"File {file_path} does not exist"
@@ -136,8 +142,14 @@ class AptRepoDoctor:
             return True, f"Dry-run: Would disable entry in {file_path}:{entry['line_number']}"
 
         try:
-            # Create safety backup first
-            backup_path = cls.create_backup(file_path)
+            # Create safety backup once per file per fix batch
+            file_key = str(file_path)
+            if backup_cache is not None and file_key in backup_cache:
+                backup_path = Path(backup_cache[file_key])
+            else:
+                backup_path = cls.create_backup(file_path)
+                if backup_cache is not None:
+                    backup_cache[file_key] = str(backup_path)
             entry["backup_path"] = str(backup_path)
 
             content = file_path.read_text(encoding="utf-8")
@@ -147,7 +159,20 @@ class AptRepoDoctor:
             if 0 <= target_line_idx < len(lines):
                 orig_line = lines[target_line_idx]
                 if not orig_line.strip().startswith("#"):
-                    lines[target_line_idx] = f"# DISABLED BY ULUM ({entry.get('reason', 'broken')}): {orig_line}"
+                    reason = entry.get("reason", "broken")
+                    if entry.get("file_type") == "sources" or file_path.suffix == ".sources":
+                        # Comment out entire DEB822 stanza to avoid leaving malformed apt stanzas
+                        start = target_line_idx
+                        while start > 0 and lines[start - 1].strip():
+                            start -= 1
+                        end = target_line_idx
+                        while end + 1 < len(lines) and lines[end + 1].strip():
+                            end += 1
+                        for idx in range(start, end + 1):
+                            if lines[idx].strip() and not lines[idx].strip().startswith("#"):
+                                lines[idx] = f"# DISABLED BY ULUM ({reason}): {lines[idx]}"
+                    else:
+                        lines[target_line_idx] = f"# DISABLED BY ULUM ({reason}): {orig_line}"
                     new_content = "\n".join(lines) + "\n"
                     # Write with root permissions if needed
                     if os.geteuid() == 0 or os.access(file_path, os.W_OK):
@@ -167,7 +192,8 @@ class AptRepoDoctor:
     @classmethod
     def restore_all_backups(cls) -> Dict[str, Any]:
         """Restores repository files from their most recent .ulum-backup-* files."""
-        search_dirs = [cls.SOURCES_DIR, cls.PRIMARY_SOURCES.parent, Path.home() / ".local" / "share" / "ulum" / "backups"]
+        fallback_dir = get_user_home() / ".local" / "share" / "ulum" / "backups"
+        search_dirs = [cls.SOURCES_DIR, cls.PRIMARY_SOURCES.parent, fallback_dir]
         restored = []
         errors = []
 
@@ -179,9 +205,10 @@ class AptRepoDoctor:
             for bfile in backup_files:
                 # Derive original target name: foo.list.ulum-backup-timestamp -> foo.list
                 orig_name = re.sub(r"\.ulum-backup-.*$", "", bfile.name)
-                target_file = sdir / orig_name
-                if not target_file.exists() and sdir == cls.SOURCES_DIR:
-                    pass
+                if sdir == fallback_dir:
+                    target_file = cls.PRIMARY_SOURCES if orig_name == cls.PRIMARY_SOURCES.name else (cls.SOURCES_DIR / orig_name)
+                else:
+                    target_file = sdir / orig_name
                 if str(target_file) in seen_targets:
                     continue  # already restored from newer backup
 
@@ -209,9 +236,10 @@ class AptRepoDoctor:
         entries, _ = cls.check_broken_sources(allow_list=allow_list)
         disabled = []
         errors = []
+        backup_cache: Dict[str, str] = {}
 
         for entry in entries:
-            ok, msg = cls.disable_broken_entry(entry, dry_run=dry_run)
+            ok, msg = cls.disable_broken_entry(entry, dry_run=dry_run, backup_cache=backup_cache)
             if ok:
                 disabled.append(entry)
             else:

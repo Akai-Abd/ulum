@@ -51,7 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Replaced hardcoded version strings in `SystemDoctor.check_version_and_updates` and GUI Settings with dynamic package version `__version__`.
   - Fixed candidate query to call `Repository.get_cleanup_candidates()` on the Home dashboard.
   - Fixed `test_cli_doctor` test assertion to match case-normalized diagnostic outputs.
-  - Maintained 100% test suite pass rate (69/69 passed).
+  - Added comprehensive audit fixes across core, adapters, doctor, kernel cleanup, CLI, server, and GTK GUI:
+    - Fixed `AppImageAdapter.integrate_appimage` missing `logger` import on backup collision, spaces in `.desktop` `Exec=` paths, and prefix/suffix stripping in `unintegrate_appimage`.
+    - Fixed `Orchestrator.execute_updates` falling back to bulk upgrades when `--security-only` filters out all explicit targets, and fixed source collision in cached update lookups.
+    - Enforced mandatory SHA256 verification (`require_sha256=True`) across CLI `self-update`, GUI `Settings`, and `/api/install_self_update`.
+    - Fixed `KernelCleaner` fallback image selection vs. header packages, exact release matching, and `SystemDoctor.check_boot_health` kernel counting.
+    - Fixed `AptRepoDoctor` multi-entry backup overwrite, fallback backup restore targets, DEB822 `.sources` stanza commenting, and `SystemDoctor.repair_stale_locks` exit-code checking.
+    - Fixed `LeftoverScanner` Flatpak `//branch` normalization and `AptAdapter` reverse-dependency prefix matching.
+    - Fixed GTK GUI `on_clean_kernels_clicked` plan keys, `on_integrate_appimages_clicked` adapter method, `estimated_size` and `target_id` DB column names, `on_update_security_only_clicked` / `on_check_self_clicked` error handling, Pango markup escaping, and real-user home resolution under `pkexec`/`sudo`.
+  - Maintained 100% test suite pass rate (78/78 passed).
 
 ---
 

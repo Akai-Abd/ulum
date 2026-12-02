@@ -1,27 +1,36 @@
+import json
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
 
-def get_config_dir() -> Path:
+
+def get_user_home() -> Path:
+    """Resolve the invoking desktop user's home directory even under pkexec or sudo."""
     pkexec_uid = os.environ.get("PKEXEC_UID")
     real_user = os.environ.get("SUDO_USER")
     if pkexec_uid:
         try:
             import pwd
-            base = Path(pwd.getpwuid(int(pkexec_uid)).pw_dir) / ".config"
+            return Path(pwd.getpwuid(int(pkexec_uid)).pw_dir)
         except Exception:
-            base = Path.home() / ".config"
+            pass
     elif real_user:
         try:
             import pwd
-            base = Path(pwd.getpwnam(real_user).pw_dir) / ".config"
+            return Path(pwd.getpwnam(real_user).pw_dir)
         except Exception:
-            base = Path.home() / ".config"
+            pass
+    return Path.home()
+
+
+def get_config_dir() -> Path:
+    if os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_USER"):
+        base = get_user_home() / ".config"
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else Path.home() / ".config"
+        base = Path(xdg) if xdg else get_user_home() / ".config"
     return base / "ulum"
 
 @dataclass
@@ -51,13 +60,13 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
 def save_config(config: UlumConfig, config_path: Path | None = None) -> None:
     path = config_path or (get_config_dir() / "config.toml")
     path.parent.mkdir(parents=True, exist_ok=True)
-    adapters_str = ", ".join(f'"{a}"' for a in config.enabled_adapters)
-    excluded_str = ", ".join(f'"{p}"' for p in config.excluded_packages)
+    adapters_str = ", ".join(json.dumps(str(a)) for a in config.enabled_adapters)
+    excluded_str = ", ".join(json.dumps(str(p)) for p in config.excluded_packages)
     content = f"""# ULUM Configuration
 enabled_adapters = [{adapters_str}]
 excluded_packages = [{excluded_str}]
 require_confirmation = {str(config.require_confirmation).lower()}
-log_level = "{config.log_level}"
+log_level = {json.dumps(str(config.log_level))}
 """
     tmp_path = path.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:

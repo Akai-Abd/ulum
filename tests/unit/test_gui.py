@@ -33,9 +33,23 @@ def test_gui_window_initialization():
 
 
 def test_health_score_calculation(temp_db):
+    from ulum.core.models import CleanupCandidate, ConfidenceLevel
     repo, _ = temp_db
     res = calculate_health_score(repo)
     assert "score" in res
     assert "status" in res
     assert "deductions" in res
     assert 0 <= res["score"] <= 100
+
+    # Verified leftover > 1 GB must deduct 5 points using 'estimated_size' column
+    big = CleanupCandidate(
+        path="/tmp/fake_big_leftover",
+        candidate_type="cache",
+        evidence="test",
+        confidence=ConfidenceLevel.VERIFIED,
+        estimated_size_bytes=2 * 1024 * 1024 * 1024,
+    )
+    repo.save_cleanup_candidates([big], source="system", package_id="<residual>")
+    res_big = calculate_health_score(repo)
+    assert res_big["score"] == 95
+    assert any("1 GB" in d["factor"] for d in res_big["deductions"])

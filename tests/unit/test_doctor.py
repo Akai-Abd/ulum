@@ -115,3 +115,14 @@ def test_cli_doctor_human():
     assert "1. Distribution & Kernel:" in result.stdout
     assert "2. Package Managers:" in result.stdout
     assert "4. /boot Partition & Kernel Health:" in result.stdout
+
+
+def test_doctor_repair_stale_locks_reports_command_failure():
+    import subprocess
+    with patch.object(SystemDoctor, "get_holding_pids", return_value=[]), \
+         patch("ulum.doctor.health.command_exists", return_value=True), \
+         patch("ulum.doctor.health.run_cmd", return_value=subprocess.CompletedProcess(["dpkg"], 1, "", "dpkg error")):
+        res = SystemDoctor.repair_stale_locks()
+        assert res["dpkg_configured"] is False
+        assert res["apt_fixed"] is False
+        assert res["success"] is False

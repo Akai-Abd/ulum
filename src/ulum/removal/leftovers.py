@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 from ulum.adapters.base import BaseAdapter
+from ulum.core.config import get_user_home
 from ulum.core.models import CleanupCandidate, ConfidenceLevel
 from ulum.db.repository import Repository
 from ulum.removal.planner import get_dir_size
@@ -14,19 +15,28 @@ class LeftoverScanner:
 
     def scan_leftovers(self) -> List[CleanupCandidate]:
         installed = self.repo.get_applications()
-        installed_pkg_ids: Set[str] = {app.package_id.lower() for app in installed}
+        installed_pkg_ids: Set[str] = set()
+        for app in installed:
+            pkg_lower = app.package_id.lower()
+            installed_pkg_ids.add(pkg_lower)
+            if "//" in pkg_lower:
+                installed_pkg_ids.add(pkg_lower.split("//", 1)[0])
         if not installed_pkg_ids:
             logger.warning("Application inventory is empty. Run 'ulum scan' before scanning for leftovers.")
             return []
 
         candidates: List[CleanupCandidate] = []
-        home = Path.home()
+        home = get_user_home()
 
         # 1. Check ~/.var/app (Flatpak data)
         flatpak_data = home / ".var" / "app"
         if flatpak_data.exists():
             flatpak_adp = self.adapters.get("flatpak") if self.adapters else None
-            for entry in flatpak_data.iterdir():
+            try:
+                flatpak_entries = list(flatpak_data.iterdir())
+            except (OSError, PermissionError):
+                flatpak_entries = []
+            for entry in flatpak_entries:
                 if entry.is_dir() and entry.name.lower() not in installed_pkg_ids:
                     if flatpak_adp and flatpak_adp.is_available() and flatpak_adp.verify_state(entry.name):
                         continue
@@ -46,7 +56,11 @@ class LeftoverScanner:
         snap_data = home / "snap"
         if snap_data.exists():
             snap_adp = self.adapters.get("snap") if self.adapters else None
-            for entry in snap_data.iterdir():
+            try:
+                snap_entries = list(snap_data.iterdir())
+            except (OSError, PermissionError):
+                snap_entries = []
+            for entry in snap_entries:
                 if entry.is_dir() and entry.name.lower() not in installed_pkg_ids:
                     if snap_adp and snap_adp.is_available() and snap_adp.verify_state(entry.name):
                         continue

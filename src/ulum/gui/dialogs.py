@@ -1,6 +1,6 @@
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 from ulum.cli.display import format_bytes
 from ulum.core.models import RemovalPlan
 
@@ -23,11 +23,13 @@ class RemovalConfirmDialog(Gtk.Dialog):
 
         # Header
         mode_str = "Complete (Purge Config & Data)" if plan.complete else "Standard Uninstall"
+        escaped_id = GLib.markup_escape_text(plan.application.qualified_id)
+        escaped_cmd = GLib.markup_escape_text(" ".join(plan.native_command))
         header = Gtk.Label()
         header.set_markup(
-            f"<big><b>Remove {plan.application.qualified_id}?</b></big>\n"
+            f"<big><b>Remove {escaped_id}?</b></big>\n"
             f"<b>Mode:</b> {mode_str}\n"
-            f"<b>Native Command:</b> <tt>{' '.join(plan.native_command)}</tt>"
+            f"<b>Native Command:</b> <tt>{escaped_cmd}</tt>"
         )
         header.set_xalign(0)
         box.pack_start(header, False, False, 0)

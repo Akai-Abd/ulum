@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 from ulum.adapters.base import BaseAdapter
+from ulum.core.config import get_user_home
 from ulum.core.models import (
     ApplicationRecord,
     CleanupCandidate,
@@ -55,7 +56,7 @@ class FlatpakAdapter(BaseAdapter):
             # shortcut: package_id tags non-stable branches with //branch, upgrade to full ref if multiple architectures co-install
             pkg_id = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
 
-            base_dir = Path("/var/lib/flatpak") if scope == ScopeType.SYSTEM else Path.home() / ".local/share/flatpak"
+            base_dir = Path("/var/lib/flatpak") if scope == ScopeType.SYSTEM else get_user_home() / ".local/share/flatpak"
             loc = base_dir / "app" / app_id
             if not loc.exists() and (base_dir / "runtime" / app_id).exists():
                 loc = base_dir / "runtime" / app_id
@@ -133,7 +134,7 @@ class FlatpakAdapter(BaseAdapter):
         cleanup_items: List[CleanupCandidate] = []
         if complete:
             app_base_id = target.package_id.split("//")[0]
-            var_app_dir = Path.home() / ".var" / "app" / app_base_id
+            var_app_dir = get_user_home() / ".var" / "app" / app_base_id
             if var_app_dir.exists():
                 cleanup_items.append(
                     CleanupCandidate(

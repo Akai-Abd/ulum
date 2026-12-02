@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 from ulum.adapters.base import BaseAdapter
+from ulum.core.config import get_user_home
 from ulum.core.models import (
     ApplicationRecord,
     CleanupCandidate,
@@ -95,7 +96,7 @@ class SnapAdapter(BaseAdapter):
 
         cleanup_items: List[CleanupCandidate] = []
         if complete:
-            snap_user_dir = Path.home() / "snap" / target.package_id
+            snap_user_dir = get_user_home() / "snap" / target.package_id
             if snap_user_dir.exists():
                 cleanup_items.append(
                     CleanupCandidate(

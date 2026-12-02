@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 from ulum.adapters.base import BaseAdapter
+from ulum.core.config import get_user_home
 from ulum.core.models import (
     ApplicationRecord,
     CleanupCandidate,
@@ -162,8 +163,11 @@ class AptAdapter(BaseAdapter):
         # Check reverse dependencies
         rdep_res = run_cmd(["apt-cache", "rdepends", "--installed", target.package_id])
         if rdep_res.returncode == 0:
-            lines = [l.strip() for l in rdep_res.stdout.splitlines() if l.strip() and not l.startswith(target.package_id)]
-            rdeps = [l for l in lines if not l.startswith("<") and not l.endswith(":")]
+            lines = [l.strip().lstrip("|").strip() for l in rdep_res.stdout.splitlines() if l.strip()]
+            rdeps = [
+                l for l in lines
+                if l != target.package_id and not l.startswith("<") and not l.endswith(":")
+            ]
             if rdeps:
                 has_critical_rdeps = True
                 safety_warnings.append(
@@ -172,7 +176,7 @@ class AptAdapter(BaseAdapter):
 
         cleanup_items: List[CleanupCandidate] = []
         if complete:
-            home = Path.home()
+            home = get_user_home()
             user_candidates = [
                 (home / ".config" / target.package_id, "config"),
                 (home / ".cache" / target.package_id, "cache"),
@@ -225,8 +229,8 @@ class AptAdapter(BaseAdapter):
         res_rdep = run_cmd(["apt-cache", "rdepends", "--installed", package_id])
         if res_rdep.returncode == 0:
             for line in res_rdep.stdout.splitlines():
-                line = line.strip()
-                if line and not line.startswith(package_id) and not line.endswith(":"):
+                line = line.strip().lstrip("|").strip()
+                if line and line != package_id and not line.endswith(":"):
                     rdeps.append(line)
 
         return {"depends": deps, "rdepends": rdeps}

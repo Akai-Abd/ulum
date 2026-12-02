@@ -196,7 +196,12 @@ class SystemDoctor:
 
         booted_kernel = KernelCleaner.get_running_kernel()
         kernels = KernelCleaner.list_kernel_packages()
-        kernel_count = len(kernels)
+        installed_images = [
+            k for k in kernels
+            if k.get("package", "").startswith("linux-image-")
+            and "install ok installed" in k.get("status", "")
+        ]
+        kernel_count = len(installed_images) if installed_images else len(kernels)
 
         if free_mb > 0 and free_mb < 100:
             status = "fail"
@@ -527,14 +532,14 @@ class SystemDoctor:
         apt_fixed = False
         if command_exists("dpkg") and command_exists("apt-get"):
             try:
-                run_cmd(["dpkg", "--configure", "-a"], require_root=True)
-                dpkg_configured = True
+                res_dpkg = run_cmd(["dpkg", "--configure", "-a"], require_root=True)
+                dpkg_configured = (res_dpkg.returncode == 0)
             except Exception as e:
                 logger.error("dpkg --configure -a failed: %s", e)
 
             try:
-                run_cmd(["apt-get", "install", "-f", "-y"], require_root=True)
-                apt_fixed = True
+                res_apt = run_cmd(["apt-get", "install", "-f", "-y"], require_root=True)
+                apt_fixed = (res_apt.returncode == 0)
             except Exception as e:
                 logger.error("apt-get install -f failed: %s", e)
 

@@ -38,14 +38,16 @@ def run_cmd(
             os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
         )
 
+        env_prefix = ["env"] + [f"{k}={v}" for k, v in env.items()] if env else []
+
         if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
             prog = shutil.which(full_cmd[0]) or full_cmd[0]
-            full_cmd = ["pkexec", prog] + full_cmd[1:]
+            full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
         elif command_exists("sudo"):
-            full_cmd = ["sudo"] + full_cmd
+            full_cmd = ["sudo"] + env_prefix + full_cmd
         elif command_exists("pkexec"):
             prog = shutil.which(full_cmd[0]) or full_cmd[0]
-            full_cmd = ["pkexec", prog] + full_cmd[1:]
+            full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
         else:
             raise PermissionError("Root privileges required but neither 'sudo' nor 'pkexec' was found.")
 

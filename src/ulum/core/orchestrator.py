@@ -150,10 +150,10 @@ class Orchestrator:
                 if age < CACHE_TTL_SECONDS:
                     cached_data = self.repo.get_updates()
                     cached_updates: List[UpdateRecord] = []
-                    app_map = {a.package_id: a for a in self.repo.get_applications()}
+                    app_map = {(a.source.value, a.package_id): a for a in self.repo.get_applications()}
                     for row in cached_data:
                         src_enum = SourceType(row["source"]) if row["source"] in [s.value for s in SourceType] else SourceType.APT
-                        app = app_map.get(row["package_id"]) or ApplicationRecord(
+                        app = app_map.get((row["source"], row["package_id"])) or ApplicationRecord(
                             source=src_enum,
                             source_scope=ScopeType.SYSTEM,
                             package_id=row["package_id"],
@@ -263,7 +263,23 @@ class Orchestrator:
             if not sec_targets:
                 logger.info("No security updates found.")
                 return []
-            targets = sec_targets if not targets else [t for t in targets if t in sec_targets]
+            if targets:
+                sec_set = set(sec_targets)
+                filtered_targets = []
+                for t in targets:
+                    if ":" in t:
+                        norm = t
+                    else:
+                        app = self.repo.get_application_by_id(t)
+                        norm = f"{app.source.value}:{app.package_id}" if app else f"apt:{t}"
+                    if norm in sec_set:
+                        filtered_targets.append(norm)
+                if not filtered_targets:
+                    logger.info("None of the requested targets are security updates.")
+                    return []
+                targets = filtered_targets
+            else:
+                targets = sec_targets
 
         if targets:
             # Group target package IDs by source

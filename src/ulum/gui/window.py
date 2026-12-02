@@ -13,11 +13,12 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from ulum import __version__
+from ulum.adapters.appimage import AppImageAdapter
 from ulum.cli.display import format_bytes
 from ulum.core.config import load_config
 from ulum.core.orchestrator import Orchestrator
 from ulum.core.system import get_system_info
-from ulum.db.database import get_db_path, init_db
+from ulum.db.database import get_data_dir, get_db_path, init_db
 from ulum.db.repository import Repository
 from ulum.doctor.health import DoctorReport, SystemDoctor
 from ulum.doctor.repos import AptRepoDoctor
@@ -68,7 +69,7 @@ def calculate_health_score(repo: Repository, doctor_report: Optional[DoctorRepor
 
     # 3. Verified cleanup candidates > 1 GB
     cands = repo.get_cleanup_candidates(confidence="verified")
-    total_bytes = sum(c.get("estimated_size_bytes", 0) for c in cands)
+    total_bytes = sum(c.get("estimated_size", 0) for c in cands)
     if total_bytes > 1024 * 1024 * 1024:
         score -= 5
         deductions.append({"factor": f"Verified leftovers exceed 1 GB ({format_bytes(total_bytes)})", "points": -5})
@@ -236,21 +237,20 @@ class MainWindow(Gtk.Window):
         self.spinner.start()
         self.set_sensitive(False)
 
-        def dispatch(callback, *args):
-            callback(*args)
+        def finish_and_dispatch(res, err):
+            self._task_finished()
+            if on_complete:
+                on_complete(res, err)
             return False
 
         def worker():
+            res = None
+            err = None
             try:
                 res = task_func()
-                if on_complete:
-                    GLib.idle_add(dispatch, on_complete, res, None)
             except Exception as e:
                 err = e
-                if on_complete:
-                    GLib.idle_add(dispatch, on_complete, None, err)
-            finally:
-                GLib.idle_add(dispatch, self._task_finished)
+            GLib.idle_add(finish_and_dispatch, res, err)
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
@@ -423,7 +423,7 @@ class MainWindow(Gtk.Window):
         sec = sum(1 for u in updates if u.get("urgency") == "Security")
         crit = sum(1 for u in updates if u.get("urgency") == "Critical")
         feat = sum(1 for u in updates if u.get("urgency") == "Feature")
-        unk = sum(1 for u in updates if u.get("urgency") == "Unknown")
+        unk = sum(1 for u in updates if u.get("urgency") not in ("Security", "Critical", "Feature"))
 
         if hasattr(self, "btn_pill_sec"):
             self.btn_pill_sec.set_label(f"🛡️ {sec} Security")
@@ -445,8 +445,10 @@ class MainWindow(Gtk.Window):
                 if ctx.has_class("suggested-action"):
                     ctx.remove_class("suggested-action")
 
+        checks_by_name = {c.name: c for c in doctor_rep.checks}
+
         # /boot status & progress bar
-        boot_res = SystemDoctor.check_boot_health()
+        boot_res = checks_by_name.get("boot_health") or SystemDoctor.check_boot_health()
         free_mb = boot_res.details.get("free_mb", 0.0)
         total_mb = boot_res.details.get("total_mb", 0.0)
         k_count = boot_res.details.get("installed_kernels_count", 0)
@@ -476,7 +478,7 @@ class MainWindow(Gtk.Window):
                     ctx.remove_class("destructive-action")
 
         # Repo status
-        repo_res = SystemDoctor.check_repositories()
+        repo_res = checks_by_name.get("repositories") or SystemDoctor.check_repositories()
         act_cnt = repo_res.details.get("active_entries_count", 0)
         dis_cnt = repo_res.details.get("disabled_by_ulum", 0)
         self.lbl_repo_status.set_markup(
@@ -485,8 +487,8 @@ class MainWindow(Gtk.Window):
         )
 
         # Leftovers status
-        leftovers = self.repo.get_cleanup_candidates()
-        left_bytes = sum(c.get("estimated_size_bytes", 0) for c in leftovers)
+        leftovers = self.repo.get_cleanup_candidates(confidence="verified")
+        left_bytes = sum(c.get("estimated_size", 0) for c in leftovers)
         self.lbl_leftover_status.set_markup(
             f"<b>Verified Leftovers:</b> {format_bytes(left_bytes)} ({len(leftovers)} candidates)\n"
             f"<small>Ready for safe removal</small>"
@@ -499,7 +501,7 @@ class MainWindow(Gtk.Window):
             for op in ops:
                 ts = str(op.get("started_at", ""))[:19]
                 st = GLib.markup_escape_text(str(op.get("status", "unknown")))
-                target_str = GLib.markup_escape_text(str(op.get("target") or "all"))
+                target_str = GLib.markup_escape_text(str(op.get("target_id") or "all"))
                 op_type = GLib.markup_escape_text(str(op.get("operation_type", "op")).upper())
                 op_lines.append(f"• <b>{op_type}</b>: {target_str} — {st} ({ts})")
             self.lbl_recent_ops.set_markup("\n".join(op_lines))
@@ -615,6 +617,14 @@ class MainWindow(Gtk.Window):
         def done(results, error):
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
+            elif not results or not all(r[1].success for r in results):
+                failed = [r for r in (results or []) if not r[1].success]
+                err_msg = "\n".join(
+                    f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
+                    for r in failed
+                )
+                self.reload_updates_data()
+                show_error_dialog(self, "Update Failed", err_msg or "No security updates were applied.")
             else:
                 self.reload_updates_data()
                 show_info_dialog(self, "Security Update Complete", f"Successfully processed {len(sec_targets)} security updates.")
@@ -635,8 +645,13 @@ class MainWindow(Gtk.Window):
         def done(results, error):
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
-            elif not results or not any(r[1].success for r in results):
-                err_msg = "\n".join(r[1].error_summary or r[1].stderr or "Update command failed" for r in (results or []))
+            elif not results or not all(r[1].success for r in results):
+                failed = [r for r in (results or []) if not r[1].success]
+                err_msg = "\n".join(
+                    r[1].error_summary or r[1].stderr or "Update command failed"
+                    for r in failed
+                )
+                self.reload_updates_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
             else:
                 self.reload_updates_data()
@@ -655,8 +670,13 @@ class MainWindow(Gtk.Window):
         def done(results, error):
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
-            elif not results or not any(r[1].success for r in results):
-                err_msg = "\n".join(r[1].error_summary or r[1].stderr or "Update failed" for r in (results or []))
+            elif not results or not all(r[1].success for r in results):
+                failed = [r for r in (results or []) if not r[1].success]
+                err_msg = "\n".join(
+                    f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update failed'}"
+                    for r in failed
+                )
+                self.reload_updates_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No updates were processed.")
             else:
                 self.reload_updates_data()
@@ -830,21 +850,24 @@ class MainWindow(Gtk.Window):
         show_info_dialog(self, f"Dependencies for {qualified_id}", "\n".join(msg_lines) if msg_lines else "None reported.")
 
     def on_integrate_appimages_clicked(self):
-        appimage_adapter = self.orchestrator.adapters.get("appimage")
-        if not appimage_adapter:
-            show_info_dialog(self, "Not Available", "AppImage adapter not found.")
-            return
-
         def task():
-            return appimage_adapter.integrate_all()
+            return AppImageAdapter.integrate_all_unintegrated()
 
         def done(res, error):
             if error:
                 show_error_dialog(self, "Integration Failed", str(error))
             else:
-                count = len(res.get("created", []))
-                show_info_dialog(self, "AppImage Integration", f"Successfully registered {count} AppImage launcher(s).")
+                results = res or []
+                succeeded = [r for r in results if r.get("success")]
+                failed = [r for r in results if not r.get("success")]
                 self.reload_installed_data()
+                if failed and not succeeded:
+                    err_msg = "\n".join(r.get("message", "Integration failed") for r in failed)
+                    show_error_dialog(self, "Integration Failed", err_msg)
+                elif not results:
+                    show_info_dialog(self, "AppImage Integration", "No unintegrated AppImages found.")
+                else:
+                    show_info_dialog(self, "AppImage Integration", f"Successfully registered {len(succeeded)} AppImage launcher(s).")
 
         self.run_in_background(task, done)
 
@@ -931,33 +954,63 @@ class MainWindow(Gtk.Window):
         if res != Gtk.ResponseType.OK:
             return
 
-        deleted = 0
-        for c in cands:
-            p = Path(c["path"])
-            valid, _ = SafetyValidator.validate_cleanup_path(p)
-            if valid and p.exists():
-                try:
-                    if p.is_dir() and not p.is_symlink():
-                        shutil.rmtree(p)
-                    else:
-                        p.unlink()
-                    self.repo.mark_candidate_removed(str(p))
-                    deleted += 1
-                except Exception:
-                    pass
+        def task():
+            deleted = 0
+            for c in cands:
+                p = Path(c["path"])
+                valid, _ = SafetyValidator.validate_cleanup_path(p)
+                if valid and p.exists():
+                    try:
+                        if p.is_dir() and not p.is_symlink():
+                            shutil.rmtree(p)
+                        else:
+                            p.unlink()
+                        self.repo.mark_candidate_removed(str(p))
+                        deleted += 1
+                    except Exception:
+                        pass
+            remaining = self.repo.get_cleanup_candidates()
+            return deleted, remaining
 
-        self.on_scan_leftovers_clicked()
-        show_info_dialog(self, "Cleanup Complete", f"Successfully removed {deleted} residual item(s).")
+        def done(result, error):
+            if error:
+                show_error_dialog(self, "Cleanup Failed", str(error))
+            else:
+                deleted, remaining = result
+                self.leftover_store.clear()
+                for c in remaining:
+                    self.leftover_store.append([
+                        str(c["path"]),
+                        c["candidate_type"],
+                        str(c["confidence"]).upper(),
+                        format_bytes(c.get("estimated_size", 0)),
+                        c["evidence"],
+                    ])
+                self.reload_home_data()
+                show_info_dialog(self, "Cleanup Complete", f"Successfully removed {deleted} residual item(s).")
+
+        self.run_in_background(task, done)
 
     def on_clean_kernels_clicked(self):
         plan = KernelCleaner.plan_cleanup()
-        if not plan.get("purgeable_packages"):
-            show_info_dialog(self, "No Old Kernels", f"No obsolete kernels to remove. {plan.get('reason', '')}")
+        if not plan.get("is_safe", True) and plan.get("safety_error"):
+            show_error_dialog(self, "Kernel Cleanup Blocked", plan["safety_error"])
             return
 
-        pkgs = plan["purgeable_packages"]
-        space = format_bytes(plan["freed_bytes_estimate"])
-        msg = f"Purge {len(pkgs)} obsolete kernel package(s) freeing ~{space}?\n\nActive kernel ({plan['booted_kernel']}) is strictly protected."
+        pkgs = plan.get("packages_to_remove", [])
+        if not pkgs:
+            show_info_dialog(self, "No Old Kernels", "System is clean. No obsolete kernels found to remove.")
+            return
+
+        space = format_bytes(plan.get("estimated_freed_bytes", 0))
+        dkms_notes = ""
+        if plan.get("dkms_warnings"):
+            dkms_notes = "\n\nDKMS Warnings:\n" + "\n".join(f"• {w}" for w in plan["dkms_warnings"])
+        msg = (
+            f"Purge {len(pkgs)} obsolete kernel package(s) freeing ~{space}?\n\n"
+            f"Active kernel ({plan.get('running_kernel', 'unknown')}) is strictly protected."
+            f"{dkms_notes}"
+        )
 
         dlg = Gtk.MessageDialog(
             transient_for=self,
@@ -1129,7 +1182,7 @@ class MainWindow(Gtk.Window):
                 self.hist_store.append([
                     str(row["id"]),
                     row.get("operation_type", "op").upper(),
-                    row.get("target") or "-",
+                    row.get("target_id") or "-",
                     row.get("status", "unknown"),
                     str(row.get("started_at", ""))[:19],
                 ])
@@ -1227,14 +1280,18 @@ class MainWindow(Gtk.Window):
         def done(rel, error):
             if error:
                 show_error_dialog(self, "Update Check Failed", str(error))
+            elif not rel or not rel.get("success"):
+                show_error_dialog(self, "Update Check Failed", (rel or {}).get("error", "Unable to check GitHub releases."))
             else:
                 if rel.get("update_available"):
                     self.latest_release_info = rel
                     self.lbl_upgrade_btn.set_text(f"Upgrade to v{rel['latest_version']}")
                     self.btn_upgrade_self.set_sensitive(True)
+                    escaped_notes = GLib.markup_escape_text(str(rel.get("release_notes", "N/A")))
+                    escaped_ver = GLib.markup_escape_text(str(rel["latest_version"]))
                     self.lbl_self_status.set_markup(
-                        f"<b>Current Version:</b> v{__version__}  |  <b>New Version:</b> <span color='green'>v{rel['latest_version']}</span>\n"
-                        f"<small>Release notes: {rel.get('release_notes', 'N/A')}</small>"
+                        f"<b>Current Version:</b> v{__version__}  |  <b>New Version:</b> <span color='green'>v{escaped_ver}</span>\n"
+                        f"<small>Release notes: {escaped_notes}</small>"
                     )
                     dlg = Gtk.MessageDialog(
                         transient_for=self,
@@ -1285,7 +1342,7 @@ class MainWindow(Gtk.Window):
             return SelfUpdater.apply_update(
                 download_url=rel["download_url"],
                 expected_sha256=rel.get("sha256"),
-                require_sha256=bool(rel.get("sha256")),
+                require_sha256=True,
             )
 
         def done(exec_res, error):
@@ -1307,7 +1364,7 @@ class MainWindow(Gtk.Window):
         self.run_in_background(task, done)
 
     def on_rollback_clicked(self):
-        rollback_dir = Path.home() / ".local" / "share" / "ulum" / "rollback"
+        rollback_dir = get_data_dir() / "rollback"
         if not rollback_dir.exists() or not list(rollback_dir.glob("*")):
             show_info_dialog(self, "No Rollback", "No previous rollback binary found.")
             return

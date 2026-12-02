@@ -1,11 +1,13 @@
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
+from ulum.core.config import get_user_home
 from ulum.core.models import (
     ApplicationRecord,
     CleanupCandidate,
@@ -16,6 +18,20 @@ from ulum.core.models import (
     SourceType,
     UpdateRecord,
 )
+from ulum.utils.logging import logger
+
+
+def _parse_desktop_exec(line: str) -> Optional[Path]:
+    """Extracts the executable Path from a .desktop Exec= line, handling spaces and quotes."""
+    raw = line.split("Exec=", 1)[1].strip()
+    if not raw:
+        return None
+    try:
+        tokens = shlex.split(raw)
+        exe = tokens[0] if tokens else ""
+    except ValueError:
+        exe = raw.split()[0].strip("\"'")
+    return Path(exe).expanduser() if exe else None
 
 class AppImageAdapter(BaseAdapter):
     @property
@@ -26,7 +42,7 @@ class AppImageAdapter(BaseAdapter):
         return True
 
     def _get_search_dirs(self) -> List[Path]:
-        home = Path.home()
+        home = get_user_home()
         return [
             home / "Applications",
             home / ".local" / "bin",
@@ -65,16 +81,15 @@ class AppImageAdapter(BaseAdapter):
                         )
 
         # 2. Check ~/.local/share/applications/*.desktop for AppImage execs
-        desktop_dir = Path.home() / ".local" / "share" / "applications"
+        desktop_dir = self.get_desktop_dir()
         if desktop_dir.exists():
             for dfile in desktop_dir.glob("*.desktop"):
                 try:
                     content = dfile.read_text(encoding="utf-8", errors="ignore")
                     for line in content.splitlines():
                         if line.startswith("Exec="):
-                            exec_part = line.split("Exec=", 1)[1].strip().split()[0].strip("\"'")
-                            p = Path(exec_part).expanduser()
-                            if p.exists() and p.name.lower().endswith(".appimage") and p.resolve() not in seen_paths:
+                            p = _parse_desktop_exec(line)
+                            if p and p.exists() and p.name.lower().endswith(".appimage") and p.resolve() not in seen_paths:
                                 seen_paths.add(p.resolve())
                                 pkg_id = p.stem.lower()
                                 apps.append(
@@ -132,11 +147,12 @@ class AppImageAdapter(BaseAdapter):
 
         if complete:
             # Check for corresponding desktop launcher and config
-            desktop_dir = Path.home() / ".local" / "share" / "applications"
+            desktop_dir = self.get_desktop_dir()
             candidates = [
                 desktop_dir / f"{target.package_id}.desktop",
+                desktop_dir / f"appimage-{target.package_id}.desktop",
                 desktop_dir / f"appimagekit-{target.package_id}.desktop",
-                Path.home() / ".config" / target.package_id,
+                get_user_home() / ".config" / target.package_id,
             ]
             for cpath in candidates:
                 if cpath.exists():
@@ -194,7 +210,7 @@ class AppImageAdapter(BaseAdapter):
 
     @classmethod
     def get_desktop_dir(cls) -> Path:
-        return Path.home() / ".local" / "share" / "applications"
+        return get_user_home() / ".local" / "share" / "applications"
 
     @classmethod
     def integrate_appimage(cls, appimage_path: Path) -> Tuple[bool, str, Optional[Path]]:
@@ -262,7 +278,11 @@ X-AppImage-Version={p.stem}
     @classmethod
     def unintegrate_appimage(cls, identifier: str) -> Tuple[bool, str]:
         """Removes a generated .desktop launcher and restores backup if present."""
-        clean_id = identifier.replace("appimage:", "").replace(".desktop", "").replace("appimage-", "")
+        clean_id = (
+            identifier.removeprefix("appimage:")
+            .removesuffix(".desktop")
+            .removeprefix("appimage-")
+        )
         desktop_dir = cls.get_desktop_dir()
         desktop_file = desktop_dir / f"appimage-{clean_id}.desktop"
 
@@ -299,7 +319,7 @@ X-AppImage-Version={p.stem}
     @classmethod
     def find_unintegrated_appimages(cls) -> List[Path]:
         """Finds standalone AppImages in common directories that lack a desktop launcher."""
-        home = Path.home()
+        home = get_user_home()
         search_dirs = [
             home / "Downloads",
             home / "Applications",
@@ -314,8 +334,9 @@ X-AppImage-Version={p.stem}
                 try:
                     for line in d.read_text(encoding="utf-8", errors="ignore").splitlines():
                         if line.startswith("Exec="):
-                            raw = line.split("Exec=", 1)[1].strip().split()[0].strip("\"'")
-                            existing_execs.add(str(Path(raw).expanduser().resolve()))
+                            p = _parse_desktop_exec(line)
+                            if p:
+                                existing_execs.add(str(p.resolve()))
                 except Exception:
                     pass
 

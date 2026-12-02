@@ -138,18 +138,26 @@ class KernelCleaner:
 
         # Active kernel must NEVER be removed
         kept_releases: Set[str] = set()
+        running_base = running.rsplit("-", 1)[0] if "-" in running else running
         for r in sorted_releases:
-            if r == running or running.startswith(r) or r.startswith(running.split("-")[0]):
-                if r == running or f"{r}-generic" == running or running.startswith(r):
-                    kept_releases.add(r)
+            if r == running or f"{r}-generic" == running or running.startswith(f"{r}-") or r == running_base:
+                kept_releases.add(r)
 
         kept_releases.add(running)
 
-        # Also keep the newest installed non-running release as fallback (enforcing 2-kernel minimum)
-        non_running_installed = [r for r in sorted_releases if r not in kept_releases]
-        if non_running_installed:
-            latest_fallback = non_running_installed[-1]
+        # Also keep the newest installed non-running kernel image as fallback (enforcing 2-kernel minimum)
+        candidate_fallbacks = [
+            r for r in sorted(installed_images, key=release_key)
+            if r not in kept_releases
+        ]
+        if not candidate_fallbacks:
+            candidate_fallbacks = [r for r in sorted_releases if r not in kept_releases]
+        if candidate_fallbacks:
+            latest_fallback = candidate_fallbacks[-1]
             kept_releases.add(latest_fallback)
+            fallback_base = latest_fallback.rsplit("-", 1)[0] if "-" in latest_fallback else latest_fallback
+            if fallback_base in installed_releases:
+                kept_releases.add(fallback_base)
 
         packages_to_remove: List[str] = []
         removable_releases: List[str] = []
@@ -184,15 +192,21 @@ class KernelCleaner:
 
         # 2-kernel minimum guard: if total installed kernel count would drop below 2
         total_images = len(installed_images) if installed_images else len(installed_releases)
-        leaves_fewer_than_two = total_images > 1 and len(kept_releases) < 2
+        kept_images = {r for r in kept_releases if not installed_images or r in installed_images}
+        leaves_fewer_than_two = total_images > 1 and len(kept_images) < 2
 
         is_safe = (
             running not in removable_releases
             and len(packages_to_remove) > 0
             and not leaves_fewer_than_two
         )
+        safety_error = None
+        if running in removable_releases:
+            safety_error = f"Refusing to remove running kernel {running}."
+        elif leaves_fewer_than_two:
+            safety_error = "Safety guard rejected plan: cannot guarantee 2 surviving kernels."
 
-        return {
+        result = {
             "running_kernel": running,
             "kept_kernels": sorted(list(kept_releases)),
             "removable_kernels": removable_releases,
@@ -205,6 +219,9 @@ class KernelCleaner:
             "dkms_warnings": dkms_warnings,
             "is_safe": is_safe,
         }
+        if safety_error:
+            result["safety_error"] = safety_error
+        return result
 
     @classmethod
     def execute_cleanup(cls, plan: Dict[str, Any], dry_run: bool = False) -> ExecutionResult:
@@ -224,7 +241,13 @@ class KernelCleaner:
         running = plan.get("running_kernel") or cls.get_running_kernel()
         # Double check safety guard
         for p in pkgs:
-            if running in p:
+            pkg_rel = cls._extract_release(p)
+            matches_running = (
+                (pkg_rel == running or f"{pkg_rel}-generic" == running or running.startswith(f"{pkg_rel}-"))
+                if pkg_rel
+                else (running in p)
+            )
+            if matches_running:
                 return ExecutionResult(
                     success=False,
                     exit_code=1,

@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from ulum import __version__
+from ulum.core.config import get_user_home
 from ulum.core.models import ExecutionResult
 from ulum.utils.logging import logger
 from ulum.utils.process import run_cmd
@@ -156,7 +157,7 @@ class SelfUpdater:
                 logger.info("SHA256 checksum verified successfully: %s", actual_sha)
 
             # Prepare rollback artifact directory
-            rollback_dir = Path.home() / ".local" / "share" / "ulum" / "rollback"
+            rollback_dir = get_user_home() / ".local" / "share" / "ulum" / "rollback"
             rollback_dir.mkdir(parents=True, exist_ok=True)
 
             logger.info("Installing new package: %s", target_deb)

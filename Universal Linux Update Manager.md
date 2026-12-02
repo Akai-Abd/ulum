@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.4.1  
-**Status:** Complete (v0.4.1 Implemented & Verified with Flatpak Runtime Support)  
+**Status:** Complete (v0.4.1 Implemented, Audited & Verified)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -360,9 +360,9 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 
 ### 7.15 P0 safety hardening for system modifications (v0.4.0)
 
-- **AptRepoDoctor**: Automatic creation of pre-modification backups (`<file>.ulum-backup-<timestamp>`) before modifying any repo file, path allow-list enforcement restricted to `/etc/apt/sources.list*`, and 1-click restore (`ulum doctor --restore-repos`).
-- **KernelCleaner**: Active booted kernel (`uname -r`) guard, strict minimum 2-kernel safety rule (running kernel + newest fallback) preventing unbootable systems, compiled DKMS driver inspection and warning, Timeshift/Snapper snapshot detection, and recovery instructions on partial purge failures.
-- **SelfUpdater**: Cryptographic SHA256 checksum verification before installing release binaries/packages, local rollback preservation in `~/.local/share/ulum/rollback/`, and post-install launch smoke test.
+- **AptRepoDoctor**: Automatic creation of pre-modification backups (`<file>.ulum-backup-<timestamp>`) once per modified file, DEB822 `.sources` stanza-level commenting, path allow-list enforcement restricted to `/etc/apt/sources.list*`, and 1-click restore (`ulum doctor --restore-repos`).
+- **KernelCleaner**: Active booted kernel (`uname -r`) guard, strict minimum 2-kernel safety rule (running kernel + newest fallback image) preventing unbootable systems, compiled DKMS driver inspection and warning, Timeshift/Snapper snapshot detection, and recovery instructions on partial purge failures.
+- **SelfUpdater**: Mandatory cryptographic SHA256 checksum verification before installing release binaries/packages, local rollback preservation in `~/.local/share/ulum/rollback/`, and post-install launch smoke test.
 - **AppImage Integration**: Collision detection and `.desktop.backup` preservation, path validation, and launcher unintegration (`ulum integrate --remove <id>`).
 
 ### 7.16 Comprehensive 8-point health diagnostics model v2 (`SystemDoctor`) (v0.4.0)

@@ -413,7 +413,11 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
             if not download_url:
                 self.send_json({"success": False, "error": "Missing download_url"}, status=400)
                 return
-            res = SelfUpdater.apply_update(download_url)
+            res = SelfUpdater.apply_update(
+                download_url,
+                expected_sha256=payload.get("sha256"),
+                require_sha256=True,
+            )
             self.send_json({
                 "success": res.success,
                 "exit_code": res.exit_code,

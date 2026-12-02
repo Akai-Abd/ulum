@@ -273,3 +273,78 @@ def test_self_updater_sha256_verification(tmp_path: Path, monkeypatch):
         assert not res2.success
         assert "mismatch" in res2.stderr
 
+
+def test_appimage_reintegrate_backup_and_spaces(tmp_path: Path, monkeypatch):
+    app_dir = tmp_path / "My Apps"
+    app_dir.mkdir()
+    app_bin = app_dir / "My-AppImage-1.0.AppImage"
+    app_bin.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    desktop_dir = tmp_path / "applications"
+    monkeypatch.setattr(AppImageAdapter, "get_desktop_dir", classmethod(lambda cls: desktop_dir))
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    # Integrate once, then re-integrate to exercise backup + logger path
+    ok1, _, dfile1 = AppImageAdapter.integrate_appimage(app_bin)
+    assert ok1 and dfile1 is not None
+    ok2, _, dfile2 = AppImageAdapter.integrate_appimage(app_bin)
+    assert ok2 and dfile2 == dfile1
+    assert (desktop_dir / f"{dfile1.name}.backup").exists()
+
+    # Path with spaces in Exec= should be recognized as integrated
+    assert app_bin.resolve() not in AppImageAdapter.find_unintegrated_appimages()
+
+
+def test_kernel_cleaner_keeps_fallback_image_over_headers(monkeypatch):
+    # Headers listed after image must not trick fallback selection into purging the fallback image
+    mock_packages = [
+        {"package": "linux-image-6.8.0-151-generic", "version": "6.8.0-151", "status": "install ok installed", "size_bytes": 1000},
+        {"package": "linux-image-6.8.0-149-generic", "version": "6.8.0-149", "status": "install ok installed", "size_bytes": 1000},
+        {"package": "linux-headers-6.8.0-149", "version": "6.8.0-149", "status": "install ok installed", "size_bytes": 500},
+        {"package": "linux-image-6.8.0-15-generic", "version": "6.8.0-15", "status": "install ok installed", "size_bytes": 1000},
+    ]
+    with patch.object(KernelCleaner, "get_running_kernel", return_value="6.8.0-151-generic"), \
+         patch.object(KernelCleaner, "list_kernel_packages", return_value=mock_packages):
+        plan = KernelCleaner.plan_cleanup()
+        assert "linux-image-6.8.0-149-generic" not in plan["packages_to_remove"]
+        assert "linux-headers-6.8.0-149" not in plan["packages_to_remove"]
+        # 6.8.0-15 must NOT be falsely protected by prefix match with 6.8.0-151-generic
+        assert "linux-image-6.8.0-15-generic" in plan["packages_to_remove"]
+
+
+def test_apt_repo_doctor_multi_entry_backup_and_deb822(tmp_path: Path, monkeypatch):
+    sources_dir = tmp_path / "sources.list.d"
+    sources_dir.mkdir()
+    list_file = sources_dir / "multi.list"
+    original_list = (
+        "deb http://ppa.launchpad.net/dead1/ppa/ubuntu noble main\n"
+        "deb http://ppa.launchpad.net/dead2/ppa/ubuntu noble main\n"
+    )
+    list_file.write_text(original_list, encoding="utf-8")
+
+    sources_file = sources_dir / "broken.sources"
+    sources_file.write_text(
+        "Types: deb\nURIs: https://example.com/dead\nSuites: noble\nComponents: main\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(AptRepoDoctor, "SOURCES_DIR", sources_dir)
+    monkeypatch.setattr(AptRepoDoctor, "PRIMARY_SOURCES", tmp_path / "sources.list")
+
+    entries = [
+        {"file": str(list_file), "line_number": 1, "reason": "404", "file_type": "list"},
+        {"file": str(list_file), "line_number": 2, "reason": "404", "file_type": "list"},
+        {"file": str(sources_file), "line_number": 2, "reason": "404", "file_type": "sources"},
+    ]
+    with patch.object(AptRepoDoctor, "check_broken_sources", return_value=(entries, "")):
+        res = AptRepoDoctor.fix_all_broken(dry_run=False)
+        assert res["disabled_count"] == 3
+
+    # Entire DEB822 stanza must be commented out
+    for line in sources_file.read_text(encoding="utf-8").splitlines():
+        assert line.startswith("# DISABLED BY ULUM")
+
+    # Restoring backup must restore BOTH lines of multi.list
+    rest = AptRepoDoctor.restore_all_backups()
+    assert rest["success"] is True
+    assert list_file.read_text(encoding="utf-8") == original_list
+

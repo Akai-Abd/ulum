@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import List, Tuple
+from ulum.core.config import get_user_home
 
 SYSTEM_BLACKLIST = {
     Path("/"),
@@ -21,7 +22,7 @@ SYSTEM_BLACKLIST = {
 }
 
 def get_allowed_cleanup_bases() -> List[Path]:
-    home = Path.home().resolve()
+    home = get_user_home().resolve()
     return [
         (home / ".config").resolve(),
         (home / ".cache").resolve(),
@@ -32,7 +33,7 @@ def get_allowed_cleanup_bases() -> List[Path]:
     ]
 
 def get_protected_user_paths() -> List[Path]:
-    home = Path.home().resolve()
+    home = get_user_home().resolve()
     return [
         home,
         (home / "Desktop").resolve(),

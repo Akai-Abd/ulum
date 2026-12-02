@@ -1,4 +1,5 @@
 from pathlib import Path
+import shlex
 import shutil
 from typing import Optional
 import typer
@@ -13,7 +14,7 @@ from ulum.cli.display import (
     print_system_info,
     print_updates_table,
 )
-from ulum.core.config import load_config
+from ulum.core.config import get_user_home, load_config
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator
 from ulum.core.system import detect_package_managers, get_system_info
@@ -213,11 +214,15 @@ def update_cmd(
         console.print("[green]✓ No pending security updates found.[/green]")
         return
 
+    had_failure = False
     for src, res in results:
         if res.success:
             console.print(f"[bold green]✓ {src.upper()} update succeeded.[/bold green]")
         else:
+            had_failure = True
             console.print(f"[bold red]✗ {src.upper()} update failed (exit code {res.exit_code}):[/bold red] {res.error_summary or res.stderr}")
+    if had_failure:
+        raise typer.Exit(code=1)
 
 @app.command("remove")
 def remove_cmd(
@@ -291,8 +296,9 @@ def cleanup_cmd(
         for w in plan.get("dkms_warnings", []):
             console.print(f"  • [yellow]DKMS Warning:[/yellow] {w}")
 
-        if not plan.get("is_safe", True) and plan.get("safety_error"):
-            console.print(f"[bold red]Action aborted by safety guard:[/bold red] {plan['safety_error']}")
+        if not plan.get("is_safe", True):
+            err_msg = plan.get("safety_error") or "Plan rejected by safety guard."
+            console.print(f"[bold red]Action aborted by safety guard:[/bold red] {err_msg}")
             return
 
         if not plan["packages_to_remove"]:
@@ -470,7 +476,7 @@ def schedule_cmd(
 ):
     """Manage automated background update checks and desktop notifications."""
     import subprocess
-    systemd_user = Path.home() / ".config" / "systemd" / "user"
+    systemd_user = get_user_home() / ".config" / "systemd" / "user"
     service_file = systemd_user / "ulum-check.service"
     timer_file = systemd_user / "ulum-check.timer"
 
@@ -494,14 +500,15 @@ def schedule_cmd(
         return
 
     systemd_user.mkdir(parents=True, exist_ok=True)
-    ulum_bin = shutil.which("ulum") or f"{Path.home()}/.local/bin/ulum"
+    ulum_bin = shutil.which("ulum") or f"{get_user_home()}/.local/bin/ulum"
+    quoted_bin = shlex.quote(ulum_bin)
     service_content = f"""[Unit]
 Description=ULUM Daily Background Update Checker
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c '{ulum_bin} check && UPDATES=$({ulum_bin} list -u | grep -E "apt|flatpak|snap" | wc -l); if [ "$UPDATES" -gt 0 ]; then notify-send "ULUM Updates Available" "$UPDATES updates are ready for installation." --icon=software-update-available; fi'
+ExecStart=/bin/bash -c '{quoted_bin} check && UPDATES=$({quoted_bin} list -u | grep -E "apt:|flatpak:|snap:|appimage:" | wc -l); if [ "$UPDATES" -gt 0 ]; then notify-send "ULUM Updates Available" "$UPDATES updates are ready for installation." --icon=software-update-available; fi'
 """
     timer_content = """[Unit]
 Description=Run ULUM background check daily
@@ -541,6 +548,7 @@ def integrate_cmd(
             console.print(f"[bold green]✓ {msg}[/bold green] (Created: {dfile})")
         else:
             console.print(f"[bold red]✗ Integration failed:[/bold red] {msg}")
+            raise typer.Exit(code=1)
     elif all_appimages:
         results = AppImageAdapter.integrate_all_unintegrated()
         if not results:
@@ -605,7 +613,7 @@ def self_update_cmd(
         install_res = SelfUpdater.apply_update(
             deb_url,
             expected_sha256=res.get("sha256"),
-            require_sha256=bool(res.get("sha256")),
+            require_sha256=True,
         )
 
     if install_res.success:
