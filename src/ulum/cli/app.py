@@ -215,12 +215,20 @@ def update_cmd(
         return
 
     had_failure = False
+    had_success = False
     for src, res in results:
         if res.success:
+            had_success = True
             console.print(f"[bold green]✓ {src.upper()} update succeeded.[/bold green]")
         else:
             had_failure = True
             console.print(f"[bold red]✗ {src.upper()} update failed (exit code {res.exit_code}):[/bold red] {res.error_summary or res.stderr}")
+    if not dry_run and had_success:
+        try:
+            orc.check_updates_detailed(refresh=False)
+            orc.scan_all()
+        except Exception:
+            pass
     if had_failure:
         raise typer.Exit(code=1)
 

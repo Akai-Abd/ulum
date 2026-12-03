@@ -600,6 +600,16 @@ class MainWindow(Gtk.Window):
 
         self.run_in_background(task, done)
 
+    def _sync_after_update(self, results):
+        """Re-sync pending updates and installed versions after real package upgrades."""
+        if results and any(r[1].success for r in results):
+            try:
+                self.orchestrator.check_updates_detailed(refresh=False)
+                self.orchestrator.scan_all()
+            except Exception:
+                pass
+        return results
+
     def on_update_security_only_clicked(self):
         updates = self.repo.get_updates()
         sec_targets = [
@@ -612,7 +622,9 @@ class MainWindow(Gtk.Window):
             return
 
         def task():
-            return self.orchestrator.execute_updates(targets=sec_targets, dry_run=False)
+            return self._sync_after_update(
+                self.orchestrator.execute_updates(targets=sec_targets, dry_run=False)
+            )
 
         def done(results, error):
             if error:
@@ -624,9 +636,11 @@ class MainWindow(Gtk.Window):
                     for r in failed
                 )
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No security updates were applied.")
             else:
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_info_dialog(self, "Security Update Complete", f"Successfully processed {len(sec_targets)} security updates.")
 
         self.run_in_background(task, done)
@@ -640,7 +654,9 @@ class MainWindow(Gtk.Window):
         qualified_id = model[tree_iter][1]
 
         def task():
-            return self.orchestrator.execute_updates(targets=[qualified_id], dry_run=False)
+            return self._sync_after_update(
+                self.orchestrator.execute_updates(targets=[qualified_id], dry_run=False)
+            )
 
         def done(results, error):
             if error:
@@ -652,9 +668,11 @@ class MainWindow(Gtk.Window):
                     for r in failed
                 )
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
             else:
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_info_dialog(self, "Update Complete", f"Successfully updated {qualified_id}.")
 
         self.run_in_background(task, done)
@@ -665,7 +683,9 @@ class MainWindow(Gtk.Window):
             return
 
         def task():
-            return self.orchestrator.execute_updates(dry_run=False)
+            return self._sync_after_update(
+                self.orchestrator.execute_updates(dry_run=False)
+            )
 
         def done(results, error):
             if error:
@@ -677,9 +697,11 @@ class MainWindow(Gtk.Window):
                     for r in failed
                 )
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No updates were processed.")
             else:
                 self.reload_updates_data()
+                self.reload_installed_data()
                 show_info_dialog(self, "Bulk Update Complete", "All updates finished processing.")
 
         self.run_in_background(task, done)

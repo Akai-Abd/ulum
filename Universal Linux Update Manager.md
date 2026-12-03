@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.4.2  
-**Status:** Complete (v0.4.2 Implemented, Audited & Verified with Flatpak Runtime Support)  
+**Status:** Complete (v0.4.2 Implemented, Audited & Verified — Full Multi-Arch, User-Scope Flatpak & Cache-Safe Update Pipeline)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -96,11 +96,11 @@ Each adapter must implement a documented interface for detection, inventory, upd
 Capabilities:
 
 - Detect APT availability and distribution details.
-- Inventory installed packages and versions.
-- Refresh repository metadata when requested.
-- Check available package upgrades.
+- Inventory installed packages and versions (including multi-arch packages via `${binary:Package}`).
+- Refresh repository metadata when requested and prior to bulk upgrades.
+- Check available package upgrades and preserve security-pocket tags across multi-arch packages.
 - Preview package changes where supported.
-- Upgrade selected packages or all eligible packages.
+- Upgrade selected packages (allowing required new dependency packages such as kernel images) or all eligible packages.
 - Remove packages and purge package-managed configuration.
 - Identify automatically installed packages eligible for native autoremove analysis.
 - Verify package state after operations.
@@ -121,7 +121,7 @@ Capabilities:
 - Identify installation scope (user or system), remote, application ID, branch, commit hash, and version where available.
 - Qualify non-stable branch runtimes via `package_id//branch` to support parallel co-installed runtime branches (e.g. GNOME 50 and GNOME 51).
 - Fall back to branch and active/latest commit hash when semantic versions are absent.
-- Check and execute updates for both applications and shared runtimes in parity with Linux Mint Update Manager.
+- Check and execute updates for both applications and shared runtimes across both `--system` and `--user` installations (including elevated `pkexec`/`sudo` sessions via `FLATPAK_USER_DIR` and `runuser`), disambiguating multi-branch `//stable` targets.
 - Uninstall selected applications.
 - Offer unused-runtime cleanup as a separately previewed action.
 - Offer application data deletion only with explicit approval.
@@ -350,7 +350,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - Concurrently queries all enabled package managers (APT, Flatpak, Snap, AppImage) using Python `asyncio` and thread delegation.
 - Enforces strict 30-second per-adapter timeouts so hanging remote repositories or network glitches do not freeze the tool.
 - Reports failed or timed-out sources explicitly with elapsed runtime and error details (never silently reporting 0 updates).
-- Caches inventory and update metadata in SQLite with a 1-hour TTL.
+- Caches inventory and update metadata in SQLite with a 1-hour TTL without poisoning the cache on `--source`-filtered checks or partial source failures, and honors `excluded_packages` during bulk upgrades.
 
 ### 7.14 Security-first origin tagging (`--security-only`) (v0.4.0)
 

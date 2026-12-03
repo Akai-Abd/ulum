@@ -36,7 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `LeftoverScanner` Flatpak `//branch` normalization, `AptAdapter` reverse-dependency prefix matching, `run_cmd` environment forwarding under `sudo`/`pkexec`, TOML escaping in `save_config`, `shlex.quote` in `ulum schedule`, and `get_user_home()` resolution under `pkexec`/`sudo`.
 - **Native GTK3 GUI Fixes (`src/ulum/gui/window.py`, `dialogs.py`)**:
   - Fixed `on_clean_kernels_clicked` plan keys, `on_integrate_appimages_clicked` adapter call, `estimated_size` and `target_id` DB column lookups, `on_update_security_only_clicked` / `on_check_self_clicked` error reporting, background leftover cleanup, Pango markup escaping, and thread completion ordering.
-  - Expanded test suite to **78/78 passing tests**.
+- **Update Completeness & Zero-Miss Pipeline Fixes (`AptAdapter`, `FlatpakAdapter`, `SnapAdapter`, `Orchestrator`, CLI/GUI)**:
+  - **APT Multi-Arch & Dependency-Aware Upgrades**: Indexed installed packages via `${binary:Package}` so multi-arch packages (e.g., `:i386` alongside `:amd64`) preserve identity and `-security` urgency tags; removed `--only-upgrade` from targeted `apt-get install -y` so kernel/library security updates can pull in required new dependency packages; added automatic `apt-get update` before bulk `dist-upgrade`, explicit error propagation on failed simulation checks, `LC_ALL=C.UTF-8` normalization, and 30-minute execution timeouts.
+  - **Flatpak User-Scope & Multi-Branch Support**: Queried both `--system` and `--user` Flatpak remotes for updates and download sizes; forwarded `FLATPAK_USER_DIR` and ran `--user` updates as the desktop user via `runuser` when elevated (`pkexec`/`sudo`); disambiguated `//stable` targets when multiple branches (e.g., `stable` and `master`) are co-installed; added `--noninteractive` and explicit failure reporting.
+  - **Snap & Cache/Sync Accuracy**: Propagated `snap refresh --list` errors instead of silently reporting zero updates; prevented `--source`-filtered or partially failed checks from poisoning the 1-hour SQLite cache; honored `excluded_packages` during bulk upgrades; added post-update inventory/update re-sync in CLI and GTK3 GUI; added explicit Linux Mint `22.3` entry in `SUPPORTED_DISTROS` and `GROUP BY u.id` deduplication in `Repository.get_updates`.
+  - Expanded test suite to **83/83 passing tests**.
 
 ---
 

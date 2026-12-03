@@ -199,8 +199,15 @@ class Orchestrator:
                     "error": err,
                 }
 
-        self.repo.save_updates(all_updates, clear_previous=(source is None))
-        self.repo.set_setting("last_check_at", now.isoformat())
+        all_succeeded = bool(source_status) and all(st["status"] == "success" for st in source_status.values())
+        if source is None and all_succeeded:
+            self.repo.save_updates(all_updates, clear_previous=True)
+            self.repo.set_setting("last_check_at", now.isoformat())
+        else:
+            for name, st in source_status.items():
+                if st["status"] == "success":
+                    self.repo.delete_updates_by_source(name)
+            self.repo.save_updates(all_updates, clear_previous=False)
 
         return {
             "updates": all_updates,
@@ -255,6 +262,9 @@ class Orchestrator:
 
         if security_only:
             pending_upds = self.repo.get_updates(source=source)
+            if not pending_upds and not dry_run and self.repo.get_setting("last_check_at") is None:
+                self.check_updates_detailed(refresh=True, source=source)
+                pending_upds = self.repo.get_updates(source=source)
             sec_targets = [
                 f"{u['source']}:{u['package_id']}"
                 for u in pending_upds
@@ -334,15 +344,35 @@ class Orchestrator:
             for src in sources_to_run:
                 adapter = self.adapters.get(src)
                 if adapter and adapter.is_available():
+                    src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
+                    if src_excluded:
+                        cached_src = self.repo.get_updates(source=src)
+                        if cached_src:
+                            pkgs = [u["package_id"] for u in cached_src if f"{src}:{u['package_id']}" not in src_excluded]
+                        else:
+                            pkgs = [
+                                u.application.package_id
+                                for u in adapter.check_updates(refresh=False)
+                                if u.application.qualified_id not in src_excluded
+                            ]
+                        if not pkgs:
+                            continue
+                    else:
+                        pkgs = None
+
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
-                        cmd = adapter.build_update_command()
+                        cmd = adapter.build_update_command(pkgs)
                         res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                     else:
-                        res = adapter.execute_update()
+                        res = adapter.execute_update(pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if res.success and not dry_run:
-                        self.repo.delete_updates_by_source(src)
+                        if pkgs is not None:
+                            for pkg in pkgs:
+                                self.repo.delete_update(src, pkg)
+                        else:
+                            self.repo.delete_updates_by_source(src)
                     self.repo.record_update_history(
                         source=src,
                         package_id="<bulk>",

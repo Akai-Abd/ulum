@@ -245,3 +245,62 @@ def test_orchestrator_cached_updates_preserve_source_identity(temp_db):
     assert detailed["updates"][0].application.source == SourceType.SNAP
     assert detailed["updates"][0].application.display_name == "vlc (snap)"
 
+
+def test_orchestrator_source_filter_and_failure_do_not_poison_cache(temp_db, monkeypatch):
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt", "flatpak"]))
+
+    apt_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    fp_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.foo.Bar", "Bar", "1.0")
+    repo.save_updates([UpdateRecord(fp_app, "1.1")])
+
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["apt"], "check_updates", lambda refresh=False: [UpdateRecord(apt_app, "1.1")])
+    monkeypatch.setattr(orc.adapters["flatpak"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["flatpak"], "check_updates", lambda refresh=False: (_ for _ in ()).throw(RuntimeError("network down")))
+
+    # Partial failure: keeps prior flatpak row, saves apt row, does NOT set last_check_at
+    res = orc.check_updates_detailed(refresh=True)
+    assert res["source_status"]["apt"]["status"] == "success"
+    assert res["source_status"]["flatpak"]["status"] == "failed"
+    assert repo.get_setting("last_check_at") is None
+    assert len(repo.get_updates()) == 2
+
+    # Source-filtered check also must not wipe other sources or set global last_check_at
+    res_apt = orc.check_updates_detailed(refresh=True, source="apt")
+    assert len(res_apt["updates"]) == 1
+    assert repo.get_setting("last_check_at") is None
+    assert len(repo.get_updates()) == 2
+
+
+def test_orchestrator_bulk_update_honors_excluded_packages(temp_db, monkeypatch):
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"], excluded_packages=["apt:firefox"]))
+
+    curl_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    ff_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "firefox", "firefox", "120.0")
+    repo.save_updates([UpdateRecord(curl_app, "1.1"), UpdateRecord(ff_app, "121.0")])
+
+    called_with = []
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(
+        orc.adapters["apt"],
+        "execute_update",
+        lambda targets=None: called_with.append(targets) or ExecutionResult(success=True, exit_code=0),
+    )
+
+    results = orc.execute_updates(dry_run=False)
+    assert len(results) == 1
+    assert called_with == [["curl"]]
+    remaining = repo.get_updates()
+    assert len(remaining) == 1
+    assert remaining[0]["package_id"] == "firefox"
+

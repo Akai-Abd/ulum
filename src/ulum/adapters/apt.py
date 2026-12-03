@@ -66,7 +66,10 @@ class AptAdapter(BaseAdapter):
     def list_installed(self) -> List[ApplicationRecord]:
         if not self.is_available():
             return []
-        res = run_cmd(["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Status}\n"])
+        res = run_cmd(
+            ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Status}\n"],
+            env={"LC_ALL": "C.UTF-8"},
+        )
         if res.returncode != 0:
             return []
 
@@ -90,21 +93,27 @@ class AptAdapter(BaseAdapter):
     def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
         if not self.is_available():
             return []
+        c_env = {"LC_ALL": "C.UTF-8"}
         if refresh:
-            run_cmd(["apt-get", "update"], require_root=True)
+            ref_res = run_cmd(["apt-get", "update"], require_root=True, env=c_env)
+            if ref_res.returncode != 0:
+                from ulum.utils.logging import logger
+                logger.warning("apt-get update returned exit %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
 
         # Parse upgradable origins for security tagging
         security_map: Dict[str, str] = {}
-        upgradable_res = run_cmd(["apt", "list", "--upgradable"])
+        upgradable_res = run_cmd(["apt", "list", "--upgradable"], env=c_env)
         if upgradable_res.returncode == 0:
             for line in upgradable_res.stdout.splitlines():
                 parsed = parse_apt_upgradable_line(line)
                 if parsed:
                     security_map[parsed["package_id"]] = parsed["urgency"]
+                    if parsed.get("arch"):
+                        security_map[f"{parsed['package_id']}:{parsed['arch']}"] = parsed["urgency"]
 
-        res = run_cmd(["apt-get", "-s", "dist-upgrade"])
+        res = run_cmd(["apt-get", "-s", "dist-upgrade"], env=c_env)
         if res.returncode != 0:
-            return []
+            raise RuntimeError((res.stderr or "").strip() or f"apt-get -s dist-upgrade failed (exit {res.returncode})")
 
         installed_map = {app.package_id: app for app in self.list_installed()}
         updates: List[UpdateRecord] = []
@@ -118,7 +127,7 @@ class AptAdapter(BaseAdapter):
                 pkg_id = m.group(1)
                 cur_ver = m.group(2) or (installed_map[pkg_id].installed_version if pkg_id in installed_map else "unknown")
                 new_ver = m.group(3) or "unknown"
-                urgency = security_map.get(pkg_id, "Unknown")
+                urgency = security_map.get(pkg_id) or security_map.get(pkg_id.split(":", 1)[0], "Unknown")
                 app = installed_map.get(
                     pkg_id,
                     ApplicationRecord(
@@ -135,12 +144,22 @@ class AptAdapter(BaseAdapter):
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
         dpkg_opts = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
         if targets:
-            return ["apt-get", "install", "--only-upgrade", "-y"] + dpkg_opts + list(targets)
+            # Allow new dependencies (e.g. kernel images pulled in by security meta-packages)
+            return ["apt-get", "install", "-y"] + dpkg_opts + list(targets)
         return ["apt-get", "dist-upgrade", "-y"] + dpkg_opts
 
     def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
+        if targets is None:
+            ref_res = run_cmd(
+                ["apt-get", "update"],
+                require_root=True,
+                env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
+            )
+            if ref_res.returncode != 0:
+                from ulum.utils.logging import logger
+                logger.warning("Pre-upgrade apt-get update exited %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
         cmd = self.build_update_command(targets)
-        res = run_cmd(cmd, require_root=True, env={"DEBIAN_FRONTEND": "noninteractive"})
+        res = run_cmd(cmd, require_root=True, timeout=1800, env={"DEBIAN_FRONTEND": "noninteractive"})
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
@@ -243,7 +262,7 @@ class AptAdapter(BaseAdapter):
         """Estimates total download size in bytes for pending upgrades."""
         if not self.is_available():
             return 0
-        res = run_cmd(["apt-get", "-s", "dist-upgrade"])
+        res = run_cmd(["apt-get", "-s", "dist-upgrade"], env={"LC_ALL": "C.UTF-8"})
         ret = getattr(res, "returncode", getattr(res, "exit_code", 0))
         if ret != 0 or not getattr(res, "stdout", None):
             return 0

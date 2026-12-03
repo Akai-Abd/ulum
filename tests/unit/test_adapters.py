@@ -197,3 +197,114 @@ def test_apt_rdepends_does_not_drop_prefix_matched_packages(monkeypatch):
     deps = adapter.get_dependencies("curl")
     assert "curl-loader" in deps["rdepends"]
     assert "git" in deps["rdepends"]
+
+
+def test_apt_multiarch_security_and_update_exec(monkeypatch):
+    adapter = AptAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+
+    import ulum.adapters.apt as apt_module
+
+    calls = []
+    def mock_run_cmd(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["dpkg-query", "-W"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "libc6:amd64\t2.39-1\tinstall ok installed\nlibc6:i386\t2.39-1\tinstall ok installed\n", ""
+            )
+        if cmd[:3] == ["apt", "list", "--upgradable"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "Listing...\nlibc6/noble-security 2.39-2 i386 [upgradable from: 2.39-1]\n", ""
+            )
+        if cmd[:3] == ["apt-get", "-s", "dist-upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "Inst libc6:i386 [2.39-1] (2.39-2 Ubuntu:24.04/noble-security [i386])\n", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(apt_module, "run_cmd", mock_run_cmd)
+    upds = adapter.check_updates(refresh=False)
+    assert len(upds) == 1
+    assert upds[0].application.package_id == "libc6:i386"
+    assert upds[0].urgency == "Security"
+
+    # Targeted update must allow new dependencies (no --only-upgrade)
+    target_cmd = adapter.build_update_command(["linux-image-generic"])
+    assert "--only-upgrade" not in target_cmd
+
+    # Bulk execute_update refreshes apt-get update first
+    calls.clear()
+    res = adapter.execute_update()
+    assert res.success
+    assert calls[0][:2] == ["apt-get", "update"]
+    assert calls[1][:2] == ["apt-get", "dist-upgrade"]
+
+
+def test_flatpak_user_scope_and_multibranch_update(tmp_path, monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+
+    import ulum.adapters.flatpak as flatpak_module
+    monkeypatch.setattr(flatpak_module, "is_root", lambda: True)
+    monkeypatch.setattr(flatpak_module, "get_user_home", lambda: tmp_path)
+    monkeypatch.setattr(flatpak_module, "command_exists", lambda b: b == "runuser")
+    monkeypatch.setenv("SUDO_USER", "alice")
+
+    executed = []
+    def mock_run_cmd(cmd, **kwargs):
+        executed.append((cmd, kwargs.get("env", {})))
+        if cmd[:2] == ["flatpak", "list"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                (
+                    "org.nickvision.tubeconverter\tParabolic\t2026.5\tstable\tsystem\t11111111\n"
+                    "org.nickvision.tubeconverter\tParabolic\t2026.5\tmaster\tsystem\t22222222\n"
+                    "com.spotify.Client\tSpotify\t1.2.0\tstable\tuser\t33333333\n"
+                ),
+                "",
+            )
+        if "remote-ls" in cmd and "--user" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "com.spotify.Client\tstable\t1.2.1\t44444444\n", "")
+        if "remote-ls" in cmd and "--system" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "org.nickvision.tubeconverter\tstable\t2026.6\t55555555\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(flatpak_module, "run_cmd", mock_run_cmd)
+    upds = adapter.check_updates(refresh=False)
+    ids = {(u.application.source_scope, u.application.package_id) for u in upds}
+    assert (ScopeType.SYSTEM, "org.nickvision.tubeconverter") in ids
+    assert (ScopeType.USER, "com.spotify.Client") in ids
+
+    executed.clear()
+    res = adapter.execute_update(["org.nickvision.tubeconverter", "com.spotify.Client"])
+    assert res.success
+    cmds = [c for c, _ in executed]
+    assert any("--system" in c and "org.nickvision.tubeconverter//stable" in c for c in cmds)
+    assert any(c[:3] == ["runuser", "-u", "alice"] and "--user" in c and "com.spotify.Client" in c for c in cmds)
+
+
+def test_snap_and_apt_check_updates_raise_on_error(monkeypatch):
+    import pytest
+    import ulum.adapters.snap as snap_module
+    import ulum.adapters.apt as apt_module
+
+    snap = SnapAdapter()
+    monkeypatch.setattr(snap, "is_available", lambda: True)
+    monkeypatch.setattr(
+        snap_module,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "error: cannot communicate with server"),
+    )
+    with pytest.raises(RuntimeError, match="cannot communicate"):
+        snap.check_updates()
+
+    apt = AptAdapter()
+    monkeypatch.setattr(apt, "is_available", lambda: True)
+    monkeypatch.setattr(
+        apt_module,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 100, "", "E: Broken packages"),
+    )
+    with pytest.raises(RuntimeError, match="Broken packages"):
+        apt.check_updates()

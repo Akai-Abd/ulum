@@ -1,6 +1,7 @@
+import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
 from ulum.core.config import get_user_home
 from ulum.core.models import (
@@ -13,7 +14,7 @@ from ulum.core.models import (
     SourceType,
     UpdateRecord,
 )
-from ulum.utils.process import command_exists, run_cmd
+from ulum.utils.process import command_exists, is_root, run_cmd
 
 class FlatpakAdapter(BaseAdapter):
     @property
@@ -23,10 +24,47 @@ class FlatpakAdapter(BaseAdapter):
     def is_available(self) -> bool:
         return command_exists("flatpak")
 
+    def _flatpak_env(self) -> Dict[str, str]:
+        env: Dict[str, str] = {"LC_ALL": "C.UTF-8"}
+        if is_root() and get_user_home() != Path.home():
+            env["FLATPAK_USER_DIR"] = str(get_user_home() / ".local" / "share" / "flatpak")
+        return env
+
+    def _run_user_flatpak(self, cmd: List[str], timeout: int = 300):
+        user_home = get_user_home()
+        if is_root() and user_home != Path.home():
+            username: Optional[str] = None
+            pk_uid = os.environ.get("PKEXEC_UID")
+            sudo_user = os.environ.get("SUDO_USER")
+            try:
+                import pwd
+                if pk_uid:
+                    username = pwd.getpwuid(int(pk_uid)).pw_name
+                elif sudo_user:
+                    username = sudo_user
+            except Exception:
+                username = sudo_user
+            if username and command_exists("runuser"):
+                return run_cmd(
+                    ["runuser", "-u", username, "--"] + cmd,
+                    timeout=timeout,
+                    env={"HOME": str(user_home), "LC_ALL": "C.UTF-8"},
+                )
+        return run_cmd(cmd, timeout=timeout, env=self._flatpak_env())
+
+    def _disambiguate_ref(self, target: str, installed: List[ApplicationRecord]) -> str:
+        if "//" in target:
+            return target
+        branch_count = sum(1 for a in installed if a.package_id.split("//")[0] == target)
+        return f"{target}//stable" if branch_count > 1 else target
+
     def list_installed(self) -> List[ApplicationRecord]:
         if not self.is_available():
             return []
-        res = run_cmd(["flatpak", "list", "--columns=application:f,name:f,version:f,branch:f,installation:f,active:f"])
+        res = run_cmd(
+            ["flatpak", "list", "--columns=application:f,name:f,version:f,branch:f,installation:f,active:f"],
+            env=self._flatpak_env(),
+        )
         if res.returncode != 0:
             return []
 
@@ -76,52 +114,129 @@ class FlatpakAdapter(BaseAdapter):
     def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
         if not self.is_available():
             return []
+        installed_apps = self.list_installed()
+        has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
+        has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
+
         if refresh:
-            run_cmd(["flatpak", "update", "--appstream"])
+            if has_system:
+                run_cmd(["flatpak", "update", "--appstream", "--system"], env=self._flatpak_env())
+            if has_user:
+                self._run_user_flatpak(["flatpak", "update", "--appstream", "--user"])
 
-        res = run_cmd(["flatpak", "remote-ls", "--updates", "--columns=application:f,branch:f,version:f,commit:f"])
-        if res.returncode != 0:
-            return []
+        installed_map = {(app.source_scope, app.package_id): app for app in installed_apps}
+        scopes: List[Tuple[ScopeType, str]] = []
+        if has_system:
+            scopes.append((ScopeType.SYSTEM, "--system"))
+        if has_user:
+            scopes.append((ScopeType.USER, "--user"))
 
-        installed = {app.package_id: app for app in self.list_installed()}
         updates: List[UpdateRecord] = []
-        for line in res.stdout.splitlines():
-            parts = line.split("\t")
-            if not parts or not parts[0].strip():
-                continue
-            app_id = parts[0].strip()
-            branch = parts[1].strip() if len(parts) > 1 else ""
-            raw_ver = parts[2].strip() if len(parts) > 2 else ""
-            commit = parts[3].strip() if len(parts) > 3 else ""
+        for scope, scope_flag in scopes:
+            res = run_cmd(
+                ["flatpak", "remote-ls", scope_flag, "--updates", "--columns=application:f,branch:f,version:f,commit:f"],
+                env=self._flatpak_env(),
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    (res.stderr or "").strip() or f"flatpak remote-ls {scope_flag} --updates failed (exit {res.returncode})"
+                )
 
-            if raw_ver:
-                new_version = raw_ver
-            elif commit:
-                new_version = f"{branch} ({commit[:8]})" if branch else commit[:8]
-            else:
-                new_version = branch or "latest"
+            for line in res.stdout.splitlines():
+                parts = line.split("\t")
+                if not parts or not parts[0].strip():
+                    continue
+                app_id = parts[0].strip()
+                branch = parts[1].strip() if len(parts) > 1 else ""
+                raw_ver = parts[2].strip() if len(parts) > 2 else ""
+                commit = parts[3].strip() if len(parts) > 3 else ""
 
-            target_key = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
-            app = installed.get(target_key) or installed.get(app_id)
-            if app:
-                updates.append(UpdateRecord(application=app, available_version=new_version))
+                if raw_ver:
+                    new_version = raw_ver
+                elif commit:
+                    new_version = f"{branch} ({commit[:8]})" if branch else commit[:8]
+                else:
+                    new_version = branch or "latest"
+
+                target_key = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
+                app = installed_map.get((scope, target_key))
+                if not app and branch in ("", "stable"):
+                    app = installed_map.get((scope, app_id))
+                if app:
+                    updates.append(UpdateRecord(application=app, available_version=new_version))
         return updates
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
-        cmd = ["flatpak", "update", "-y"]
+        cmd = ["flatpak", "update", "-y", "--noninteractive"]
         if targets:
             cmd.extend(targets)
         return cmd
 
     def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
-        cmd = self.build_update_command(targets)
-        res = run_cmd(cmd)
+        installed_apps = self.list_installed()
+        has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
+        has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
+
+        results = []
+        if targets:
+            sys_targets: List[str] = []
+            user_targets: List[str] = []
+            for t in targets:
+                ref = self._disambiguate_ref(t, installed_apps)
+                matching_scopes = {
+                    a.source_scope for a in installed_apps if a.package_id in (t, ref)
+                }
+                if ScopeType.USER in matching_scopes:
+                    user_targets.append(ref)
+                if ScopeType.SYSTEM in matching_scopes or not matching_scopes:
+                    sys_targets.append(ref)
+            if sys_targets:
+                results.append(
+                    run_cmd(
+                        ["flatpak", "update", "-y", "--noninteractive", "--system"] + sys_targets,
+                        timeout=1800,
+                        env=self._flatpak_env(),
+                    )
+                )
+            if user_targets:
+                results.append(
+                    self._run_user_flatpak(
+                        ["flatpak", "update", "-y", "--noninteractive", "--user"] + user_targets,
+                        timeout=1800,
+                    )
+                )
+        elif is_root():
+            if has_system:
+                results.append(
+                    run_cmd(
+                        ["flatpak", "update", "-y", "--noninteractive", "--system"],
+                        timeout=1800,
+                        env=self._flatpak_env(),
+                    )
+                )
+            if has_user:
+                results.append(
+                    self._run_user_flatpak(
+                        ["flatpak", "update", "-y", "--noninteractive", "--user"],
+                        timeout=1800,
+                    )
+                )
+        else:
+            results.append(run_cmd(self.build_update_command(), timeout=1800, env=self._flatpak_env()))
+
+        if not results:
+            return ExecutionResult(success=True, exit_code=0)
+
+        all_ok = all(r.returncode == 0 for r in results)
+        exit_code = 0 if all_ok else next((r.returncode for r in results if r.returncode != 0), 1)
+        stdout = "\n".join(r.stdout for r in results if r.stdout)
+        stderr = "\n".join(r.stderr for r in results if r.stderr)
         return ExecutionResult(
-            success=(res.returncode == 0),
-            exit_code=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            success=all_ok,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            error_summary=stderr if not all_ok else None,
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
@@ -170,33 +285,44 @@ class FlatpakAdapter(BaseAdapter):
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:
         deps = []
-        res = run_cmd(["flatpak", "info", "--show-runtime", package_id])
+        ref = self._disambiguate_ref(package_id, self.list_installed())
+        res = run_cmd(["flatpak", "info", "--show-runtime", ref], env=self._flatpak_env())
         if res.returncode == 0 and res.stdout.strip():
             deps.append(res.stdout.strip())
         return {"runtime": deps}
 
     def verify_state(self, package_id: str) -> bool:
-        res = run_cmd(["flatpak", "info", package_id])
+        ref = self._disambiguate_ref(package_id, self.list_installed())
+        res = run_cmd(["flatpak", "info", ref], env=self._flatpak_env())
         return res.returncode == 0
 
     def get_download_size(self) -> int:
         """Estimates total download size in bytes for pending updates."""
         if not self.is_available():
             return 0
-        res = run_cmd(["flatpak", "remote-ls", "--updates", "--columns=download-size"])
-        ret = getattr(res, "returncode", getattr(res, "exit_code", 0))
-        if ret != 0 or not getattr(res, "stdout", None):
-            return 0
+        installed_apps = self.list_installed()
+        has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
+        has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
+        scope_flags = (["--system"] if has_system else []) + (["--user"] if has_user else [])
+
         total_bytes = 0
         multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-        for line in res.stdout.splitlines():
-            line = line.strip()
-            m = re.search(r"([\d.,]+)\s*([kKMGT]?B)", line, re.IGNORECASE)
-            if m:
-                num_str = m.group(1).replace(",", "")
-                unit = m.group(2).upper()
-                try:
-                    total_bytes += int(float(num_str) * multipliers.get(unit, 1))
-                except ValueError:
-                    pass
+        for flag in scope_flags:
+            res = run_cmd(
+                ["flatpak", "remote-ls", flag, "--updates", "--columns=download-size"],
+                env=self._flatpak_env(),
+            )
+            ret = getattr(res, "returncode", getattr(res, "exit_code", 0))
+            if ret != 0 or not getattr(res, "stdout", None):
+                continue
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                m = re.search(r"([\d.,]+)\s*([kKMGT]?B)", line, re.IGNORECASE)
+                if m:
+                    num_str = m.group(1).replace(",", "")
+                    unit = m.group(2).upper()
+                    try:
+                        total_bytes += int(float(num_str) * multipliers.get(unit, 1))
+                    except ValueError:
+                        pass
         return total_bytes

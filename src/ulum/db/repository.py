@@ -167,7 +167,7 @@ class Repository:
         if source:
             query += " WHERE u.source = ?"
             params.append(source)
-        query += " ORDER BY u.source, u.package_id ASC"
+        query += " GROUP BY u.id ORDER BY u.source, u.package_id ASC"
 
         with self._lock:
             cursor = self.conn.execute(query, params)

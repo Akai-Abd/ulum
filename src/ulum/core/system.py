@@ -6,7 +6,7 @@ from ulum.core.models import SystemInfo
 from ulum.utils.process import command_exists
 
 SUPPORTED_DISTROS = {
-    "linuxmint": ["22", "22.1", "22.2"],
+    "linuxmint": ["22", "22.1", "22.2", "22.3"],
     "ubuntu": ["24.04", "24.04.1", "24.04.2", "24.04.3"],
 }
 

@@ -25,7 +25,7 @@ class SnapAdapter(BaseAdapter):
     def list_installed(self) -> List[ApplicationRecord]:
         if not self.is_available():
             return []
-        res = run_cmd(["snap", "list"])
+        res = run_cmd(["snap", "list"], env={"LC_ALL": "C.UTF-8"})
         if res.returncode != 0:
             return []
 
@@ -53,9 +53,9 @@ class SnapAdapter(BaseAdapter):
     def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
         if not self.is_available():
             return []
-        res = run_cmd(["snap", "refresh", "--list"])
+        res = run_cmd(["snap", "refresh", "--list"], env={"LC_ALL": "C.UTF-8"})
         if res.returncode != 0:
-            return []
+            raise RuntimeError((res.stderr or "").strip() or f"snap refresh --list failed (exit {res.returncode})")
 
         installed = {app.package_id: app for app in self.list_installed()}
         updates: List[UpdateRecord] = []
@@ -79,7 +79,7 @@ class SnapAdapter(BaseAdapter):
 
     def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
         cmd = self.build_update_command(targets)
-        res = run_cmd(cmd, require_root=True)
+        res = run_cmd(cmd, require_root=True, timeout=1800)
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
