@@ -2,8 +2,8 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-0.6.1-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.6.1)
-[![Tests](https://img.shields.io/badge/tests-107%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Version](https://img.shields.io/badge/version-0.6.2-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.6.2)
+[![Tests](https://img.shields.io/badge/tests-108%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -14,30 +14,11 @@
 **An intelligent, multi-source package manager and safe uninstaller for Linux.**  
 Seamlessly orchestrate software updates and clean removals across **APT**, **Flatpak**, **Snap**, and **AppImage** from a unified CLI and modern native **GTK4 + Libadwaita** desktop GUI.
 
-[Stats](#-project-stats) • [Features](#-key-features) • [Quickstart](#-quickstart) • [CLI Reference](#-cli-reference) • [GUI Dashboard](#-desktop-gui) • [Safety Architecture](#-safety--residual-protection) • [Testing](#-development--testing)
+[Features](#-key-features) • [Quickstart](#-quickstart) • [CLI Reference](#-cli-reference) • [GUI Dashboard](#-desktop-gui) • [Safety Architecture](#-safety--residual-protection) • [Testing](#-development--testing)
 
 ---
 
 </div>
-
-## 📊 Project Stats
-
-Snapshot verified against commit `95b2fcf` (`v0.6.1`, 2026-12-21):
-
-| Metric | Value |
-| :--- | :--- |
-| **Current Version** | `0.6.1` (`dist/ulum_0.6.1_all.deb`, 63.5 KB / 65,014 bytes) |
-| **Releases / Git History** | 13 tagged releases (`v0.1.0`–`v0.6.1`), 52 commits on `main` |
-| **Codebase Size** | 49 Python files — 11,140 LOC total (`src/`: 35 files / 8,610 LOC; `tests/`: 14 files / 2,530 LOC) |
-| **Test Suite** | **107 passed** in 21.90s (13 test modules: 12 unit + 1 integration) |
-| **CLI Commands** | 18 Typer commands (`ulum`) + `ulum-gui` launcher |
-| **GUI Architecture** | Native GTK 4.14 + Libadwaita 1.5 (`src/ulum/gui/`, 6 modules, 7 views, zero WebKit2/HTTP server) |
-| **Database Schema** | SQLite WAL mode, Schema **v3** (`PRAGMA user_version = 3`), 12 tables |
-| **Privilege Helper** | `/usr/bin/ulum-helper` via `pkexec` with 12 allow-listed actions |
-| **Supported Platforms** | Linux Mint `22`–`22.3`, Ubuntu `24.04`–`24.04.3` |
-| **GUI Startup Benchmark (`v0.6.1`)** | `MainWindow.__init__`: 299.3 ms (down from 4,865.8 ms, ~16× faster) on X11 `:0` with 2,382 apps, 77 leftovers, 50 history rows |
-
----
 
 ## 🌟 Key Features
 
@@ -55,7 +36,7 @@ Snapshot verified against commit `95b2fcf` (`v0.6.1`, 2026-12-21):
 - **Scheduled Background Updates**: Native user-level systemd timer and desktop notifications (`ulum schedule --install`).
 - **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with dependency analysis and reverse-dependency protection.
 - **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, and `~/.cache` for orphaned folders and configuration files left behind after uninstalls, with built-in system directory protection.
-- **Native GTK4 + Libadwaita Desktop GUI (Phase 3)**: Responsive `Adw.NavigationSplitView` shell with 7 sidebar views, `Adw.Breakpoint` mobile/narrow collapse, `Adw.PreferencesGroup`/`ActionRow`/`SwitchRow` cards, `Gtk.ColumnView` + `Gio.ListStore` package tables, async `Adw.AlertDialog` confirmations, `Adw.ToastOverlay` notifications, transparent Health Score breakdown (0-100), and zero WebKit2/HTTP server dependencies.
+- **Native GTK4 + Libadwaita Desktop GUI (Phase 3)**: Modular GTK 4.14 + Libadwaita 1.5 interface (`Adw.NavigationSplitView`, 7 sidebar views, `Adw.Breakpoint` mobile/narrow collapse, `Adw.PreferencesGroup`/`ActionRow`/`SwitchRow` cards, `Gtk.ColumnView` + batched `Gio.ListStore.splice()` tables, async `Adw.AlertDialog` confirmations, `Adw.ToastOverlay` notifications, transparent Health Score breakdown 0–100, automatic legacy NVIDIA `GSK_RENDERER=gl` workaround, and zero WebKit2/HTTP server dependencies).
 - **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and complete removal of the legacy local HTTP API server / WebKit2 attack surface (v0.6.0).
 - **Comprehensive 8-Point Health Diagnostics (`ulum doctor [--json]`)**: Full-system health audit inspecting OS distribution, package managers, repository health, `/boot` partition, SQLite schema integrity, stale lock resolution, inventory scan freshness, and release updates.
 - **Native Dependency Inspection**: Inspect package dependencies and installed reverse-dependencies before modifying the system.
@@ -146,7 +127,7 @@ All **18** registered `ulum` commands:
 | Command | Description |
 | :--- | :--- |
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
-| `ulum version` | Display the installed ULUM version (`0.6.1`). |
+| `ulum version` | Display the installed ULUM version (`0.6.2`). |
 | `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (repairs stale locks/dpkg, disables broken 404 PPAs, restores backups, or outputs structured JSON). |
 | `ulum scan` | Index all installed packages across APT, Flatpak, Snap, and AppImage into local inventory. |

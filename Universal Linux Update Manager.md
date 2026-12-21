@@ -2,26 +2,11 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.6.2  
-**Status:** Complete (v0.6.2 — GTK4 + Libadwaita 1.5, performance fix & legacy NVIDIA renderer fix — 108/108 tests passing)  
+**Status:** Complete (v0.6.2 — GTK4 + Libadwaita 1.5, performance polish & legacy NVIDIA renderer fix — 108/108 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
 **Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI)
-
-### Current project stats (verified at `95b2fcf` / `v0.6.1`, 2026-12-21)
-
-| Metric | Current Value |
-|---|---|
-| Latest release / artifact | `v0.6.1` (`dist/ulum_0.6.1_all.deb`, 65,014 bytes / 63.5 KB) |
-| Releases / git commits | 13 tags (`v0.1.0`–`v0.6.1`), 52 commits on `main` |
-| Python codebase | 49 files / 11,140 LOC (`src/`: 35 files, 8,610 LOC; `tests/`: 14 files, 2,530 LOC) |
-| Automated tests | **107 passed in 21.90s** (13 test modules: 12 unit + 1 integration) |
-| CLI commands | 18 implemented commands in `src/ulum/cli/app.py` |
-| GUI modules | 6 files in `src/ulum/gui/` (GTK 4.14 + Libadwaita 1.5, 7 views) |
-| Database schema | SQLite WAL mode, `CURRENT_SCHEMA_VERSION = 3`, 12 tables |
-| Polkit helper | `/usr/bin/ulum-helper` (12 allow-listed actions) |
-| Supported distros (code) | `linuxmint` (`22`, `22.1`, `22.2`, `22.3`), `ubuntu` (`24.04`, `24.04.1`, `24.04.2`, `24.04.3`) |
-| `v0.6.1` GUI benchmarks (X11 `:0`) | `MainWindow.__init__`: 299.3 ms (from 4,865.8 ms); `reload_installed_data`: 140.1 ms (2,382 rows); `reload_leftovers_from_db`: 38.6 ms (77 rows); `reload_history_data`: 23.9 ms (50 rows) |
 
 ---
 
@@ -432,12 +417,11 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 
 ### 7.21 Phase 3 GTK4 + Libadwaita 1.5 redesign & performance polish (v0.6.0–v0.6.2)
 
-- **Startup & List Performance (`v0.6.1`)**: Removed eager `set_tooltip_text()` calls inside `Gtk.ColumnView`'s `on_bind` handler (cutting real-display startup from ~4.9 s to ~0.30 s across 2,382 installed apps, 77 leftovers, and 50 history rows), switched `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data` from `remove_all()` + `append()` loops to batched `Gio.ListStore.splice()`, and added `set_size_request(360, 294)` to eliminate Libadwaita minimum-size breakpoint warnings.
-- **Legacy NVIDIA Renderer Compatibility (`src/ulum/gui/window.py`)**: `_configure_gsk_renderer()` detects proprietary NVIDIA kernel module versions `< 500` (via `/proc/driver/nvidia/version`) and sets `GSK_RENDERER=gl` when unset before GTK4 creates a display surface, preventing GTK 4.14 `ngl` missing-text rendering bugs until pointer hover while respecting explicit user overrides and leaving newer drivers untouched.
-
 - **Modular GUI Architecture (`src/ulum/gui/`)**: Replaced the 1,658-line GTK3 `window.py` with focused modules: pure-Python `health.py` (`calculate_health_score`, testable without GTK), `models.py` (`GObject.Object` list models), `dialogs.py` (async `Adw.AlertDialog` / `Adw.Dialog` helpers without blocking `dialog.run()`), `drawer.py` (collapsible `OperationDrawer` using `Gtk.Revealer`), and `window.py` (`UlumApplication` + `MainWindow`).
 - **GTK 4.14 + Libadwaita 1.5 Shell**: Adopts `Adw.NavigationSplitView` (7 sidebar views with live update and leftover count badges), responsive `Adw.Breakpoint` (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay`, `Adw.PreferencesPage`/`PreferencesGroup`/`ActionRow`/`SwitchRow` (persisting enabled adapters to `config.toml`), `Gtk.ColumnView` + `Gio.ListStore` + `Gtk.CustomFilter` + `Gtk.DropDown`, and markup-safe `set_use_markup(False)` on dynamic rows. Uses GTK4/Adw 1.5-safe widgets (`Gtk.Spinner`, `Gtk.Revealer`) for compatibility with Ubuntu 24.04 and Linux Mint 22.
 - **Clean Cutover (Option A)**: Removed legacy `WebDashboardWindow`, `src/ulum/gui/server.py`, `src/ulum/gui/web/index.html`, and `tests/unit/test_server.py`. Updated Debian packaging (`scripts/build_deb.sh`) and CI (`.github/workflows/release.yml`) from `gir1.2-gtk-3.0` / `gir1.2-webkit2-4.1` to `gir1.2-gtk-4.0` / `gir1.2-adw-1`, removing the strict `|| pytest -v` fallback in CI so GUI test failures fail loudly.
+- **Startup & List Performance (`v0.6.1`)**: Removed eager `set_tooltip_text()` calls inside `Gtk.ColumnView`'s `on_bind` handler (cutting real-display startup from ~4.9 s to ~0.30 s across 2,382 installed apps, 77 leftovers, and 50 history rows), switched `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data` from `remove_all()` + `append()` loops to batched `Gio.ListStore.splice()`, and added `set_size_request(360, 294)` to eliminate Libadwaita minimum-size breakpoint warnings.
+- **Legacy NVIDIA Renderer Compatibility (`v0.6.2`)**: `_configure_gsk_renderer()` detects proprietary NVIDIA kernel module versions `< 500` (via `/proc/driver/nvidia/version`) and sets `GSK_RENDERER=gl` when unset before GTK4 creates a display surface, preventing GTK 4.14 `ngl` missing-text rendering bugs until pointer hover while respecting explicit user overrides and leaving newer drivers untouched.
 
 ## 8. CLI command specification
 
@@ -446,7 +430,7 @@ Executable: `ulum` (**18** implemented commands in `src/ulum/cli/app.py`, plus `
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.6.1`) |
+| `ulum version` | Show ULUM version (`0.6.2`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only]` | Check for available updates concurrently with per-source timings and download estimates |
@@ -681,7 +665,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging |
-| Testing | Pytest (107 tests across 13 modules) |
+| Testing | Pytest (108 tests across 13 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/release.yml`) |
 
@@ -908,9 +892,7 @@ Select an option:
 
 The TUI is optional. Every core operation must remain available from the CLI.
 
-## 16. Project structure (actual `v0.6.1`)
-
-49 Python files (11,140 LOC total): 35 source modules under `src/` (8,610 LOC) and 14 test files under `tests/` (2,530 LOC).
+## 16. Project structure
 
 ```text
 .
@@ -920,12 +902,12 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── org.ulum.pkexec.policy
 │   ├── ulum.desktop
 │   └── ulum.svg
-├── dist/                          # Built .deb artifacts (v0.1.0–v0.6.1)
+├── dist/                          # Built .deb release artifacts
 ├── docs/superpowers/
 ├── scripts/
 │   └── build_deb.sh
-├── src/ulum/                      # 35 .py files (8,610 LOC)
-│   ├── __init__.py                # __version__ = "0.6.1"
+├── src/ulum/
+│   ├── __init__.py                # Package version (__version__ = "0.6.2")
 │   ├── main.py
 │   ├── adapters/                  # base.py, apt.py, flatpak.py, snap.py, appimage.py
 │   ├── cli/                       # app.py (18 commands), display.py
@@ -935,11 +917,11 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, window.py
 │   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py
 │   └── utils/                     # fs.py, helper.py, logging.py, process.py, self_update.py
-├── tests/                         # 14 .py files (2,530 LOC, 107 tests)
+├── tests/                         # Automated test suite (108 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests
-│   └── unit/                      # 12 modules, 101 tests
+│   └── unit/                      # 12 modules, 102 tests
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── LICENSE
