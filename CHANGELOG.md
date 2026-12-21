@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.4.4] - 2026-12-21
 
 ### 🔒 Security & Reliability Audit Fixes
 
