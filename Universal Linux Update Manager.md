@@ -4,9 +4,24 @@
 **Document version:** 0.6.1  
 **Status:** Complete (v0.6.1 — GTK4 + Libadwaita 1.5 performance fix & batch store updates — 107/107 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
-**Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
+**Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
 **Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI)
+
+### Current project stats (verified at `95b2fcf` / `v0.6.1`, 2026-12-21)
+
+| Metric | Current Value |
+|---|---|
+| Latest release / artifact | `v0.6.1` (`dist/ulum_0.6.1_all.deb`, 65,014 bytes / 63.5 KB) |
+| Releases / git commits | 13 tags (`v0.1.0`–`v0.6.1`), 52 commits on `main` |
+| Python codebase | 49 files / 11,140 LOC (`src/`: 35 files, 8,610 LOC; `tests/`: 14 files, 2,530 LOC) |
+| Automated tests | **107 passed in 21.90s** (13 test modules: 12 unit + 1 integration) |
+| CLI commands | 18 implemented commands in `src/ulum/cli/app.py` |
+| GUI modules | 6 files in `src/ulum/gui/` (GTK 4.14 + Libadwaita 1.5, 7 views) |
+| Database schema | SQLite WAL mode, `CURRENT_SCHEMA_VERSION = 3`, 12 tables |
+| Polkit helper | `/usr/bin/ulum-helper` (12 allow-listed actions) |
+| Supported distros (code) | `linuxmint` (`22`, `22.1`, `22.2`, `22.3`), `ubuntu` (`24.04`, `24.04.1`, `24.04.2`, `24.04.3`) |
+| `v0.6.1` GUI benchmarks (X11 `:0`) | `MainWindow.__init__`: 299.3 ms (from 4,865.8 ms); `reload_installed_data`: 140.1 ms (2,382 rows); `reload_leftovers_from_db`: 38.6 ms (77 rows); `reload_history_data`: 23.9 ms (50 rows) |
 
 ---
 
@@ -77,8 +92,8 @@ The initial product will not:
 
 | Distribution | Priority | Initial support expectation |
 |---|---|---|
-| Linux Mint 22.x | Primary | Full MVP testing |
-| Ubuntu 24.04 LTS | Primary | Full MVP testing |
+| Linux Mint 22–22.3 | Primary | Supported in `SUPPORTED_DISTROS` (`22`, `22.1`, `22.2`, `22.3`) |
+| Ubuntu 24.04–24.04.3 LTS | Primary | Supported in `SUPPORTED_DISTROS` (`24.04`, `24.04.1`, `24.04.2`, `24.04.3`) |
 | Ubuntu 26.04 LTS | Later validation | Compatibility testing before claiming support |
 | Debian 12/13 | Secondary | APT adapter validation |
 | Fedora | Future | DNF adapter |
@@ -372,37 +387,30 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   2. Package manager availability (APT, Flatpak, Snap, AppImage).
   3. Repository health (active source counting, syntax checks, disabled entries).
   4. `/boot` partition storage and kernel inventory (critical alert if < 100 MB).
-  5. SQLite database health, schema version (v2), and integrity check.
+  5. SQLite database health, schema version (v3), and integrity check.
   6. Package manager lock health (active holding PIDs vs dead/stale lock files).
   7. Inventory scan freshness (checks if scan is older than 24h or missing).
   8. ULUM version and GitHub release check.
 - Standardized exit codes (0 = healthy/degraded, 1 = failure, 2 = missing dependency) and pure JSON output (`ulum doctor --json`).
 - Automated stale lock clearing (`ulum doctor --fix`) removing locks only if holding PID is dead, alongside `dpkg --configure -a` and `apt-get install -f -y`.
 
-### 7.17 Native desktop GUI & transparent health score (v0.4.0)
+### 7.17 Native desktop GUI & transparent health score (v0.4.0; migrated to GTK4 + Libadwaita 1.5 in v0.6.0)
 
-- Replaces embedded WebKit2 browser with an instant, native GTK desktop application with 7 dedicated views: Home (Bento Dashboard), Updates, Installed, Leftovers, Diagnostics, History, and Settings.
-- Modern GTK3 Visual Architecture with zero external UI dependencies:
-  - System Theme-aware CSS provider injecting `.dashboard-card` container styling with soft alpha backgrounds (`alpha(@theme_bg_color, 0.7)`) and subtle borders matching host desktop environments (GNOME, Mint-Y, Breeze, XFCE).
-  - Hero Health Score with native `Gtk.LevelBar` displaying quantitative color thresholds (Green > 85, Yellow 60-84, Red < 60) and prominent status badges.
-  - Interactive urgency metric pills (`🛡️ Security`, `⚠️ Critical`, `✨ Feature`, `📦 Other`) providing 1-click filtered navigation to the Updates tab.
-  - Dedicated urgency filter dropdown in the Updates view (`Gtk.TreeModelFilter`).
-  - Visual `/boot` partition storage progress gauge (`Gtk.ProgressBar`) showing consumed vs. total megabytes with automatic `.destructive-action` highlighting on kernel cleanup if free space < 100 MB.
-  - Dedicated manual in-app upgrade button ("Upgrade Application" / "Upgrade to vX.X.X") in Settings view with automatic confirmation prompt and cryptographic SHA256 integrity verification.
-  - Standard FreeDesktop symbolic icons applied to view tabs, card titles, and header action buttons.
-- Transparent 0-100 Health Score starting at 100 with itemized, visible deductions per PRD §6.3:
+- Replaced embedded WebKit2 browser with an instant, native GTK desktop application with 7 dedicated views: Home (Bento Dashboard), Updates, Installed, Leftovers, Diagnostics, History, and Settings. (Originally built on GTK3 in v0.4.0; migrated to modular GTK4 + Libadwaita 1.5 in v0.6.0 — see §7.21.)
+- Transparent 0-100 Health Score (`src/ulum/gui/health.py`, pure Python with zero GTK import) starting at 100 with itemized, visible deductions:
   - Pending Security updates (-5 pts each, max -30)
   - Pending Critical updates (-4 pts each, max -20)
   - Broken/404 repositories (-10 to -20 pts)
   - `/boot` storage pressure (-10 pts)
   - Stale locks (-10 pts)
-  - Stale scan (-10 pts)
+  - No scan in last 24h (-10 pts)
   - Verified leftovers > 1 GB (-5 pts)
+- Status labels: `Healthy` (`>= 85`), `Degraded` (`60–84`), `Action Required` (`< 60`).
 - Prominent disclosure on Home and Updates views: *"Security urgency tagging is APT-only in v0.4"*.
 
 ### 7.18 Security & reliability hardening (v0.4.4)
 
-- **Local API & Web Dashboard**: Strict `urlparse` hostname checks on `Origin` and `Host` (`127.0.0.1`, `localhost`, `::1`), constant-time token checks (`secrets.compare_digest`), 1 MB `Content-Length` enforcement (400/413), thread-safe `CURRENT_OPERATION` snapshots, HTML escaping in diagnostics rows, and `sha256` forwarding on web self-update.
+- **Legacy Local API & Web Dashboard (subsequently removed in v0.6.0)**: Strict `urlparse` hostname checks on `Origin` and `Host` (`127.0.0.1`, `localhost`, `::1`), constant-time token checks (`secrets.compare_digest`), 1 MB `Content-Length` enforcement (400/413), thread-safe `CURRENT_OPERATION` snapshots, HTML escaping in diagnostics rows, and `sha256` forwarding on web self-update. The entire local HTTP server (`server.py`) and WebKit2 dashboard (`web/index.html`) were retired in v0.6.0.
 - **Self-Updater**: Restricts HTTPS downloads to trusted GitHub release hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), streams downloads with a 100 MB cap and incremental SHA256 verification, and prefers labeled `SHA256` checksums in release notes.
 - **AppImage Security**: Blocks path traversal in `unintegrate_appimage`, escapes XDG `.desktop` field codes/quotes/newlines in `integrate_appimage`, and scopes execute bits to existing read permissions.
 - **Privileged Safety & Diagnostics**: Treats `PermissionError` (`EPERM`) during lock PID checks as active holders (never stale locks), verifies `cp` exit codes in `AptRepoDoctor`, enforces exact release boundaries in DKMS warnings, routes elevated `--user` Flatpak operations through `runuser`, preserves multi-arch `Security` urgency tags, filters cached updates by `excluded_packages`, records removals in `operation_history`, handles dangling symlinks during cleanup, escapes Pango markup in GTK labels, and returns accurate non-zero CLI exit codes on failures.
@@ -432,35 +440,30 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 
 ## 8. CLI command specification
 
-Proposed executable: `ulum`
+Executable: `ulum` (**18** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
 
 | Command | Purpose |
 |---|---|
+| `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
+| `ulum version` | Show ULUM version (`0.6.1`) |
+| `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
-| `ulum check [--security-only]` | Check for available updates concurrently with per-source timings and download estimates |
-| `ulum list [--updates] [--security-only]` | List installed application records or pending updates |
-| `ulum sources` | Show detected package managers and status |
+| `ulum check [--refresh] [--source <src>] [--security-only]` | Check for available updates concurrently with per-source timings and download estimates |
+| `ulum list [--updates] [--source <src>] [--security-only]` | List installed application records or pending updates |
 | `ulum info <identifier>` | Show details for a source-qualified application |
-| `ulum update --dry-run` | Preview supported updates |
-| `ulum update --all` | Update all eligible supported applications |
-| `ulum update --security-only` | Update only Security and Critical updates (APT-only in v0.4) |
-| `ulum update --source apt` | Update through one source |
-| `ulum update <identifier>` | Update a selected application |
-| `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into system desktop menu or remove launchers |
-| `ulum remove <identifier>` | Start standard uninstall |
-| `ulum remove <identifier> --complete` | Build a complete-removal plan |
-| `ulum remove <identifier> --dry-run` | Preview removal without changing the system |
-| `ulum leftovers` | Find and classify possible leftovers |
-| `ulum cleanup [--yes]` | Review and remove approved leftover candidates |
-| `ulum cleanup --kernels [--yes]` | Purge obsolete Linux kernels and free `/boot` partition space |
-| `ulum dependencies <identifier>` | Show dependency information |
-| `ulum history` | Show update history |
-| `ulum removal-history` | Show removal history |
-| `ulum exclude <identifier>` | Exclude an application from bulk operations |
-| `ulum config` | View or edit configuration |
-| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
-| `ulum self-update [--check] [--rollback]` | Check for new ULUM releases on GitHub, apply updates, or roll back to an archived `.deb` |
-| `ulum version` | Show ULUM version |
+| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages |
+| `ulum remove <identifier> [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with preview support |
+| `ulum leftovers` | Find and classify possible residual leftovers |
+| `ulum cleanup [--kernels] [--dry-run] [--yes]` | Review and remove verified leftovers, or purge obsolete Linux kernels and free `/boot` space |
+| `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |
+| `ulum history [--limit <n>]` | Show update history |
+| `ulum removal-history [--limit <n>]` | Show removal history |
+| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
+| `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications |
+| `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or remove launchers |
+| `ulum self-update [--check] [--rollback] [--yes]` | Check for new ULUM releases on GitHub, apply SHA256-verified updates, or roll back to an archived `.deb` |
+
+> Package exclusions (`excluded_packages`) and adapter toggles are persisted via `config.toml` (and editable in the GUI Settings view); dedicated `ulum exclude` and `ulum config` CLI subcommands are not yet implemented.
 
 Because names can collide across sources, commands should support an unambiguous form such as `apt:firefox`, `flatpak:org.mozilla.firefox`, or a stable inventory ID. The exact identifier grammar should be finalized during CLI design.
 
@@ -585,8 +588,8 @@ Never manually delete shared libraries or assume a dependency is unused based on
 Security is a release-blocking requirement.
 
 1. Run discovery and read-only operations without root whenever possible.
-2. Request elevated privileges through PolicyKit (`pkexec`) for graphical execution, using a dedicated policy (`org.ulum.pkexec.policy`) with display authorization (`xhost +SI:localuser:root`) to eliminate terminal-password hangs in the GUI dashboard.
-3. Automatically resolve invoking user context (`PKEXEC_UID` / `SUDO_USER`) so elevated processes preserve and update the user's local inventory database (`~/.local/share/ulum/ulum.db`) and configuration rather than isolating state to `/root`.
+2. Run the desktop GUI unprivileged as the normal user (native Wayland and theme compatibility) and request elevated privileges through PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary (`org.ulum.pkexec.policy`, 12 actions: `apt-update`, `apt-upgrade`, `apt-remove`, `apt-purge`, `apt-fix-broken`, `dpkg-configure`, `snap-refresh`, `snap-remove`, `flatpak-system-update`, `flatpak-system-uninstall`, `kernel-purge`, `deb-install`) — no root GUI or `xhost +SI:localuser:root`.
+3. Automatically resolve invoking user context (`PKEXEC_UID` / `SUDO_USER`) when CLI commands are elevated so processes preserve and update the user's local inventory database (`~/.local/share/ulum/ulum.db`) and configuration rather than isolating state to `/root`.
 4. Never collect or store the user's sudo password.
 5. Use subprocess argument arrays; do not construct shell commands from untrusted input.
 6. Validate identifiers and paths.
@@ -665,20 +668,21 @@ Each adapter should expose capabilities such as:
 
 An adapter must declare unsupported operations rather than pretending to support them.
 
-## 12. Recommended technology stack
+## 12. Technology stack
 
 | Component | Technology |
 |---|---|
 | Language | Python 3.12+ |
-| CLI framework | Typer |
-| Terminal rendering | Rich |
-| Optional TUI | Textual or Rich-based interface |
-| Database | SQLite |
-| Configuration | TOML |
+| CLI framework | Typer (`>=0.12.0`) |
+| Terminal rendering | Rich (`>=13.0.0`) |
+| Desktop GUI | Native GTK 4.14 + Libadwaita 1.5 (`gir1.2-gtk-4.0`, `gir1.2-adw-1`, PyGObject) |
+| Database | SQLite (WAL mode, foreign keys enabled, Schema v3, 12 tables) |
+| Configuration | TOML (`~/.config/ulum/config.toml`) |
+| Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging |
-| Testing | Pytest |
-| Packaging | Debian package and/or pipx for suitable environments |
-| Distribution | GitHub Releases |
+| Testing | Pytest (107 tests across 13 modules) |
+| Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
+| Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/release.yml`) |
 
 Python is recommended for the first implementation because it integrates well with Linux command-line tools and supports rapid adapter development. A later Rust implementation is optional, not a requirement.
 
@@ -702,16 +706,18 @@ Use SQLite for inventory, settings, and operation history. Store only informatio
 
 Use a uniqueness constraint appropriate to source, scope, and package ID.
 
-### 13.2 `updates`
+### 13.2 `updates` (Schema v3 — scope-aware)
 
 - `id`
-- `application_id`
+- `source`
+- `source_scope` (`NOT NULL DEFAULT 'system'`)
+- `package_id`
 - `current_version`
 - `available_version`
 - `detected_at`
-- `status`
 - `details`
 - `urgency` (`Security`, `Critical`, `Feature`, `Optional`, `Unknown`)
+- Constraint: `UNIQUE(source, source_scope, package_id)` with indexes `idx_updates_urgency` and `idx_updates_source_scope`.
 
 ### 13.3 `update_history`
 
@@ -844,9 +850,9 @@ Unified history table extending individual history tables:
 - `finished_at`
 - `error_summary`
 
-### 13.13 Database Migrations (v0.4.0)
+### 13.13 Database Migrations (Schema v3)
 
-Versioned migrations executed sequentially in `src/ulum/db/migrations.py` using `PRAGMA user_version`.
+Versioned migrations executed sequentially in `src/ulum/db/migrations.py` using `PRAGMA user_version` (currently `CURRENT_SCHEMA_VERSION = 3`, 12 tables total, WAL mode with `PRAGMA foreign_keys=ON`).
 
 Avoid storing full file contents, secrets, or unnecessary personal data in the database.
 
@@ -901,65 +907,45 @@ Select an option:
 
 The TUI is optional. Every core operation must remain available from the CLI.
 
-## 16. Project structure
+## 16. Project structure (actual `v0.6.1`)
+
+49 Python files (11,140 LOC total): 35 source modules under `src/` (8,610 LOC) and 14 test files under `tests/` (2,530 LOC).
 
 ```text
-universal-linux-update-manager/
+.
+├── .github/workflows/
+│   └── release.yml
+├── assets/
+│   ├── org.ulum.pkexec.policy
+│   ├── ulum.desktop
+│   └── ulum.svg
+├── dist/                          # Built .deb artifacts (v0.1.0–v0.6.1)
+├── docs/superpowers/
+├── scripts/
+│   └── build_deb.sh
+├── src/ulum/                      # 35 .py files (8,610 LOC)
+│   ├── __init__.py                # __version__ = "0.6.1"
+│   ├── main.py
+│   ├── adapters/                  # base.py, apt.py, flatpak.py, snap.py, appimage.py
+│   ├── cli/                       # app.py (18 commands), display.py
+│   ├── core/                      # config.py, models.py, orchestrator.py, system.py
+│   ├── db/                        # database.py, migrations.py (v3), repository.py
+│   ├── doctor/                    # __init__.py, health.py, repos.py
+│   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, window.py
+│   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py
+│   └── utils/                     # fs.py, helper.py, logging.py, process.py, self_update.py
+├── tests/                         # 14 .py files (2,530 LOC, 107 tests)
+│   ├── conftest.py
+│   ├── integration/
+│   │   └── test_cli.py            # 6 tests
+│   └── unit/                      # 12 modules, 101 tests
+├── AGENTS.md
+├── CHANGELOG.md
+├── LICENSE
 ├── pyproject.toml
 ├── README.md
-├── LICENSE
-├── CONTRIBUTING.md
-├── docs/
-│   ├── PRD.md
-│   ├── ARCHITECTURE.md
-│   ├── INSTALLATION.md
-│   ├── SECURITY.md
-│   └── ADAPTERS.md
-├── src/
-│   └── ulum/
-│       ├── __init__.py
-│       ├── main.py
-│       ├── cli.py
-│       ├── core/
-│       │   ├── system_info.py
-│       │   ├── scanner.py
-│       │   ├── checker.py
-│       │   ├── updater.py
-│       │   └── orchestrator.py
-│       ├── adapters/
-│       │   ├── base.py
-│       │   ├── apt.py
-│       │   ├── flatpak.py
-│       │   ├── snap.py
-│       │   ├── appimage.py
-│       │   └── custom.py
-│       ├── removal/
-│       │   ├── planner.py
-│       │   ├── analyzer.py
-│       │   ├── dependency_manager.py
-│       │   ├── file_detector.py
-│       │   ├── cleanup.py
-│       │   ├── verifier.py
-│       │   └── safety.py
-│       ├── database/
-│       │   ├── models.py
-│       │   ├── migrations.py
-│       │   └── storage.py
-│       ├── security/
-│       │   ├── privileges.py
-│       │   └── paths.py
-│       ├── utils/
-│       │   ├── logger.py
-│       │   └── subprocess.py
-│       └── tui/
-│           └── dashboard.py
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   ├── fixtures/
-│   └── safety/
-└── scripts/
-    └── install.sh
+├── run_gui.sh
+└── Universal Linux Update Manager.md
 ```
 
 ## 17. Development roadmap
@@ -1106,7 +1092,7 @@ All destructive logic must be tested with temporary directories and mocked packa
 | Run broad autoremove silently? | Never |
 | Perform cleanup without preview? | Never |
 | Support multiple distributions? | Mint & Ubuntu full MVP, expandable |
-| Provide GUI in MVP? | Implemented in v0.2+ (GTK3 + WebKit2 Dashboard) |
+| Provide GUI in MVP? | Implemented (Native GTK4 + Libadwaita 1.5; legacy GTK3/WebKit2 removed in v0.6.0) |
 
 ## 21. Risks and mitigations
 
@@ -1123,16 +1109,16 @@ All destructive logic must be tested with temporary directories and mocked packa
 
 ## 22. Future enhancements
 
-- [x] GUI desktop application (GTK3 + WebKit2 glassmorphic dashboard).
+- [x] GUI desktop application (Native GTK4 + Libadwaita 1.5; legacy GTK3/WebKit2 removed in v0.6.0).
 - [x] Scheduled update checks and background automation (user systemd timer).
 - [x] Health repair and auto-fix diagnostics (`ulum doctor --fix`).
+- [x] Security update prioritization (`--security-only`, APT-only in v0.4+).
+- [x] Self-update rollback assistance (`dpkg-repack` `.deb` archives via `ulum self-update --rollback`).
 - [ ] Optional filesystem snapshot integration (decoupled from default update workflow).
 - [ ] Fedora, Arch, and openSUSE adapters (DNF, Pacman, Zypper).
 - [ ] More application-specific updater integrations.
 - [ ] System tray notifications.
-- [ ] Security update prioritization.
 - [ ] Exportable inventory, update, and removal reports.
-- [ ] Rollback assistance where supported by the package manager or filesystem.
 - [ ] Repository/source management with separate safety and trust requirements.
 
 ## 23. Recommended MVP scope

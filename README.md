@@ -2,21 +2,42 @@
 
 <div align="center">
 
+[![Version](https://img.shields.io/badge/version-0.6.1-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.6.1)
+[![Tests](https://img.shields.io/badge/tests-107%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
-[![GUI](https://img.shields.io/badge/GUI-GTK4%20%2B%20Libadwaita-purple.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
+[![GUI](https://img.shields.io/badge/GUI-GTK4%20%2B%20Libadwaita%201.5-purple.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![Built by](https://img.shields.io/badge/Built%20by-Abdurrahman-7c3aed.svg?style=flat-square&logo=github)](https://github.com/Akai-Abd)
 
 **An intelligent, multi-source package manager and safe uninstaller for Linux.**  
 Seamlessly orchestrate software updates and clean removals across **APT**, **Flatpak**, **Snap**, and **AppImage** from a unified CLI and modern native **GTK4 + Libadwaita** desktop GUI.
 
-[Features](#-key-features) • [Quickstart](#-quickstart) • [CLI Reference](#-cli-reference) • [GUI Dashboard](#-desktop-gui) • [Safety Architecture](#-safety--residual-protection) • [Contributing](#-development)
+[Stats](#-project-stats) • [Features](#-key-features) • [Quickstart](#-quickstart) • [CLI Reference](#-cli-reference) • [GUI Dashboard](#-desktop-gui) • [Safety Architecture](#-safety--residual-protection) • [Testing](#-development--testing)
 
 ---
 
 </div>
+
+## 📊 Project Stats
+
+Snapshot verified against commit `95b2fcf` (`v0.6.1`, 2026-12-21):
+
+| Metric | Value |
+| :--- | :--- |
+| **Current Version** | `0.6.1` (`dist/ulum_0.6.1_all.deb`, 63.5 KB / 65,014 bytes) |
+| **Releases / Git History** | 13 tagged releases (`v0.1.0`–`v0.6.1`), 52 commits on `main` |
+| **Codebase Size** | 49 Python files — 11,140 LOC total (`src/`: 35 files / 8,610 LOC; `tests/`: 14 files / 2,530 LOC) |
+| **Test Suite** | **107 passed** in 21.90s (13 test modules: 12 unit + 1 integration) |
+| **CLI Commands** | 18 Typer commands (`ulum`) + `ulum-gui` launcher |
+| **GUI Architecture** | Native GTK 4.14 + Libadwaita 1.5 (`src/ulum/gui/`, 6 modules, 7 views, zero WebKit2/HTTP server) |
+| **Database Schema** | SQLite WAL mode, Schema **v3** (`PRAGMA user_version = 3`), 12 tables |
+| **Privilege Helper** | `/usr/bin/ulum-helper` via `pkexec` with 12 allow-listed actions |
+| **Supported Platforms** | Linux Mint `22`–`22.3`, Ubuntu `24.04`–`24.04.3` |
+| **GUI Startup Benchmark (`v0.6.1`)** | `MainWindow.__init__`: 299.3 ms (down from 4,865.8 ms, ~16× faster) on X11 `:0` with 2,382 apps, 77 leftovers, 50 history rows |
+
+---
 
 ## 🌟 Key Features
 
@@ -35,7 +56,7 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 - **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with dependency analysis and reverse-dependency protection.
 - **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, and `~/.cache` for orphaned folders and configuration files left behind after uninstalls, with built-in system directory protection.
 - **Native GTK4 + Libadwaita Desktop GUI (Phase 3)**: Responsive `Adw.NavigationSplitView` shell with 7 sidebar views, `Adw.Breakpoint` mobile/narrow collapse, `Adw.PreferencesGroup`/`ActionRow`/`SwitchRow` cards, `Gtk.ColumnView` + `Gio.ListStore` package tables, async `Adw.AlertDialog` confirmations, `Adw.ToastOverlay` notifications, transparent Health Score breakdown (0-100), and zero WebKit2/HTTP server dependencies.
-- **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and hardened localhost API origin/`Host`/CSRF checks.
+- **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and complete removal of the legacy local HTTP API server / WebKit2 attack surface (v0.6.0).
 - **Comprehensive 8-Point Health Diagnostics (`ulum doctor [--json]`)**: Full-system health audit inspecting OS distribution, package managers, repository health, `/boot` partition, SQLite schema integrity, stale lock resolution, inventory scan freshness, and release updates.
 - **Native Dependency Inspection**: Inspect package dependencies and installed reverse-dependencies before modifying the system.
 - **Local SQLite Tracking**: Maintains a persistent local inventory and auditable history of updates, removals, and discovered cleanup candidates.
@@ -120,28 +141,28 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 
 ## 💻 CLI Reference
 
+All **18** registered `ulum` commands:
+
 | Command | Description |
 | :--- | :--- |
+| `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
+| `ulum version` | Display the installed ULUM version (`0.6.1`). |
+| `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (repairs stale locks/dpkg, disables broken 404 PPAs, restores backups, or outputs structured JSON). |
 | `ulum scan` | Index all installed packages across APT, Flatpak, Snap, and AppImage into local inventory. |
-| `ulum check [--refresh]` | Query available updates across all active package managers with estimated download sizes. |
-| `ulum list [--updates]` | Display installed applications or pending updates in rich tables. |
+| `ulum check [--refresh] [--source <src>] [--security-only]` | Query available updates across active package managers with estimated download sizes and optional security filtering. |
+| `ulum list [--updates] [--source <src>] [--security-only]` | Display installed applications or pending updates in rich tables. |
 | `ulum info <id>` | Inspect metadata for a package (e.g. `apt:curl` or `flatpak:org.mozilla.firefox`). |
-| `ulum update --all` | Update all eligible packages across all sources with bandwidth/metered safety checks. |
-| `ulum update --security-only` | Update only packages tagged as Security or Critical (APT-only in v0.4). |
-| `ulum update <id>` | Update a specific application through its native manager. |
-| `ulum update --dry-run` | Preview proposed updates without modifying the system. |
-| `ulum schedule [--install]` | Configure systemd automated background update checks and desktop notifications. |
+| `ulum update [<id>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Update a specific application, one source, security-only candidates (APT-only), or all eligible packages with bandwidth/metered safety checks. |
+| `ulum schedule [--install] [--uninstall] [--status]` | Manage the systemd user timer for automated background update checks and desktop notifications. |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or cleanly unintegrate/remove existing launchers. |
-| `ulum remove <id>` | Perform standard native uninstallation. |
-| `ulum remove <id> --complete` | Complete removal (purge configs and verified application data). |
+| `ulum remove <id> [--complete] [--dry-run] [--yes]` | Perform standard native uninstallation or complete removal (purge configs and verified application data). |
 | `ulum leftovers` | Discover orphaned residual configuration and data directories. |
-| `ulum cleanup [--yes]` | Review and permanently delete verified residual leftovers. |
-| `ulum cleanup --kernels [--yes]` | Purge obsolete Linux kernels and free `/boot` partition space while protecting running and fallback kernels. |
-| `ulum self-update [--check] [--rollback]` | Check for newer ULUM releases on GitHub, perform automated in-place upgrades, or roll back to an archived `.deb`. |
+| `ulum cleanup [--kernels] [--dry-run] [--yes]` | Review and delete verified residual leftovers, or purge obsolete Linux kernels while protecting running and fallback kernels. |
+| `ulum self-update [--check] [--rollback] [--yes]` | Check for newer ULUM releases on GitHub, perform SHA256-verified in-place upgrades, or roll back to an archived `.deb`. |
 | `ulum dependencies <id>` | Inspect native package dependencies and reverse dependencies. |
-| `ulum history` | View historical record of software updates. |
-| `ulum removal-history` | View historical record of package uninstalls and deletions. |
+| `ulum history [--limit <n>]` | View historical record of software updates. |
+| `ulum removal-history [--limit <n>]` | View historical record of package uninstalls and deletions. |
 
 ---
 
@@ -206,7 +227,7 @@ tests/unit/test_process_and_helper.py .....
 tests/unit/test_safety.py .....
 tests/unit/test_system_and_config.py ...
 
-============================== 107 passed ==============================
+========================= 107 passed in 21.90s =========================
 ```
 
 ---
