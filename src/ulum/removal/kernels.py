@@ -45,7 +45,7 @@ class KernelCleaner:
         return []
 
     @classmethod
-    def list_kernel_packages(cls) -> List[Dict[str, str]]:
+    def list_kernel_packages(cls) -> List[Dict[str, Any]]:
         """Queries dpkg for installed and lingering kernel packages."""
         if not command_exists("dpkg-query"):
             return []
@@ -179,12 +179,12 @@ class KernelCleaner:
         if total_freed_bytes == 0 and removable_releases:
             total_freed_bytes = len(removable_releases) * 450 * 1024 * 1024
 
-        # Check DKMS modules
+        # Check DKMS modules using exact release boundaries to avoid e.g. 6.8.0-15 matching 6.8.0-151-generic
         dkms_modules = cls.check_dkms_modules()
         dkms_warnings = []
         for mod in dkms_modules:
             for rem in removable_releases:
-                if rem in mod:
+                if re.search(rf"(?<![\w.-]){re.escape(rem)}(?![\w-])", mod):
                     dkms_warnings.append(f"DKMS module '{mod}' references removable kernel {rem}")
 
         # Check snapshot tool
@@ -208,7 +208,7 @@ class KernelCleaner:
 
         result = {
             "running_kernel": running,
-            "kept_kernels": sorted(list(kept_releases)),
+            "kept_kernels": sorted(list(kept_releases), key=release_key),
             "removable_kernels": removable_releases,
             "packages_to_remove": packages_to_remove,
             "residual_packages": [p["package"] for p in residual_pkgs],

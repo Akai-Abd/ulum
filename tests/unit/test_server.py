@@ -84,16 +84,43 @@ def test_api_server_endpoints(temp_db, tmp_path, monkeypatch):
       assert json.loads(res.read().decode("utf-8"))["deleted"] == 1
     assert not cand_file.exists()
 
-    # 6. Test that external Origin is rejected with HTTP 403
-    bad_req = urllib.request.Request(
+    # 6. Test that external Origin and prefix-spoofed Origin are rejected with HTTP 403
+    for bad_origin in ("https://malicious-website.com", "http://127.0.0.1.evil.com", "http://localhost.evil.com"):
+        bad_req = urllib.request.Request(
+            f"{base_url}/api/settings",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "Origin": bad_origin},
+        )
+        try:
+            urllib.request.urlopen(bad_req)
+            assert False, f"Expected HTTP 403 Forbidden for {bad_origin}"
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
+    # 7. Test invalid Content-Length returns HTTP 400 and invalid Host returns HTTP 403
+    bad_len_req = urllib.request.Request(
         f"{base_url}/api/settings",
         data=b"{}",
-        headers={"Content-Type": "application/json", "Origin": "https://malicious-website.com"},
+        headers={"Content-Type": "application/json", "Content-Length": "abc"},
     )
     try:
-        urllib.request.urlopen(bad_req)
-        assert False, "Expected HTTP 403 Forbidden"
+        urllib.request.urlopen(bad_len_req)
+        assert False, "Expected HTTP 400 Bad Request"
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+
+    bad_host_req = urllib.request.Request(
+        f"{base_url}/api/stats",
+        headers={"Host": "evil-rebind.example.com"},
+    )
+    try:
+        urllib.request.urlopen(bad_host_req)
+        assert False, "Expected HTTP 403 Forbidden for invalid Host"
     except urllib.error.HTTPError as e:
         assert e.code == 403
+
+    # 8. Verify web UI passes sha256 on self-update and escapes diagnostics fields
+    assert "sha256: data.sha256" in html
+    assert "escapeHtml(sys.distro_name)" in html
 
     server.shutdown()

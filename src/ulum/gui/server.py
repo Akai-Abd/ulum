@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socketserver
+import threading
 from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
@@ -24,11 +25,15 @@ from ulum.utils.self_update import SelfUpdater
 
 WEB_DIR = Path(__file__).parent / "web"
 
+CURRENT_OPERATION_LOCK = threading.Lock()
 CURRENT_OPERATION: Dict[str, Any] = {
     "running": False,
     "task": "Idle",
     "logs": [],
 }
+
+MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MB
+_ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 class UlumApiHandler(http.server.BaseHTTPRequestHandler):
     repo: Repository
@@ -42,7 +47,15 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
     def _is_local_origin(self, origin: str) -> bool:
         if not origin:
             return True
-        return origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")
+        parsed = urlparse(origin)
+        return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _ALLOWED_LOCAL_HOSTS
+
+    def _is_local_host(self) -> bool:
+        host_header = (self.headers.get("Host") or "").strip()
+        if not host_header:
+            return True
+        parsed = urlparse(f"http://{host_header}")
+        return (parsed.hostname or "").lower() in _ALLOWED_LOCAL_HOSTS
 
     def send_json(self, data: Any, status: int = 200) -> None:
         payload = json.dumps(data).encode("utf-8")
@@ -69,6 +82,9 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._is_local_host():
+            self.send_error(403, "Invalid Host header")
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -198,7 +214,13 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/progress":
-            self.send_json(CURRENT_OPERATION)
+            with CURRENT_OPERATION_LOCK:
+                snapshot = {
+                    "running": CURRENT_OPERATION["running"],
+                    "task": CURRENT_OPERATION["task"],
+                    "logs": list(CURRENT_OPERATION["logs"]),
+                }
+            self.send_json(snapshot)
             return
 
         if path == "/api/download_size":
@@ -229,6 +251,9 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_POST(self) -> None:
+        if not self._is_local_host():
+            self.send_error(403, "Invalid Host header")
+            return
         origin = self.headers.get("Origin")
         if origin and not self._is_local_origin(origin):
             self.send_error(403, "Cross-origin requests forbidden")
@@ -236,20 +261,30 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
 
         expected_token = getattr(self, "auth_token", None)
         if expected_token and (origin or self.headers.get("Referer")):
-            token = self.headers.get("X-ULUM-Token")
-            if not token or token != expected_token:
+            token = self.headers.get("X-ULUM-Token") or ""
+            if not token or not secrets.compare_digest(token, expected_token):
                 self.send_error(403, "Invalid or missing authorization token")
                 return
 
         parsed = urlparse(self.path)
         path = parsed.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length header")
+            return
+        if content_length < 0 or content_length > MAX_REQUEST_BODY_BYTES:
+            self.send_error(413, "Request body too large")
+            return
         body = self.rfile.read(content_length) if content_length > 0 else b"{}"
         try:
             payload = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
             payload = {}
+        if not isinstance(payload, dict):
+            self.send_error(400, "JSON body must be an object")
+            return
 
         if path == "/api/scan":
             counts = self.orchestrator.scan_all()
@@ -268,21 +303,27 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
             source = payload.get("source")
             targets = [identifier] if identifier else None
 
-            CURRENT_OPERATION["running"] = True
-            CURRENT_OPERATION["task"] = f"Updating {identifier or source or 'all software'}..."
-            CURRENT_OPERATION["logs"] = [f"Beginning updates for: {identifier or source or 'all software'}"]
+            with CURRENT_OPERATION_LOCK:
+                CURRENT_OPERATION["running"] = True
+                CURRENT_OPERATION["task"] = f"Updating {identifier or source or 'all software'}..."
+                CURRENT_OPERATION["logs"] = [f"Beginning updates for: {identifier or source or 'all software'}"]
 
             try:
                 results = self.orchestrator.execute_updates(
                     targets=targets, source=source, dry_run=False
                 )
                 success = len(results) > 0 and all(r.success for _, r in results)
+                new_logs = []
                 for src, res in results:
                     status_text = "succeeded" if res.success else f"failed: {res.error_summary or res.stderr}"
-                    CURRENT_OPERATION["logs"].append(f"[{src.upper()}] {status_text}")
-                self.send_json({"success": success, "logs": CURRENT_OPERATION["logs"]})
+                    new_logs.append(f"[{src.upper()}] {status_text}")
+                with CURRENT_OPERATION_LOCK:
+                    CURRENT_OPERATION["logs"].extend(new_logs)
+                    logs_copy = list(CURRENT_OPERATION["logs"])
+                self.send_json({"success": success, "logs": logs_copy})
             finally:
-                CURRENT_OPERATION["running"] = False
+                with CURRENT_OPERATION_LOCK:
+                    CURRENT_OPERATION["running"] = False
             return
 
         if path == "/api/plan_removal":
@@ -339,20 +380,27 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
             else:
                 cands = self.repo.get_cleanup_candidates(confidence="verified")
             deleted = 0
+            errors = []
             for c in cands:
                 p = Path(c["path"])
-                valid, _ = SafetyValidator.validate_cleanup_path(p)
-                if valid and p.exists():
-                    try:
-                        if p.is_dir() and not p.is_symlink():
-                            shutil.rmtree(p)
-                        else:
-                            p.unlink()
-                        self.repo.mark_candidate_removed(str(p))
-                        deleted += 1
-                    except Exception as e:
-                        logger.error("Failed to delete %s: %s", p, e)
-            self.send_json({"success": True, "deleted": deleted})
+                valid, reason = SafetyValidator.validate_cleanup_path(p)
+                if not valid:
+                    logger.warning("Skipped cleanup path %s: %s", p, reason)
+                    continue
+                if not p.exists() and not p.is_symlink():
+                    self.repo.mark_candidate_removed(str(p))
+                    continue
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                    self.repo.mark_candidate_removed(str(p))
+                    deleted += 1
+                except Exception as e:
+                    logger.error("Failed to delete %s: %s", p, e)
+                    errors.append(f"{p}: {e}")
+            self.send_json({"success": len(errors) == 0, "deleted": deleted, "errors": errors})
             return
 
         if path == "/api/settings":

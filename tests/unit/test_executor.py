@@ -304,3 +304,50 @@ def test_orchestrator_bulk_update_honors_excluded_packages(temp_db, monkeypatch)
     assert len(remaining) == 1
     assert remaining[0]["package_id"] == "firefox"
 
+
+def test_orchestrator_unknown_source_returns_failure_and_removal_records_op(temp_db, monkeypatch):
+    import datetime
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"]))
+
+    res_unknown_target = orc.execute_updates(targets=["bogus:pkg"], dry_run=True)
+    assert len(res_unknown_target) == 1
+    assert res_unknown_target[0][1].success is False
+    assert "Unknown package source" in (res_unknown_target[0][1].error_summary or "")
+
+    res_unknown_src = orc.execute_updates(source="bogus", dry_run=True)
+    assert len(res_unknown_src) == 1
+    assert res_unknown_src[0][1].success is False
+
+    # Cached updates must honor excluded_packages
+    curl_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    ff_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "firefox", "firefox", "120.0")
+    repo.save_updates([UpdateRecord(curl_app, "1.1"), UpdateRecord(ff_app, "121.0")])
+    repo.set_setting("last_check_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    orc.config.excluded_packages = ["apt:firefox"]
+    cached = orc.check_updates_detailed(refresh=False)
+    assert cached["is_cached"] is True
+    assert [u.application.package_id for u in cached["updates"]] == ["curl"]
+
+    # execute_removal must record operation_history
+    monkeypatch.setattr(orc.adapters["apt"], "execute_native_removal", lambda plan: ExecutionResult(success=True, exit_code=0, removed_items=["curl"]))
+    plan = RemovalPlan(
+        application=curl_app,
+        complete=False,
+        native_command=["apt-get", "remove", "-y", "curl"],
+        packages_to_remove=["curl"],
+        dependencies_to_remove=[],
+        cleanup_items=[],
+        preserved_items=[],
+    )
+    rem_res = orc.execute_removal(plan, dry_run=False)
+    assert rem_res.success is True
+    ops = repo.get_operation_history(operation_type="removal")
+    assert len(ops) == 1
+    assert ops[0]["target_id"] == "apt:curl"
+
+

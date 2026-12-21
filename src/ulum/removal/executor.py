@@ -39,7 +39,7 @@ class RemovalExecutor:
                     preserved_items.append(str(item.path))
                     continue
 
-                if not item.path.exists():
+                if not item.path.exists() and not item.path.is_symlink():
                     continue
 
                 try:

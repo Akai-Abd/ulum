@@ -115,7 +115,9 @@ class AptRepoDoctor:
             if os.geteuid() == 0 or os.access(file_path.parent, os.W_OK):
                 shutil.copy2(file_path, backup_path)
             else:
-                run_cmd(["cp", str(file_path), str(backup_path)], require_root=True)
+                cp_res = run_cmd(["cp", str(file_path), str(backup_path)], require_root=True)
+                if cp_res.returncode != 0:
+                    raise RuntimeError((cp_res.stderr or "").strip() or f"cp exited with code {cp_res.returncode}")
             logger.info("Created repository backup: %s", backup_path)
             return backup_path
         except Exception as e:
@@ -179,11 +181,18 @@ class AptRepoDoctor:
                         file_path.write_text(new_content, encoding="utf-8")
                     else:
                         import tempfile
-                        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
-                            tf.write(new_content)
-                            tmp_name = tf.name
-                        run_cmd(["cp", tmp_name, str(file_path)], require_root=True)
-                        os.unlink(tmp_name)
+                        tmp_name = None
+                        try:
+                            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+                                tf.write(new_content)
+                                tmp_name = tf.name
+                            cp_res = run_cmd(["cp", tmp_name, str(file_path)], require_root=True)
+                            if cp_res.returncode != 0:
+                                err = (cp_res.stderr or "").strip() or f"cp exited with code {cp_res.returncode}"
+                                return False, f"Failed updating {file_path}: {err}"
+                        finally:
+                            if tmp_name and os.path.exists(tmp_name):
+                                os.unlink(tmp_name)
                     return True, f"Disabled broken repository in {file_path.name}"
             return False, "Line number out of range or already disabled"
         except Exception as e:
@@ -216,7 +225,11 @@ class AptRepoDoctor:
                     if os.geteuid() == 0 or os.access(target_file.parent, os.W_OK):
                         shutil.copy2(bfile, target_file)
                     else:
-                        run_cmd(["cp", str(bfile), str(target_file)], require_root=True)
+                        cp_res = run_cmd(["cp", str(bfile), str(target_file)], require_root=True)
+                        if cp_res.returncode != 0:
+                            err = (cp_res.stderr or "").strip() or f"cp exited with code {cp_res.returncode}"
+                            errors.append(f"Failed restoring {target_file}: {err}")
+                            continue
                     seen_targets.add(str(target_file))
                     restored.append({"target": str(target_file), "from_backup": str(bfile)})
                     logger.info("Restored %s from %s", target_file, bfile)

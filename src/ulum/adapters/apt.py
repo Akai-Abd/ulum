@@ -107,9 +107,12 @@ class AptAdapter(BaseAdapter):
             for line in upgradable_res.stdout.splitlines():
                 parsed = parse_apt_upgradable_line(line)
                 if parsed:
-                    security_map[parsed["package_id"]] = parsed["urgency"]
+                    pkg_base = parsed["package_id"]
+                    urg = parsed["urgency"]
+                    if security_map.get(pkg_base) != "Security":
+                        security_map[pkg_base] = urg
                     if parsed.get("arch"):
-                        security_map[f"{parsed['package_id']}:{parsed['arch']}"] = parsed["urgency"]
+                        security_map[f"{pkg_base}:{parsed['arch']}"] = urg
 
         res = run_cmd(["apt-get", "-s", "dist-upgrade"], env=c_env)
         if res.returncode != 0:
@@ -159,13 +162,23 @@ class AptAdapter(BaseAdapter):
                 from ulum.utils.logging import logger
                 logger.warning("Pre-upgrade apt-get update exited %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
         cmd = self.build_update_command(targets)
-        res = run_cmd(cmd, require_root=True, timeout=1800, env={"DEBIAN_FRONTEND": "noninteractive"})
+        res = run_cmd(
+            cmd,
+            require_root=True,
+            timeout=1800,
+            env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
+        )
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            error_summary=err_summary,
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
@@ -182,10 +195,11 @@ class AptAdapter(BaseAdapter):
         # Check reverse dependencies
         rdep_res = run_cmd(["apt-cache", "rdepends", "--installed", target.package_id])
         if rdep_res.returncode == 0:
+            self_names = {target.package_id, target.package_id.split(":", 1)[0]}
             lines = [l.strip().lstrip("|").strip() for l in rdep_res.stdout.splitlines() if l.strip()]
             rdeps = [
                 l for l in lines
-                if l != target.package_id and not l.startswith("<") and not l.endswith(":")
+                if l not in self_names and not l.startswith("<") and not l.endswith(":")
             ]
             if rdeps:
                 has_critical_rdeps = True
@@ -225,14 +239,19 @@ class AptAdapter(BaseAdapter):
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        res = run_cmd(plan.native_command, require_root=True)
+        res = run_cmd(plan.native_command, require_root=True, env={"LC_ALL": "C.UTF-8"})
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"APT removal failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
             removed_items=plan.packages_to_remove,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            error_summary=err_summary,
         )
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:
@@ -245,11 +264,12 @@ class AptAdapter(BaseAdapter):
                 if line.startswith("Depends:"):
                     deps.append(line.split("Depends:", 1)[1].strip())
 
+        self_names = {package_id, package_id.split(":", 1)[0]}
         res_rdep = run_cmd(["apt-cache", "rdepends", "--installed", package_id])
         if res_rdep.returncode == 0:
             for line in res_rdep.stdout.splitlines():
                 line = line.strip().lstrip("|").strip()
-                if line and line != package_id and not line.endswith(":"):
+                if line and line not in self_names and not line.startswith("<") and not line.endswith(":"):
                     rdeps.append(line)
 
         return {"depends": deps, "rdepends": rdeps}

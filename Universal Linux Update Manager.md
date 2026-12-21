@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.4.3  
-**Status:** Complete (v0.4.3 Implemented, Audited & Verified — Full Multi-Arch, User-Scope Flatpak & Cache-Safe Update Pipeline)  
+**Status:** Complete (v0.4.3 + Post-Release Security & Reliability Audit Hardened — 91/91 Tests Passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -399,6 +399,13 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Stale scan (-10 pts)
   - Verified leftovers > 1 GB (-5 pts)
 - Prominent disclosure on Home and Updates views: *"Security urgency tagging is APT-only in v0.4"*.
+
+### 7.18 Security & reliability hardening (post-v0.4.3 audit)
+
+- **Local API & Web Dashboard**: Strict `urlparse` hostname checks on `Origin` and `Host` (`127.0.0.1`, `localhost`, `::1`), constant-time token checks (`secrets.compare_digest`), 1 MB `Content-Length` enforcement (400/413), thread-safe `CURRENT_OPERATION` snapshots, HTML escaping in diagnostics rows, and `sha256` forwarding on web self-update.
+- **Self-Updater**: Restricts HTTPS downloads to trusted GitHub release hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), streams downloads with a 100 MB cap and incremental SHA256 verification, and prefers labeled `SHA256` checksums in release notes.
+- **AppImage Security**: Blocks path traversal in `unintegrate_appimage`, escapes XDG `.desktop` field codes/quotes/newlines in `integrate_appimage`, and scopes execute bits to existing read permissions.
+- **Privileged Safety & Diagnostics**: Treats `PermissionError` (`EPERM`) during lock PID checks as active holders (never stale locks), verifies `cp` exit codes in `AptRepoDoctor`, enforces exact release boundaries in DKMS warnings, routes elevated `--user` Flatpak operations through `runuser`, preserves multi-arch `Security` urgency tags, filters cached updates by `excluded_packages`, records removals in `operation_history`, handles dangling symlinks during cleanup, escapes Pango markup in GTK labels, and returns accurate non-zero CLI exit codes on failures.
 
 ## 8. CLI command specification
 

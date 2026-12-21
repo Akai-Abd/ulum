@@ -16,6 +16,7 @@ from ulum import __version__
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.cli.display import format_bytes
 from ulum.core.config import load_config
+from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator
 from ulum.core.system import get_system_info
 from ulum.db.database import get_data_dir, get_db_path, init_db
@@ -36,8 +37,8 @@ def calculate_health_score(repo: Repository, doctor_report: Optional[DoctorRepor
 
     # 1. Pending updates by urgency
     updates = repo.get_updates()
-    sec_only_count = sum(1 for u in updates if u.get("urgency") == "Security")
-    crit_count = sum(1 for u in updates if u.get("urgency") == "Critical")
+    sec_only_count = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Security")
+    crit_count = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Critical")
 
     sec_deduction = min(30, sec_only_count * 5)
     if sec_deduction > 0:
@@ -393,13 +394,14 @@ class MainWindow(Gtk.Window):
         scroller.add(box)
         self.notebook.append_page(scroller, self._create_tab_label("Home", "go-home-symbolic"))
 
-    def reload_home_data(self):
+    def reload_home_data(self, doctor_rep: Optional[DoctorReport] = None):
         """Refreshes all cards on the Home Bento dashboard."""
-        doctor_rep = SystemDoctor.run_all_checks(check_online=False)
+        if doctor_rep is None:
+            doctor_rep = SystemDoctor.run_all_checks(check_online=False)
         health_data = calculate_health_score(self.repo, doctor_rep)
 
         score = health_data["score"]
-        status = health_data["status"]
+        status = GLib.markup_escape_text(str(health_data["status"]))
         color = "#2ec27e" if score >= 85 else ("#ff7800" if score >= 60 else "#e01b24")
         self.lbl_health_score.set_markup(
             f"<span size='24000' weight='heavy' color='{color}'>{score}</span>"
@@ -615,7 +617,7 @@ class MainWindow(Gtk.Window):
         sec_targets = [
             f"{u['source']}:{u['package_id']}"
             for u in updates
-            if u.get("urgency") in ["Security", "Critical"]
+            if is_security_only(u.get("urgency", "Unknown"))
         ]
         if not sec_targets:
             show_info_dialog(self, "No Security Updates", "No pending Security or Critical updates detected.")
@@ -859,17 +861,24 @@ class MainWindow(Gtk.Window):
         if not adapter:
             return
 
-        deps = adapter.get_dependencies(pkg)
-        msg_lines = []
-        for dtype, items in deps.items():
-            msg_lines.append(f"{dtype.capitalize()} ({len(items)}):")
-            for it in items[:15]:
-                msg_lines.append(f"  • {it}")
-            if len(items) > 15:
-                msg_lines.append(f"  ... and {len(items) - 15} more")
-            msg_lines.append("")
+        def task():
+            return adapter.get_dependencies(pkg)
 
-        show_info_dialog(self, f"Dependencies for {qualified_id}", "\n".join(msg_lines) if msg_lines else "None reported.")
+        def done(deps, error):
+            if error:
+                show_error_dialog(self, "Dependency Lookup Failed", str(error))
+                return
+            msg_lines = []
+            for dtype, items in (deps or {}).items():
+                msg_lines.append(f"{dtype.capitalize()} ({len(items)}):")
+                for it in items[:15]:
+                    msg_lines.append(f"  • {it}")
+                if len(items) > 15:
+                    msg_lines.append(f"  ... and {len(items) - 15} more")
+                msg_lines.append("")
+            show_info_dialog(self, f"Dependencies for {qualified_id}", "\n".join(msg_lines) if msg_lines else "None reported.")
+
+        self.run_in_background(task, done)
 
     def on_integrate_appimages_clicked(self):
         def task():
@@ -977,28 +986,35 @@ class MainWindow(Gtk.Window):
             return
 
         def task():
+            from ulum.utils.logging import logger
             deleted = 0
+            failed = 0
             for c in cands:
                 p = Path(c["path"])
                 valid, _ = SafetyValidator.validate_cleanup_path(p)
-                if valid and p.exists():
-                    try:
-                        if p.is_dir() and not p.is_symlink():
-                            shutil.rmtree(p)
-                        else:
-                            p.unlink()
-                        self.repo.mark_candidate_removed(str(p))
-                        deleted += 1
-                    except Exception:
-                        pass
+                if not valid:
+                    continue
+                if not p.exists() and not p.is_symlink():
+                    self.repo.mark_candidate_removed(str(p))
+                    continue
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                    self.repo.mark_candidate_removed(str(p))
+                    deleted += 1
+                except Exception as e:
+                    logger.error("Failed removing leftover %s: %s", p, e)
+                    failed += 1
             remaining = self.repo.get_cleanup_candidates()
-            return deleted, remaining
+            return deleted, failed, remaining
 
         def done(result, error):
             if error:
                 show_error_dialog(self, "Cleanup Failed", str(error))
             else:
-                deleted, remaining = result
+                deleted, failed, remaining = result
                 self.leftover_store.clear()
                 for c in remaining:
                     self.leftover_store.append([
@@ -1009,7 +1025,10 @@ class MainWindow(Gtk.Window):
                         c["evidence"],
                     ])
                 self.reload_home_data()
-                show_info_dialog(self, "Cleanup Complete", f"Successfully removed {deleted} residual item(s).")
+                if failed:
+                    show_error_dialog(self, "Cleanup Partially Completed", f"Removed {deleted} item(s), but {failed} failed to delete.")
+                else:
+                    show_info_dialog(self, "Cleanup Complete", f"Successfully removed {deleted} residual item(s).")
 
         self.run_in_background(task, done)
 
@@ -1113,7 +1132,7 @@ class MainWindow(Gtk.Window):
                         c.status.upper(),
                         c.message,
                     ])
-                self.reload_home_data()
+                self.reload_home_data(doctor_rep=report)
 
         self.run_in_background(task, done)
 
@@ -1172,9 +1191,9 @@ class MainWindow(Gtk.Window):
         self.btn_hist_all = Gtk.RadioButton.new_with_label(None, "All Operations")
         self.btn_hist_upd = Gtk.RadioButton.new_with_label_from_widget(self.btn_hist_all, "Updates Only")
         self.btn_hist_rem = Gtk.RadioButton.new_with_label_from_widget(self.btn_hist_all, "Removals Only")
-        self.btn_hist_all.connect("toggled", lambda b: self.reload_history_data())
-        self.btn_hist_upd.connect("toggled", lambda b: self.reload_history_data())
-        self.btn_hist_rem.connect("toggled", lambda b: self.reload_history_data())
+        self.btn_hist_all.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
+        self.btn_hist_upd.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
+        self.btn_hist_rem.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
 
         tbar.pack_start(self.btn_hist_all, False, False, 0)
         tbar.pack_start(self.btn_hist_upd, False, False, 0)
@@ -1281,10 +1300,10 @@ class MainWindow(Gtk.Window):
         info = get_system_info()
         cfg_lbl = Gtk.Label()
         cfg_lbl.set_markup(
-            f"<b>Database Storage:</b> <tt>{db_path}</tt>\n"
-            f"<b>Platform Base:</b> {info.distro_name} {info.distro_version}\n"
-            f"<b>Architecture:</b> {info.arch} ({platform.machine()})\n"
-            f"<b>Kernel:</b> {info.kernel}\n"
+            f"<b>Database Storage:</b> <tt>{GLib.markup_escape_text(str(db_path))}</tt>\n"
+            f"<b>Platform Base:</b> {GLib.markup_escape_text(info.distro_name)} {GLib.markup_escape_text(info.distro_version)}\n"
+            f"<b>Architecture:</b> {GLib.markup_escape_text(info.arch)} ({GLib.markup_escape_text(platform.machine())})\n"
+            f"<b>Kernel:</b> {GLib.markup_escape_text(info.kernel)}\n"
             f"<b>Schema Version:</b> v2 (v0.4.0 Migration Active)"
         )
         cfg_lbl.set_xalign(0)
@@ -1372,8 +1391,9 @@ class MainWindow(Gtk.Window):
                 err = error or (exec_res.error_summary if exec_res else "Self-update failed")
                 show_error_dialog(self, "Upgrade Failed", str(err))
             else:
+                escaped_ver = GLib.markup_escape_text(str(ver))
                 self.lbl_self_status.set_markup(
-                    f"<b>Current Version:</b> v{ver} <span color='green'>(Upgraded)</span>\n"
+                    f"<b>Current Version:</b> v{escaped_ver} <span color='green'>(Upgraded)</span>\n"
                     f"<small>Please restart ULUM to run the upgraded executable.</small>"
                 )
                 self.btn_upgrade_self.set_sensitive(False)
@@ -1387,23 +1407,24 @@ class MainWindow(Gtk.Window):
 
     def on_rollback_clicked(self):
         rollback_dir = get_data_dir() / "rollback"
-        if not rollback_dir.exists() or not list(rollback_dir.glob("*")):
-            show_info_dialog(self, "No Rollback", "No previous rollback binary found.")
+        artifacts = sorted(rollback_dir.glob("*.deb")) if rollback_dir.exists() else []
+        if not artifacts:
+            show_info_dialog(
+                self,
+                "Rollback Unavailable",
+                "No archived .deb rollback package is available yet. "
+                "To downgrade manually, download the previous release .deb from GitHub and run 'sudo dpkg -i <package>.deb'.",
+            )
             return
 
-        msg = "Restore previous executable from rollback directory?"
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text="Confirm Rollback",
+        latest_artifact = artifacts[-1]
+        show_info_dialog(
+            self,
+            "Rollback Package Available",
+            f"Found archived rollback package:\n{latest_artifact}\n\n"
+            f"Automated GUI rollback is not yet implemented. Install it manually with:\n"
+            f"sudo dpkg -i \"{latest_artifact}\"",
         )
-        dlg.format_secondary_text(msg)
-        res = dlg.run()
-        dlg.destroy()
-        if res == Gtk.ResponseType.OK:
-            show_info_dialog(self, "Rollback Completed", "Rollback executable ready.")
 
 
 class WebDashboardWindow(Gtk.Window):

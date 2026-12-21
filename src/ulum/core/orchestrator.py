@@ -160,6 +160,8 @@ class Orchestrator:
                             display_name=row.get("display_name") or row["package_id"],
                             installed_version=row["current_version"],
                         )
+                        if app.qualified_id in self.config.excluded_packages:
+                            continue
                         cached_updates.append(
                             UpdateRecord(
                                 application=app,
@@ -304,6 +306,15 @@ class Orchestrator:
 
             for src, pkgs in grouped.items():
                 adapter = self.adapters.get(src)
+                if not adapter or not adapter.is_available():
+                    reason = (
+                        f"Unknown package source '{src}'"
+                        if not adapter
+                        else f"Adapter '{src}' is not available on this system"
+                    )
+                    res = ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)
+                    results.append((src, res))
+                    continue
                 if adapter and adapter.is_available():
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
@@ -343,6 +354,15 @@ class Orchestrator:
             sources_to_run = [source] if source else list(active_adapters.keys())
             for src in sources_to_run:
                 adapter = self.adapters.get(src)
+                if not adapter or not adapter.is_available():
+                    if source is not None:
+                        reason = (
+                            f"Unknown package source '{src}'"
+                            if not adapter
+                            else f"Adapter '{src}' is not available on this system"
+                        )
+                        results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
+                    continue
                 if adapter and adapter.is_available():
                     src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
                     if src_excluded:
@@ -447,6 +467,17 @@ class Orchestrator:
                 preserved_paths=res.preserved_items,
                 status="success" if res.success else "failed",
                 exit_code=res.exit_code,
+                started_at=started,
+                finished_at=finished,
+                error_summary=res.error_summary,
+            )
+            self.repo.record_operation_history(
+                operation_type="removal",
+                target_id=plan.application.qualified_id,
+                source=plan.application.source.value,
+                status="success" if res.success else "failed",
+                exit_code=res.exit_code,
+                approved_plan_summary=f"{'Complete' if plan.complete else 'Standard'} removal of {plan.application.qualified_id}",
                 started_at=started,
                 finished_at=finished,
                 error_summary=res.error_summary,

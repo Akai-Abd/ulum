@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -15,6 +17,12 @@ from ulum.utils.process import run_cmd
 
 GITHUB_REPO = "Akai-Abd/ulum"
 API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+ALLOWED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 
 
 def parse_version_tuple(v: str) -> Tuple[int, ...]:
@@ -64,8 +72,10 @@ class SelfUpdater:
                     deb_url = asset.get("browser_download_url")
                     deb_name = name
 
-            body = data.get("body", "")
-            sha_match = re.search(r"\b([a-fA-F0-9]{64})\b", body)
+            body = data.get("body", "") or ""
+            sha_match = re.search(r"SHA256[^a-fA-F0-9]*([a-fA-F0-9]{64})\b", body, re.IGNORECASE)
+            if not sha_match:
+                sha_match = re.search(r"\b([a-fA-F0-9]{64})\b", body)
             if sha_match:
                 sha256_val = sha_match.group(1).lower()
 
@@ -108,8 +118,14 @@ class SelfUpdater:
         require_sha256: bool = True,
     ) -> ExecutionResult:
         """Downloads the new .deb release, verifies SHA256, and installs it safely."""
-        if not download_url.startswith("https://"):
-            return ExecutionResult(success=False, exit_code=1, stderr="Invalid download URL")
+        parsed_url = urllib.parse.urlparse(download_url or "")
+        if parsed_url.scheme != "https" or (parsed_url.hostname or "").lower() not in ALLOWED_DOWNLOAD_HOSTS:
+            return ExecutionResult(
+                success=False,
+                exit_code=1,
+                stderr="Invalid or untrusted download URL. Only GitHub HTTPS release assets are allowed.",
+                error_summary="Untrusted download URL",
+            )
 
         if require_sha256 and not expected_sha256:
             return ExecutionResult(
@@ -125,9 +141,23 @@ class SelfUpdater:
         logger.info("Downloading ULUM update from %s...", download_url)
         try:
             req = urllib.request.Request(download_url, headers={"User-Agent": f"ULUM/{__version__}"})
+            hasher = hashlib.sha256()
+            total_bytes = 0
             with urllib.request.urlopen(req, timeout=30) as resp, open(target_deb, "wb") as out_file:
-                content = resp.read()
-                out_file.write(content)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_DOWNLOAD_BYTES:
+                        return ExecutionResult(
+                            success=False,
+                            exit_code=1,
+                            stderr="Downloaded package exceeds maximum allowed size (100 MB).",
+                            error_summary="Package download too large",
+                        )
+                    hasher.update(chunk)
+                    out_file.write(chunk)
 
             if not target_deb.exists() or target_deb.stat().st_size < 1000:
                 return ExecutionResult(
@@ -138,7 +168,6 @@ class SelfUpdater:
                 )
 
             # Mandatory SHA256 verification
-            hasher = hashlib.sha256(content)
             actual_sha = hasher.hexdigest().lower()
             if expected_sha256:
                 if actual_sha != expected_sha256.lower().strip():
@@ -177,12 +206,13 @@ class SelfUpdater:
                         error_summary="Launch smoke test failed",
                     )
 
+            err_msg = (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get exited with code {res.returncode}"
             return ExecutionResult(
                 success=(res.returncode == 0),
                 exit_code=res.returncode,
                 stdout=res.stdout,
                 stderr=res.stderr,
-                error_summary=res.stderr if res.returncode != 0 else None,
+                error_summary=err_msg if res.returncode != 0 else None,
             )
         except Exception as e:
             logger.error("Failed executing self update: %s", e)

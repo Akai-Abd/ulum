@@ -258,18 +258,34 @@ def test_self_updater_sha256_verification(tmp_path: Path, monkeypatch):
     fake_deb.write_bytes(fake_content)
     real_sha = hashlib.sha256(fake_content).hexdigest()
 
-    # Test 1: Refuse when require_sha256 is True but no checksum provided
-    res1 = SelfUpdater.apply_update("https://example.com/deb.deb", expected_sha256=None, require_sha256=True)
+    # Test 1: Refuse untrusted non-GitHub HTTPS URL
+    res_untrusted = SelfUpdater.apply_update(
+        "https://evil.example.com/deb.deb",
+        expected_sha256=real_sha,
+        require_sha256=True,
+    )
+    assert not res_untrusted.success
+    assert "untrusted download URL" in res_untrusted.stderr
+
+    # Test 2: Refuse when require_sha256 is True but no checksum provided
+    res1 = SelfUpdater.apply_update(
+        "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
+        expected_sha256=None,
+        require_sha256=True,
+    )
     assert not res1.success
     assert "SHA256 checksum is mandatory" in res1.stderr
 
-    # Test 2: Mismatch aborts
+    # Test 3: Mismatch aborts
     mock_resp = MagicMock()
-    mock_resp.read.return_value = fake_content
+    mock_resp.read.side_effect = [fake_content, b""]
     mock_resp.__enter__.return_value = mock_resp
 
     with patch("urllib.request.urlopen", return_value=mock_resp):
-        res2 = SelfUpdater.apply_update("https://example.com/deb.deb", expected_sha256="wronghash00000000000000000000000000000000000000000000000000000000")
+        res2 = SelfUpdater.apply_update(
+            "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
+            expected_sha256="wronghash00000000000000000000000000000000000000000000000000000000",
+        )
         assert not res2.success
         assert "mismatch" in res2.stderr
 
@@ -347,4 +363,82 @@ def test_apt_repo_doctor_multi_entry_backup_and_deb822(tmp_path: Path, monkeypat
     rest = AptRepoDoctor.restore_all_backups()
     assert rest["success"] is True
     assert list_file.read_text(encoding="utf-8") == original_list
+
+
+def test_self_updater_prefers_labeled_sha256():
+    decoy_hash = "a" * 64
+    real_hash = "b" * 64
+    mock_release_json = json.dumps({
+        "tag_name": "v0.9.9",
+        "name": "ULUM 0.9.9",
+        "body": f"Commit: {decoy_hash}\n- **SHA256**: `{real_hash}`\n",
+        "assets": [
+            {
+                "name": "ulum_0.9.9_all.deb",
+                "browser_download_url": "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
+            }
+        ],
+    }).encode("utf-8")
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.read.return_value = mock_release_json
+    mock_resp.__enter__.return_value = mock_resp
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        res = SelfUpdater.check_latest_release()
+        assert res["sha256"] == real_hash
+
+
+def test_appimage_unintegrate_blocks_path_traversal_and_escapes_desktop(tmp_path: Path, monkeypatch):
+    import stat as stat_mod
+    desktop_dir = tmp_path / "applications"
+    desktop_dir.mkdir()
+    outside = tmp_path / "important.desktop"
+    outside.write_text("[Desktop Entry]\nName=Keep\n", encoding="utf-8")
+    monkeypatch.setattr(AppImageAdapter, "get_desktop_dir", classmethod(lambda cls: desktop_dir))
+
+    ok, msg = AppImageAdapter.unintegrate_appimage("../important")
+    assert not ok
+    assert outside.exists()
+
+    tricky_app = tmp_path / 'Bad%App"Name.AppImage'
+    tricky_app.write_text("#!/bin/sh\n", encoding="utf-8")
+    tricky_app.chmod(0o600)
+    ok_int, _, dfile = AppImageAdapter.integrate_appimage(tricky_app)
+    assert ok_int and dfile is not None
+    content = dfile.read_text(encoding="utf-8")
+    assert "Bad%%App\\" in content
+    mode = tricky_app.stat().st_mode
+    assert mode & stat_mod.S_IXUSR
+    assert not (mode & stat_mod.S_IXOTH)
+
+
+def test_apt_repo_doctor_reports_cp_failure(tmp_path: Path, monkeypatch):
+    import subprocess
+    sources_file = tmp_path / "readonly.list"
+    sources_file.write_text("deb http://ppa.launchpad.net/dead/ppa/ubuntu noble main\n", encoding="utf-8")
+    entry = {"file": str(sources_file), "line_number": 1, "reason": "404", "file_type": "list"}
+
+    monkeypatch.setattr("ulum.doctor.repos.os.geteuid", lambda: 1000)
+    monkeypatch.setattr("ulum.doctor.repos.os.access", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        "ulum.doctor.repos.run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "Authorization dismissed"),
+    )
+    ok, msg = AptRepoDoctor.disable_broken_entry(entry, dry_run=False)
+    assert not ok
+    assert "Authorization dismissed" in msg
+
+
+def test_kernel_cleaner_dkms_boundary_match(monkeypatch):
+    monkeypatch.setattr(KernelCleaner, "check_dkms_modules", classmethod(lambda cls: ["nvidia/535, 6.8.0-151-generic"]))
+    mock_packages = [
+        {"package": "linux-image-6.8.0-151-generic", "version": "6.8.0-151", "status": "install ok installed", "size_bytes": 1000},
+        {"package": "linux-image-6.8.0-149-generic", "version": "6.8.0-149", "status": "install ok installed", "size_bytes": 1000},
+        {"package": "linux-headers-6.8.0-15", "version": "6.8.0-15", "status": "install ok installed", "size_bytes": 500},
+    ]
+    with patch.object(KernelCleaner, "get_running_kernel", return_value="6.8.0-151-generic"), \
+         patch.object(KernelCleaner, "list_kernel_packages", return_value=mock_packages):
+        plan = KernelCleaner.plan_cleanup()
+        assert plan["dkms_warnings"] == []
+
 

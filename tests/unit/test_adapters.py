@@ -308,3 +308,66 @@ def test_snap_and_apt_check_updates_raise_on_error(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="Broken packages"):
         apt.check_updates()
+
+
+def test_apt_multiarch_does_not_downgrade_security_and_handles_arch_rdep(monkeypatch):
+    adapter = AptAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.apt as apt_module
+
+    def mock_run_cmd(cmd, **kwargs):
+        if cmd[:2] == ["dpkg-query", "-W"]:
+            return subprocess.CompletedProcess(cmd, 0, "libssl3:amd64\t3.0-1\tinstall ok installed\n", "")
+        if cmd[:3] == ["apt", "list", "--upgradable"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "Listing...\nlibssl3/noble-security 3.0-2 amd64 [upgradable from: 3.0-1]\n"
+                "libssl3/noble-updates 3.0-2 i386 [upgradable from: 3.0-1]\n",
+                "",
+            )
+        if cmd[:3] == ["apt-get", "-s", "dist-upgrade"]:
+            return subprocess.CompletedProcess(cmd, 0, "Inst libssl3 [3.0-1] (3.0-2 amd64)\n", "")
+        if cmd[:3] == ["apt-cache", "rdepends", "--installed"]:
+            return subprocess.CompletedProcess(cmd, 0, "libssl3\nReverse Depends:\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(apt_module, "run_cmd", mock_run_cmd)
+    upds = adapter.check_updates(refresh=False)
+    assert upds[0].urgency == "Security"
+
+    target = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "libssl3:amd64", "libssl3:amd64", "3.0-1")
+    plan = adapter.build_removal_plan(target, complete=False)
+    assert plan.is_safe is True
+
+
+def test_flatpak_user_scope_check_and_remove_use_run_user(tmp_path, monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.flatpak as flatpak_module
+
+    monkeypatch.setattr(flatpak_module, "is_root", lambda: True)
+    monkeypatch.setattr(flatpak_module, "get_user_home", lambda: tmp_path)
+    monkeypatch.setattr(flatpak_module, "command_exists", lambda b: b == "runuser")
+    monkeypatch.setenv("SUDO_USER", "alice")
+
+    calls = []
+    def mock_run_cmd(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["flatpak", "list"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "com.spotify.Client\tSpotify\t1.2.0\tstable\tuser\t33333333\n", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(flatpak_module, "run_cmd", mock_run_cmd)
+    adapter.check_updates(refresh=False)
+    assert any(c[:3] == ["runuser", "-u", "alice"] and "remote-ls" in c and "--user" in c for c in calls)
+
+    calls.clear()
+    user_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "com.spotify.Client", "Spotify", "1.2.0")
+    plan = adapter.build_removal_plan(user_app, complete=False)
+    res = adapter.execute_native_removal(plan)
+    assert res.success is True
+    assert any(c[:3] == ["runuser", "-u", "alice"] and "uninstall" in c and "--user" in c for c in calls)
+

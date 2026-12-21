@@ -227,8 +227,9 @@ def update_cmd(
         try:
             orc.check_updates_detailed(refresh=False)
             orc.scan_all()
-        except Exception:
-            pass
+        except Exception as e:
+            from ulum.utils.logging import logger
+            logger.warning("Post-update inventory sync failed: %s", e)
     if had_failure:
         raise typer.Exit(code=1)
 
@@ -307,7 +308,7 @@ def cleanup_cmd(
         if not plan.get("is_safe", True):
             err_msg = plan.get("safety_error") or "Plan rejected by safety guard."
             console.print(f"[bold red]Action aborted by safety guard:[/bold red] {err_msg}")
-            return
+            raise typer.Exit(code=1)
 
         if not plan["packages_to_remove"]:
             console.print("[green]✓ System is clean. No obsolete kernels found.[/green]")
@@ -327,6 +328,7 @@ def cleanup_cmd(
             console.print(f"[bold green]✓ Successfully cleaned old kernels. Freed ~{plan['formatted_freed']}.[/bold green]")
         else:
             console.print(f"[bold red]✗ Kernel purge failed:[/bold red] {res.error_summary or res.stderr}")
+            raise typer.Exit(code=res.exit_code or 1)
         return
 
     candidates = orc.repo.get_cleanup_candidates(confidence="verified")
@@ -346,18 +348,21 @@ def cleanup_cmd(
     for c in candidates:
         p = Path(c["path"])
         is_valid, reason = SafetyValidator.validate_cleanup_path(p)
-        if is_valid and p.exists():
-            try:
-                if p.is_dir() and not p.is_symlink():
-                    shutil.rmtree(p)
-                else:
-                    p.unlink()
-                orc.repo.mark_candidate_removed(str(p))
-                console.print(f"[green]✓ Deleted:[/green] {p}")
-            except Exception as e:
-                console.print(f"[red]Failed to delete {p}:[/red] {e}")
-        elif not is_valid:
+        if not is_valid:
             console.print(f"[yellow]Skipped {p}:[/yellow] {reason}")
+            continue
+        if not p.exists() and not p.is_symlink():
+            orc.repo.mark_candidate_removed(str(p))
+            continue
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            orc.repo.mark_candidate_removed(str(p))
+            console.print(f"[green]✓ Deleted:[/green] {p}")
+        except Exception as e:
+            console.print(f"[red]Failed to delete {p}:[/red] {e}")
 
 @app.command("dependencies")
 def dependencies_cmd(identifier: str = typer.Argument(..., help="Package ID to inspect (e.g. apt:vlc)")):
@@ -509,14 +514,15 @@ def schedule_cmd(
 
     systemd_user.mkdir(parents=True, exist_ok=True)
     ulum_bin = shutil.which("ulum") or f"{get_user_home()}/.local/bin/ulum"
-    quoted_bin = shlex.quote(ulum_bin)
+    # Escape '%' for systemd unit specifiers and pass binary path via $1 to avoid nested quote injection
+    systemd_bin = ulum_bin.replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
     service_content = f"""[Unit]
 Description=ULUM Daily Background Update Checker
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c '{quoted_bin} check && UPDATES=$({quoted_bin} list -u | grep -E "apt:|flatpak:|snap:|appimage:" | wc -l); if [ "$UPDATES" -gt 0 ]; then notify-send "ULUM Updates Available" "$UPDATES updates are ready for installation." --icon=software-update-available; fi'
+ExecStart=/bin/bash -c '"$1" check && UPDATES=$("$1" list -u | grep -E "apt:|flatpak:|snap:|appimage:" | wc -l); if [ "$UPDATES" -gt 0 ]; then notify-send "ULUM Updates Available" "$UPDATES updates are ready for installation." --icon=software-update-available; fi' _ "{systemd_bin}"
 """
     timer_content = """[Unit]
 Description=Run ULUM background check daily
@@ -530,8 +536,12 @@ WantedBy=timers.target
 """
     service_file.write_text(service_content, encoding="utf-8")
     timer_file.write_text(timer_content, encoding="utf-8")
-    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now", "ulum-check.timer"], capture_output=True)
+    reload_res = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
+    enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", "ulum-check.timer"], capture_output=True, text=True)
+    if reload_res.returncode != 0 or enable_res.returncode != 0:
+        err = (enable_res.stderr or reload_res.stderr or "").strip()
+        console.print(f"[bold yellow]! Timer unit files written, but activation failed:[/bold yellow] {err or 'systemctl --user unavailable'}")
+        raise typer.Exit(code=1)
     console.print("[bold green]✓ Background update notification timer installed and activated.[/bold green]")
     console.print("ULUM will silently check daily and display a desktop notification when updates arrive.")
 
@@ -560,7 +570,7 @@ def integrate_cmd(
     elif all_appimages:
         results = AppImageAdapter.integrate_all_unintegrated()
         if not results:
-            console.print("[green]✓ No unintegrated AppImages found in ~/Downloads or ~/Applications.[/green]")
+            console.print("[green]✓ No unintegrated AppImages found in ~/Downloads, ~/Applications, ~/.local/bin, or ~/bin.[/green]")
         else:
             console.print(f"[bold green]✓ Integrated {len(results)} AppImage(s):[/bold green]")
             for r in results:
@@ -587,7 +597,7 @@ def self_update_cmd(
 
     if not res.get("success"):
         console.print(f"[bold red]Could not check for updates:[/bold red] {res.get('error')}")
-        return
+        raise typer.Exit(code=1)
 
     console.print(f"Current ULUM Version: [bold cyan]v{res['current_version']}[/bold cyan]")
     console.print(f"Latest Online Release: [bold green]{res['tag_name']}[/bold green]")
@@ -628,3 +638,4 @@ def self_update_cmd(
         console.print(f"[bold green]✓ Successfully upgraded ULUM to {res['tag_name']}![/bold green]")
     else:
         console.print(f"[bold red]✗ Upgrade failed:[/bold red] {install_res.error_summary or install_res.stderr}")
+        raise typer.Exit(code=install_res.exit_code or 1)

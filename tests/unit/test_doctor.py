@@ -126,3 +126,24 @@ def test_doctor_repair_stale_locks_reports_command_failure():
         assert res["dpkg_configured"] is False
         assert res["apt_fixed"] is False
         assert res["success"] is False
+
+
+def test_doctor_locks_permission_error_treated_as_active():
+    with patch("pathlib.Path.exists", return_value=True), \
+         patch.object(SystemDoctor, "get_holding_pids", return_value=[12345]), \
+         patch("os.kill", side_effect=PermissionError("Operation not permitted")):
+        res = SystemDoctor.check_locks()
+        assert res.status == "warn"
+        assert res.details["stale_locks"] == []
+        assert len(res.details["active_holders"]) >= 1
+
+    removed_cmds = []
+    with patch("pathlib.Path.exists", return_value=True), \
+         patch.object(SystemDoctor, "get_holding_pids", return_value=[12345]), \
+         patch("os.kill", side_effect=PermissionError("Operation not permitted")), \
+         patch("ulum.doctor.health.command_exists", return_value=False), \
+         patch("ulum.doctor.health.run_cmd", side_effect=lambda cmd, **kw: removed_cmds.append(cmd)):
+        fix_res = SystemDoctor.repair_stale_locks()
+        assert fix_res["removed_stale_locks"] == []
+        assert removed_cmds == []
+

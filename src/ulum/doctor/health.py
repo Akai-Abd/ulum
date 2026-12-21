@@ -253,6 +253,7 @@ class SystemDoctor:
         writable = os.access(target, os.W_OK)
         size_kb = target.stat().st_size / 1024
 
+        conn = None
         try:
             conn = sqlite3.connect(str(target), check_same_thread=False)
             cursor = conn.cursor()
@@ -260,7 +261,6 @@ class SystemDoctor:
             schema_version = cursor.fetchone()[0]
             cursor.execute("PRAGMA integrity_check")
             integrity = cursor.fetchone()[0]
-            conn.close()
         except Exception as e:
             return HealthCheckResult(
                 name="database",
@@ -269,6 +269,12 @@ class SystemDoctor:
                 message=f"Database corruption or connection failure: {e}",
                 details={"exists": True, "writable": writable, "error": str(e), "path": str(target)},
             )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         if integrity != "ok":
             status = "fail"
@@ -327,17 +333,24 @@ class SystemDoctor:
                 continue
             pids = cls.get_holding_pids(lock)
             for pid in pids:
+                is_alive = False
                 try:
                     os.kill(pid, 0)
-                    # Process is alive
+                    is_alive = True
+                except PermissionError:
+                    # Process exists but belongs to another user (e.g. root running apt)
+                    is_alive = True
+                except OSError:
+                    # Defunct / dead process (e.g. ESRCH / ProcessLookupError)
+                    is_alive = False
+                if is_alive:
                     comm = ""
                     try:
                         comm = Path(f"/proc/{pid}/comm").read_text().strip()
                     except Exception:
                         pass
                     active_holders.append({"file": str(lock), "pid": pid, "comm": comm})
-                except OSError:
-                    # Defunct / dead process
+                else:
                     stale_locks.append({"file": str(lock), "pid": pid})
 
         if stale_locks:
@@ -516,6 +529,10 @@ class SystemDoctor:
             for pid in pids:
                 try:
                     os.kill(pid, 0)
+                    is_stale = False
+                    break
+                except PermissionError:
+                    # Alive process owned by another user — never remove active lock
                     is_stale = False
                     break
                 except OSError:

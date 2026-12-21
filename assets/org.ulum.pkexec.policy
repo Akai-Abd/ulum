@@ -4,7 +4,7 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>Universal Linux Update Manager</vendor>
-  <vendor_url>https://github.com/universal-linux-tools/ulum</vendor_url>
+  <vendor_url>https://github.com/Akai-Abd/ulum</vendor_url>
   <icon_name>ulum</icon_name>
   <action id="org.ulum.pkexec.gui">
     <description>Run Universal Linux Update Manager as Administrator</description>

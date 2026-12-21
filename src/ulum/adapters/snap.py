@@ -79,13 +79,18 @@ class SnapAdapter(BaseAdapter):
 
     def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
         cmd = self.build_update_command(targets)
-        res = run_cmd(cmd, require_root=True, timeout=1800)
+        res = run_cmd(cmd, require_root=True, timeout=1800, env={"LC_ALL": "C.UTF-8"})
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"snap refresh failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            error_summary=err_summary,
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
@@ -119,14 +124,19 @@ class SnapAdapter(BaseAdapter):
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        res = run_cmd(plan.native_command, require_root=True)
+        res = run_cmd(plan.native_command, require_root=True, env={"LC_ALL": "C.UTF-8"})
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"snap remove failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
             removed_items=plan.packages_to_remove,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            error_summary=err_summary,
         )
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:

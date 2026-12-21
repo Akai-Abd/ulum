@@ -133,10 +133,11 @@ class FlatpakAdapter(BaseAdapter):
 
         updates: List[UpdateRecord] = []
         for scope, scope_flag in scopes:
-            res = run_cmd(
-                ["flatpak", "remote-ls", scope_flag, "--updates", "--columns=application:f,branch:f,version:f,commit:f"],
-                env=self._flatpak_env(),
-            )
+            remote_cmd = ["flatpak", "remote-ls", scope_flag, "--updates", "--columns=application:f,branch:f,version:f,commit:f"]
+            if scope == ScopeType.USER:
+                res = self._run_user_flatpak(remote_cmd)
+            else:
+                res = run_cmd(remote_cmd, env=self._flatpak_env())
             if res.returncode != 0:
                 raise RuntimeError(
                     (res.stderr or "").strip() or f"flatpak remote-ls {scope_flag} --updates failed (exit {res.returncode})"
@@ -231,12 +232,17 @@ class FlatpakAdapter(BaseAdapter):
         exit_code = 0 if all_ok else next((r.returncode for r in results if r.returncode != 0), 1)
         stdout = "\n".join(r.stdout for r in results if r.stdout)
         stderr = "\n".join(r.stderr for r in results if r.stderr)
+        err_summary = (
+            stderr.strip() or stdout.strip() or f"flatpak update failed (exit {exit_code})"
+            if not all_ok
+            else None
+        )
         return ExecutionResult(
             success=all_ok,
             exit_code=exit_code,
             stdout=stdout,
             stderr=stderr,
-            error_summary=stderr if not all_ok else None,
+            error_summary=err_summary,
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
@@ -272,29 +278,50 @@ class FlatpakAdapter(BaseAdapter):
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        require_root = (plan.application.source_scope == ScopeType.SYSTEM)
-        res = run_cmd(plan.native_command, require_root=require_root)
+        if plan.application.source_scope == ScopeType.USER:
+            res = self._run_user_flatpak(plan.native_command)
+        else:
+            res = run_cmd(plan.native_command, require_root=True, env=self._flatpak_env())
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"flatpak uninstall failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
             removed_items=plan.packages_to_remove,
-            error_summary=res.stderr if res.returncode != 0 else None,
+            error_summary=err_summary,
         )
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:
         deps = []
-        ref = self._disambiguate_ref(package_id, self.list_installed())
-        res = run_cmd(["flatpak", "info", "--show-runtime", ref], env=self._flatpak_env())
+        installed = self.list_installed()
+        ref = self._disambiguate_ref(package_id, installed)
+        matching = [a for a in installed if a.package_id in (package_id, ref)]
+        if matching and all(a.source_scope == ScopeType.USER for a in matching):
+            res = self._run_user_flatpak(["flatpak", "info", "--user", "--show-runtime", ref])
+        else:
+            res = run_cmd(["flatpak", "info", "--show-runtime", ref], env=self._flatpak_env())
         if res.returncode == 0 and res.stdout.strip():
             deps.append(res.stdout.strip())
         return {"runtime": deps}
 
     def verify_state(self, package_id: str) -> bool:
-        ref = self._disambiguate_ref(package_id, self.list_installed())
+        installed = self.list_installed()
+        ref = self._disambiguate_ref(package_id, installed)
+        matching = [a for a in installed if a.package_id in (package_id, ref)]
+        if matching and all(a.source_scope == ScopeType.USER for a in matching):
+            res = self._run_user_flatpak(["flatpak", "info", "--user", ref])
+            return res.returncode == 0
         res = run_cmd(["flatpak", "info", ref], env=self._flatpak_env())
-        return res.returncode == 0
+        if res.returncode == 0:
+            return True
+        if is_root() and get_user_home() != Path.home():
+            return self._run_user_flatpak(["flatpak", "info", "--user", ref]).returncode == 0
+        return False
 
     def get_download_size(self) -> int:
         """Estimates total download size in bytes for pending updates."""
@@ -308,10 +335,11 @@ class FlatpakAdapter(BaseAdapter):
         total_bytes = 0
         multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
         for flag in scope_flags:
-            res = run_cmd(
-                ["flatpak", "remote-ls", flag, "--updates", "--columns=download-size"],
-                env=self._flatpak_env(),
-            )
+            dl_cmd = ["flatpak", "remote-ls", flag, "--updates", "--columns=download-size"]
+            if flag == "--user":
+                res = self._run_user_flatpak(dl_cmd)
+            else:
+                res = run_cmd(dl_cmd, env=self._flatpak_env())
             ret = getattr(res, "returncode", getattr(res, "exit_code", 0))
             if ret != 0 or not getattr(res, "stdout", None):
                 continue

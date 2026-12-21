@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### 🔒 Security & Reliability Audit Fixes
+
+- **Local API Server & Web Dashboard (`src/ulum/gui/server.py`, `src/ulum/gui/web/index.html`)**:
+  - Replaced `Origin.startswith(...)` prefix matching with strict `urlparse` hostname validation (`127.0.0.1`, `localhost`, `::1`), added `Host` header validation against DNS rebinding, switched token comparisons to `secrets.compare_digest`, added `Content-Length` validation (400/413 with 1 MB limit), and synchronized `CURRENT_OPERATION` access with a `threading.Lock`.
+  - Fixed web UI self-update to forward `sha256: data.sha256` to `/api/install_self_update`, escaped diagnostics table HTML fields (`distro_name`, `distro_version`, `arch`, `kernel`), stopped double-escaping `tag_name` in `showModal`, and surfaced HTTP/API errors on uninstall and leftover cleanup actions.
+- **Self-Updater (`src/ulum/utils/self_update.py`)**:
+  - Restricted `apply_update` download URLs to trusted GitHub release hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), switched downloads to chunked streaming with a 100 MB cap and incremental SHA256 hashing, preferred labeled `SHA256` checksums in release notes, and ensured non-empty `error_summary` on failed `apt-get` runs.
+- **AppImage Integration Security (`src/ulum/adapters/appimage.py`)**:
+  - Blocked path traversal in `unintegrate_appimage` by rejecting separators/`..` and verifying resolved targets stay within `desktop_dir`.
+  - Escaped `%`, quotes, backslashes, `$`, `` ` ``, and stripped newlines in generated `.desktop` entries, and preserved read-bit-scoped execute permissions (`chmod`) instead of unconditionally adding world-execute.
+- **APT, Flatpak & Snap Adapters (`src/ulum/adapters/apt.py`, `flatpak.py`, `snap.py`)**:
+  - Prevented multi-arch bare-key `Security` urgency downgrades and arch-qualified self-rdep false positives in `AptAdapter`, added `LC_ALL=C.UTF-8` to `execute_update`/`execute_native_removal`, and filtered virtual `<...>` entries in `get_dependencies`.
+  - Routed elevated `--user` Flatpak `remote-ls --updates`, download-size checks, `execute_native_removal`, `get_dependencies`, and `verify_state` through `_run_user_flatpak` to prevent root-owned cache files and missing user-scope lookups.
+  - Added `LC_ALL=C.UTF-8` and stdout/exit-code fallbacks for `error_summary` across APT, Flatpak, and Snap execution paths.
+- **System Doctor, Repo Doctor & Kernel Cleaner (`src/ulum/doctor/health.py`, `repos.py`, `src/ulum/removal/kernels.py`)**:
+  - Fixed critical lock-detection bug where `PermissionError` (`EPERM` on alive root-owned `apt`/`dpkg` processes) was treated as a dead PID stale lock; both `check_locks` and `repair_stale_locks` now treat `EPERM` as active.
+  - Ensured `check_database` always closes SQLite connections in a `finally` block.
+  - Checked `run_cmd(["cp", ...])` exit codes in `AptRepoDoctor.create_backup`, `disable_broken_entry`, and `restore_all_backups`, and cleaned up temporary files in `finally`.
+  - Fixed DKMS warning substring false positives in `KernelCleaner.plan_cleanup` (e.g. `6.8.0-15` matching `6.8.0-151-generic`) with boundary regex matching, sorted `kept_kernels` by version tuple, and corrected `list_kernel_packages` typing.
+- **Orchestrator, CLI, GUI & Cleanup (`src/ulum/core/orchestrator.py`, `src/ulum/cli/app.py`, `src/ulum/gui/window.py`, `src/ulum/removal/*`)**:
+  - Applied `excluded_packages` filtering to cached update results, returned explicit failed `ExecutionResult`s when targeting unknown/unavailable sources, and recorded removals in `operation_history`.
+  - Handled dangling symlinks and pruned missing paths in `RemovalExecutor`, CLI `cleanup`, server `/api/cleanup`, and GUI `on_clean_leftovers_clicked`; fixed `get_dir_size` symlink handling (`follow_symlinks=False`).
+  - Fixed `schedule_cmd` systemd quoting (`"$1"` + `%` escaping) and checked `systemctl --user` activation status; returned non-zero CLI exit codes on `cleanup --kernels` and `self-update` failures; logged post-update sync warnings.
+  - Escaped Pango markup in GTK settings/version labels, reused `is_security_only()`, reused `DoctorReport` in `reload_home_data`, moved `on_inspect_deps_clicked` off the UI thread, guarded radio toggle double-reloads, surfaced leftover deletion failures, and replaced the placeholder rollback completion dialog with honest instructions.
+  - Updated `assets/org.ulum.pkexec.policy` `<vendor_url>` to `https://github.com/Akai-Abd/ulum`.
+  - Expanded test suite to **91/91 passing tests**.
+
+---
+
 ## [0.4.3] - 2026-12-03
 
 ### 🔄 Update Completeness & Zero-Miss Pipeline Fixes

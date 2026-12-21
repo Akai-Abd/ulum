@@ -1374,7 +1374,7 @@
                 const applyBtn = document.getElementById('btn-apply-self-update');
                 if (applyBtn) {
                   applyBtn.addEventListener('click', () => {
-                    showModal('Upgrade ULUM', `Download and install ULUM ${escapeHtml(data.tag_name)} now?`, null, async () => {
+                    showModal('Upgrade ULUM', `Download and install ULUM ${data.tag_name} now?`, null, async () => {
                       applyBtn.disabled = true;
                       applyBtn.innerText = 'Installing...';
                       statusDiv.innerHTML = '<div style="display:flex;align-items:center;gap:8px;color:#38bdf8;"><div class="spinner" style="display:inline-block;vertical-align:middle;"></div> Downloading and installing updated package...</div>';
@@ -1382,7 +1382,7 @@
                         const instRes = await fetch('/api/install_self_update', {
                           method: 'POST',
                           headers: {'Content-Type': 'application/json'},
-                          body: JSON.stringify({ download_url: data.download_url })
+                          body: JSON.stringify({ download_url: data.download_url, sha256: data.sha256 })
                         });
                         const instData = await instRes.json();
                         if (instData.success) {
@@ -1489,7 +1489,15 @@
         document.getElementById('btn-update-all').innerText = 'Clean Verified Leftovers';
         document.getElementById('btn-update-all').onclick = () => {
           showModal('Clean Verified Leftovers', 'Permanently delete verified residual files?', null, async () => {
-            await fetch('/api/cleanup', { method: 'POST', body: '{}' });
+            try {
+              const cleanRes = await fetch('/api/cleanup', { method: 'POST', body: '{}' });
+              const cleanData = await cleanRes.json();
+              if (!cleanRes.ok || !cleanData.success) {
+                alert('Cleanup encountered errors:\n' + ((cleanData.errors || []).join('\n') || 'Cleanup failed'));
+              }
+            } catch (e) {
+              alert('Cleanup error: ' + e);
+            }
             await loadStats();
             await renderTable();
           });
@@ -1597,8 +1605,8 @@
         const mgrs = diag.package_managers;
 
         tbody.innerHTML = `
-          <tr><td>Host OS</td><td><span class="source-badge flatpak">SUPPORTED</span></td><td>${sys.distro_name} ${sys.distro_version} (${sys.arch})</td></tr>
-          <tr><td>Linux Kernel</td><td><span class="source-badge flatpak">ONLINE</span></td><td>${sys.kernel}</td></tr>
+          <tr><td>Host OS</td><td><span class="source-badge flatpak">SUPPORTED</span></td><td>${escapeHtml(sys.distro_name)} ${escapeHtml(sys.distro_version)} (${escapeHtml(sys.arch)})</td></tr>
+          <tr><td>Linux Kernel</td><td><span class="source-badge flatpak">ONLINE</span></td><td>${escapeHtml(sys.kernel)}</td></tr>
           <tr><td>APT Package Manager</td><td><span class="source-badge ${mgrs.apt ? 'flatpak' : 'snap'}">${mgrs.apt ? 'AVAILABLE' : 'NOT FOUND'}</span></td><td>Native Debian/Ubuntu/Mint backend</td></tr>
           <tr><td>Flatpak Manager</td><td><span class="source-badge ${mgrs.flatpak ? 'flatpak' : 'snap'}">${mgrs.flatpak ? 'AVAILABLE' : 'NOT FOUND'}</span></td><td>Flathub and sandbox runtimes</td></tr>
           <tr><td>Snapd Daemon</td><td><span class="source-badge ${mgrs.snap ? 'flatpak' : 'snap'}">${mgrs.snap ? 'AVAILABLE' : 'NOT FOUND'}</span></td><td>Canonical Snap store</td></tr>
@@ -1869,11 +1877,15 @@
         const data = await res.json();
         const details = data.plan ? `Native Command: ${data.plan.native_command.join(' ')}\nPackages: ${data.plan.packages_to_remove.join(', ')}` : '';
         showModal('Confirm Uninstallation', `Are you sure you want to uninstall ${qualifiedId}?`, details, async () => {
-          await fetch('/api/execute_removal', {
+          const execRes = await fetch('/api/execute_removal', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({ identifier: qualifiedId, complete: false })
           });
+          const execData = await execRes.json();
+          if (!execRes.ok || !execData.success) {
+            alert('Removal failed: ' + (execData.error_summary || execData.error || 'Unknown error'));
+          }
           await loadStats();
           await loadData();
         });
@@ -1894,11 +1906,19 @@
 
     window.handleCleanOne = function(path) {
       showModal('Delete Leftover Path', `Permanently remove residual path:\n${path}?`, null, async () => {
-        await fetch('/api/cleanup', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ path: path })
-        });
+        try {
+          const cleanRes = await fetch('/api/cleanup', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ path: path })
+          });
+          const cleanData = await cleanRes.json();
+          if (!cleanRes.ok || !cleanData.success) {
+            alert('Delete failed:\n' + ((cleanData.errors || []).join('\n') || 'Unknown error'));
+          }
+        } catch (e) {
+          alert('Delete error: ' + e);
+        }
         await renderTable();
         await loadStats();
       });

@@ -7,11 +7,11 @@ from ulum.removal.safety import SafetyValidator
 def get_dir_size(path: Path) -> int:
     total = 0
     try:
-        if path.is_file():
-            return path.stat().st_size
+        if path.is_file() and not path.is_symlink():
+            return path.stat(follow_symlinks=False).st_size
         for entry in path.rglob("*"):
             if entry.is_file() and not entry.is_symlink():
-                total += entry.stat().st_size
+                total += entry.stat(follow_symlinks=False).st_size
     except Exception:
         pass
     return total

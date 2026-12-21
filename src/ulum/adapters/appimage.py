@@ -219,10 +219,15 @@ class AppImageAdapter(BaseAdapter):
         if not p.is_file():
             return False, f"File not found: {p}", None
 
-        # Ensure executable permissions
+        # Ensure executable permissions without granting unintended world-execute
         try:
             current_mode = p.stat().st_mode
-            p.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            new_mode = current_mode | stat.S_IXUSR
+            if current_mode & stat.S_IRGRP:
+                new_mode |= stat.S_IXGRP
+            if current_mode & stat.S_IROTH:
+                new_mode |= stat.S_IXOTH
+            p.chmod(new_mode)
         except Exception as e:
             return False, f"Could not set execute permission on {p.name}: {e}", None
 
@@ -244,17 +249,30 @@ class AppImageAdapter(BaseAdapter):
                 logger.warning("Could not back up existing desktop entry: %s", e)
 
         display_name = re.sub(r"[-_]\d+\.\d+.*", "", p.stem).replace("-", " ").title() or app_id
+        safe_display = re.sub(r"[\r\n]+", " ", display_name).strip() or app_id
+        safe_version = re.sub(r"[\r\n]+", " ", p.stem).strip()
+        # Escape path for XDG Desktop Entry Exec= quoted argument and field-code '%'
+        escaped_exec = (
+            str(p)
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+            .replace("%", "%%")
+        )
 
         # Write clean standard .desktop file
         content = f"""[Desktop Entry]
 Type=Application
-Name={display_name}
-Exec="{p}" %U
+Name={safe_display}
+Exec="{escaped_exec}" %U
 Icon=application-x-executable
 Terminal=false
 Categories=Utility;Application;
 Comment=Integrated by ULUM
-X-AppImage-Version={p.stem}
+X-AppImage-Version={safe_version}
 """
         try:
             desktop_file.write_text(content, encoding="utf-8")
@@ -283,12 +301,17 @@ X-AppImage-Version={p.stem}
             .removesuffix(".desktop")
             .removeprefix("appimage-")
         )
-        desktop_dir = cls.get_desktop_dir()
-        desktop_file = desktop_dir / f"appimage-{clean_id}.desktop"
+        if not clean_id or "/" in clean_id or "\\" in clean_id or clean_id in (".", "..") or ".." in Path(clean_id).parts:
+            return False, f"Invalid AppImage identifier: '{identifier}'"
+        desktop_dir = cls.get_desktop_dir().resolve()
+        desktop_file = (desktop_dir / f"appimage-{clean_id}.desktop").resolve()
+
+        if desktop_dir not in desktop_file.parents:
+            return False, f"Invalid AppImage identifier: '{identifier}'"
 
         if not desktop_file.exists():
-            direct_match = desktop_dir / f"{clean_id}.desktop"
-            if direct_match.exists():
+            direct_match = (desktop_dir / f"{clean_id}.desktop").resolve()
+            if desktop_dir in direct_match.parents and direct_match.exists():
                 desktop_file = direct_match
             else:
                 return False, f"Desktop launcher for '{identifier}' not found in {desktop_dir}"
