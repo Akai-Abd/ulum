@@ -21,14 +21,15 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 ## 🌟 Key Features
 
 - **Unified Multi-Source Updates**: Check and upgrade packages across system repositories (APT including multi-arch `:i386` packages and kernel meta-package dependencies), sandboxed applications and runtimes (Flatpak system & user installations, including GNOME Platform, Freedesktop, Mesa), containerized snaps (Snap), and standalone binaries (AppImage) in one command.
-- **Concurrent Async Engine with Timeouts**: Scans all enabled package sources in parallel with 30-second bounded timeouts and 1-hour inventory caching.
+- **Concurrent Async Engine with Timeouts**: Scans all enabled package sources in parallel with 30-second bounded timeouts, single-pass update + download-size inspection, batched leftover verification, iterative `os.scandir()` sizing, selective post-update re-scans, and 1-hour inventory caching.
 - **Security-First Tagging (`--security-only`)**: Identifies APT security updates directly from `-security` pocket origins and updates critical vulnerabilities first (`ulum update --security-only`).
 - **Broken PPA & 404 Repo Auto-Fix**: Diagnoses dead or expired repositories in `/etc/apt/sources.list.d/` and comments them out safely (`ulum doctor --fix-repos` or 1-click in GUI Diagnostics).
 - **Obsolete Kernel & `/boot` Partition Saver**: Intelligently identifies and purges obsolete Linux kernels and residual config files while strictly guarding active booted (`uname -r`) and fallback kernels (`ulum cleanup --kernels`).
 - **Standalone AppImage Desktop Integrator**: Auto-discovers AppImages in `~/Downloads` and `~/Applications`, applies executable bits (`chmod +x`), and registers standard XDG desktop launchers in your Start Menu (`ulum integrate --all`).
 - **Download Size & Metered Connection Warning**: Calculates pre-upgrade bandwidth consumption and warns before downloading large runtime updates (> 1 GB) on metered or mobile connections.
-- **In-App Self-Updater in Settings Dashboard**: Check GitHub releases, preview release notes, and upgrade ULUM directly from the GUI Settings dashboard or CLI (`ulum self-update`).
-- **Seamless Root & Polkit Execution**: Integrated PolicyKit (`pkexec`) authorization and X11 display access forwarding for smooth, passwordless in-app GUI updates without terminal locks.
+- **In-App Self-Updater & Real Rollback Archive**: Check GitHub releases, preview release notes, archive the installed `.deb` via `dpkg-repack`, upgrade ULUM directly from the GUI Settings dashboard or CLI (`ulum self-update`), and roll back to previous archived versions (`ulum self-update --rollback` or GUI **Restore Previous Rollback**).
+- **Unprivileged GUI + Narrow PolicyKit Helper (`ulum-helper`)**: Runs the desktop GUI directly as the normal user (native Wayland/theme compatibility, user-owned DB/config) and elevates **only** allow-listed package operations through `pkexec /usr/bin/ulum-helper` — no root GUI or `xhost +SI:localuser:root`.
+- **Live Streaming Operation Drawer**: Real-time `run_cmd_stream()` output streaming with a pulsing progress bar, expandable monospace console, and **Cancel** button without freezing tabs.
 - **Automated Health Repair**: Interrupted APT lock and dpkg state auto-repair with `ulum doctor --fix`.
 - **Scheduled Background Updates**: Native user-level systemd timer and desktop notifications (`ulum schedule --install`).
 - **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with dependency analysis and reverse-dependency protection.
@@ -76,9 +77,9 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.4.4_all.deb
+sudo dpkg -i ulum_0.5.0_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.4.4_all.deb
+sudo dpkg -i dist/ulum_0.5.0_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -107,10 +108,10 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 ✓ 2. Package Managers: Available: APT, FLATPAK, SNAP, APPIMAGE
 ✓ 3. Repository Health: 24 active sources across 6 files
 ✓ 4. /boot Partition & Kernel Health: 480 MB free (48.0%), 3 kernels installed (Booted: 6.8.0-49-generic)
-✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v2, 64.0 KB, Integrity: OK)
+✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v3, 64.0 KB, Integrity: OK)
 ✓ 6. Package Manager Locks: No active or stale package manager locks detected
 ✓ 7. Inventory & Scan Freshness: Inventory scan completed 0.4 hours ago
-✓ 8. ULUM Version & Updates: v0.4.4 (Up to date)
+✓ 8. ULUM Version & Updates: v0.5.0 (Up to date)
 
 ✓ All diagnostic checks passed (System Healthy).
 ```
@@ -137,7 +138,7 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 | `ulum leftovers` | Discover orphaned residual configuration and data directories. |
 | `ulum cleanup [--yes]` | Review and permanently delete verified residual leftovers. |
 | `ulum cleanup --kernels [--yes]` | Purge obsolete Linux kernels and free `/boot` partition space while protecting running and fallback kernels. |
-| `ulum self-update [--check]` | Check for newer ULUM releases on GitHub and perform automated in-place upgrades. |
+| `ulum self-update [--check] [--rollback]` | Check for newer ULUM releases on GitHub, perform automated in-place upgrades, or roll back to an archived `.deb`. |
 | `ulum dependencies <id>` | Inspect native package dependencies and reverse dependencies. |
 | `ulum history` | View historical record of software updates. |
 | `ulum removal-history` | View historical record of package uninstalls and deletions. |
@@ -164,7 +165,7 @@ ulum gui
 - **Visual Styling & Accessibility**: Zero external UI dependencies; applies lightweight CSS utilizing native system theme variables (`@theme_bg_color`, `@borders`) and FreeDesktop symbolic icons for instant startup and seamless dark/light desktop blending.
 
 > [!NOTE]
-> When launched from the application launcher or via `ulum-gui`, ULUM uses PolicyKit (`pkexec`) to prompt for administrative authorization once. The dashboard runs in **Root Administrator** mode with X11 display access forwarding, enabling seamless in-app package downloads and installations while preserving the user's database inventory.
+> When launched from the application launcher, `ulum gui`, or `ulum-gui`, ULUM runs unprivileged as your desktop user (full Wayland and desktop-theme compatibility). Privileged actions (APT, Snap, system Flatpak, kernel purges, self-update install/rollback) invoke PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary.
 
 ---
 
@@ -191,19 +192,21 @@ pytest -v
 
 ```text
 tests/integration/test_cli.py ......
-tests/unit/test_adapters.py ..............
-tests/unit/test_db.py ........
+tests/unit/test_adapters.py .................
+tests/unit/test_db.py .........
 tests/unit/test_doctor.py ............
-tests/unit/test_executor.py ...........
+tests/unit/test_executor.py ............
+tests/unit/test_fs.py ....
 tests/unit/test_gui.py ..
-tests/unit/test_leftovers.py ....
+tests/unit/test_leftovers.py .....
 tests/unit/test_new_features.py ......................
 tests/unit/test_planner.py ...
+tests/unit/test_process_and_helper.py .....
 tests/unit/test_safety.py .....
 tests/unit/test_server.py .
 tests/unit/test_system_and_config.py ...
 
-============================== 91 passed ==============================
+============================== 106 passed ==============================
 ```
 
 ---

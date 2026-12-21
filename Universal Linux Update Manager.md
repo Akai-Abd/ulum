@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.4.4  
-**Status:** Complete (v0.4.4 Implemented, Audited, Hardened & Verified — 91/91 Tests Passing)  
+**Document version:** 0.5.0  
+**Status:** Complete (v0.5.0 — Phase 1 Performance + Phase 2 Streaming, Unprivileged GUI Helper, Schema v3 & Rollback — 106/106 Tests Passing; GTK4 + Libadwaita planned for Phase 3)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -407,6 +407,21 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **AppImage Security**: Blocks path traversal in `unintegrate_appimage`, escapes XDG `.desktop` field codes/quotes/newlines in `integrate_appimage`, and scopes execute bits to existing read permissions.
 - **Privileged Safety & Diagnostics**: Treats `PermissionError` (`EPERM`) during lock PID checks as active holders (never stale locks), verifies `cp` exit codes in `AptRepoDoctor`, enforces exact release boundaries in DKMS warnings, routes elevated `--user` Flatpak operations through `runuser`, preserves multi-arch `Security` urgency tags, filters cached updates by `excluded_packages`, records removals in `operation_history`, handles dangling symlinks during cleanup, escapes Pango markup in GTK labels, and returns accurate non-zero CLI exit codes on failures.
 
+### 7.19 Phase 1 performance optimizations & shared filesystem helpers (v0.5.0)
+
+- **Shared Helpers (`src/ulum/utils/fs.py`)**: Centralizes `parse_byte_size()`, symlink-safe iterative `os.scandir()` `get_dir_size()`, and `remove_cleanup_candidates()` across adapters, planner, CLI, web API server, and GTK3 GUI.
+- **Single-Pass Update & Download Size Checks**: `AptAdapter.check_updates()` parses `Need to get` from the existing `apt-get -s dist-upgrade` run and skips `dpkg-query` when zero updates are pending or cached DB records are supplied. `FlatpakAdapter.check_updates()` includes `download-size:f` in `remote-ls --updates`, and `SnapAdapter.check_updates()` skips `snap list` when clean or cached. `Orchestrator.check_updates_detailed()` caches `download_summary` so `ulum check` avoids duplicate adapter queries.
+- **Selective Post-Update Re-Sync & Batched Leftovers**: `Orchestrator.scan_all(sources=...)` re-scans only sources that succeeded during updates. `LeftoverScanner` replaces N+1 `verify_state()` calls with one fail-safe `list_installed()` call per active adapter.
+- **Non-Blocking GTK3 Main Thread**: `MainWindow` renders cached DB inventory immediately while running `SystemDoctor` checks asynchronously without locking the window, executes `KernelCleaner.plan_cleanup()` in a background thread, and guards background UI callbacks against window destruction.
+- **Planned UI Direction (Phase 3)**: Modern GTK4 + Libadwaita (`gir1.2-gtk-4.0`, `gir1.2-adw-1`) migration.
+
+### 7.20 Phase 2 streaming progress, unprivileged GUI helper, schema v3 & rollback (v0.5.0)
+
+- **Live Streaming & Cancellation (`src/ulum/utils/process.py`, `src/ulum/gui/window.py`)**: Added `run_cmd_stream()` using `Popen` + `selectors` with timeout enforcement and `threading.Event` cancellation (`terminate` → `kill`). Wired into APT/Flatpak/Snap updates, kernel purges, self-updates, and rollbacks via a non-blocking collapsible GTK3 **Live Operation Drawer** (`Gtk.Revealer`, pulsing `Gtk.ProgressBar`, expandable monospace log, **Cancel**/**Dismiss** controls).
+- **Unprivileged GUI + Narrow `pkexec` Helper (`src/ulum/utils/helper.py`, `scripts/build_deb.sh`, `assets/org.ulum.pkexec.policy`, `run_gui.sh`)**: Runs `ulum-gui` / `ulum gui` directly as the desktop user without `xhost +SI:localuser:root`. Only strictly allow-listed actions (`apt-update`, `apt-upgrade`, `apt-remove`, `apt-purge`, `apt-fix-broken`, `dpkg-configure`, `snap-refresh`, `snap-remove`, `flatpak-system-update`, `flatpak-system-uninstall`, `kernel-purge`, `deb-install`) execute through `/usr/bin/ulum-helper` via `pkexec`.
+- **Schema v3 Scope-Aware Updates (`src/ulum/db/migrations.py`, `src/ulum/db/repository.py`)**: Migrates `updates` to include `source_scope` with `UNIQUE(source, source_scope, package_id)` and scope-aware joins/deletes so co-installed `system` and `user` Flatpaks never collide.
+- **Real Rollback `.deb` Archiving (`src/ulum/utils/self_update.py`, CLI/GUI)**: Archives the installed `ulum` package via `dpkg-repack` before self-updates (retaining the 3 newest archives), validates rollback targets against path traversal/symlinks, and executes real downgrades via `ulum self-update --rollback` or the GUI **Restore Previous Rollback** button.
+
 ## 8. CLI command specification
 
 Proposed executable: `ulum`
@@ -436,7 +451,7 @@ Proposed executable: `ulum`
 | `ulum exclude <identifier>` | Exclude an application from bulk operations |
 | `ulum config` | View or edit configuration |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
-| `ulum self-update [--check]` | Check for new ULUM releases on GitHub and apply updates |
+| `ulum self-update [--check] [--rollback]` | Check for new ULUM releases on GitHub, apply updates, or roll back to an archived `.deb` |
 | `ulum version` | Show ULUM version |
 
 Because names can collide across sources, commands should support an unambiguous form such as `apt:firefox`, `flatpak:org.mozilla.firefox`, or a stable inventory ID. The exact identifier grammar should be finalized during CLI design.

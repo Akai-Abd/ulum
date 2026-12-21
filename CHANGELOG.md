@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.0] - 2026-12-21
+
+### 🚀 Streaming Progress, Unprivileged GUI Helper, Schema v3 & Rollback (Phase 2)
+
+- **Real-Time Streaming & Cancellation (`src/ulum/utils/process.py`, adapters, `KernelCleaner`, `Orchestrator`)**:
+  - Extracted shared `_prepare_cmd_and_env()` and added `run_cmd_stream()` with `selectors`-based non-blocking line streaming, timeout handling, and clean `threading.Event` cancellation (`SIGTERM` → `SIGKILL`).
+  - Added optional `on_line` and `cancel_event` plumbing to `AptAdapter`, `FlatpakAdapter`, `SnapAdapter`, `KernelCleaner`, `SelfUpdater`, and `Orchestrator.execute_updates()`.
+  - Added a non-blocking collapsible **Live Operation Drawer** in `MainWindow` (`Gtk.Revealer`, pulsing progress bar, expandable monospace output log, **Cancel** and **Dismiss** buttons) replacing full-window freezes during updates, kernel purges, self-updates, and rollbacks.
+- **Unprivileged GUI + Narrow PolicyKit Helper (`src/ulum/utils/helper.py`, `scripts/build_deb.sh`, `run_gui.sh`, `assets/org.ulum.pkexec.policy`, `cli/app.py`)**:
+  - Added strict allow-listed `/usr/bin/ulum-helper` validating actions, package tokens, kernel-only regexes, and non-symlinked `.deb` files (rejects unknown actions and flag injection with exit code `2`).
+  - Removed forced root launch and `xhost +SI:localuser:root` from `ulum-gui`, `run_gui.sh`, and `ulum gui`; updated Polkit policy to authorize only `/usr/bin/ulum-helper`.
+- **Schema v3 Scope-Aware Updates (`src/ulum/db/migrations.py`, `src/ulum/db/repository.py`, `src/ulum/doctor/health.py`)**:
+  - Migrated `updates` table to `v3` with `source_scope` and `UNIQUE(source, source_scope, package_id)` plus scope-aware joins/deletes and `idx_updates_source_scope`.
+  - Updated `Orchestrator` cache reconstruction, CLI `list --updates`, Doctor schema version check (`< 3`), and GTK Settings label.
+- **Real Rollback `.deb` Archiving (`src/ulum/utils/self_update.py`, `cli/app.py`, `gui/window.py`)**:
+  - Added `archive_current_package()` (via `dpkg-repack`, retaining the 3 newest archives), `list_rollback_packages()`, and validated `rollback_to_package()` (rejects symlinks and paths outside rollback directory).
+  - Wired rollback execution into `ulum self-update --rollback` and the GTK **Restore Previous Rollback** button.
+  - Expanded test suite to **106/106 passing tests** (added `tests/unit/test_process_and_helper.py`, `test_updates_dual_scope_and_v2_to_v3_migration`, and drawer assertions).
+
+### ⚡ Performance Quick Wins & Helper Consolidation (Phase 1)
+
+- **Shared Filesystem & Byte-Size Utilities (`src/ulum/utils/fs.py`)**:
+  - Added `parse_byte_size()`, iterative symlink-safe `os.scandir()` `get_dir_size()` (re-exported by `removal/planner.py`), and `remove_cleanup_candidates()` reused across CLI `cleanup`, web API `/api/cleanup`, and GTK3 GUI `on_clean_leftovers_clicked`.
+- **Single-Pass Update & Download Size Checks (`AptAdapter`, `FlatpakAdapter`, `SnapAdapter`, `Orchestrator`)**:
+  - Captured `Need to get` download sizes directly during `AptAdapter.check_updates()` and skipped `dpkg-query` when zero updates are pending or cached DB records are supplied.
+  - Added `download-size:f` to `FlatpakAdapter.check_updates()` `remote-ls --updates`, populating `UpdateRecord.download_size_bytes` and `_last_download_size` in a single pass.
+  - Skipped `snap list` in `SnapAdapter.check_updates()` when zero updates are pending or cached DB records are provided.
+  - Added `download_summary` and `get_update_download_summary(use_cached=True)` to `Orchestrator` so `ulum check` no longer runs duplicate `apt-get -s` / `flatpak remote-ls` queries, and passed DB-cached `installed_apps` into adapters when accepted.
+  - Added `Orchestrator.scan_all(sources=...)` so CLI and GUI only re-scan package sources that succeeded during an update.
+- **Batched Leftover Verification (`LeftoverScanner`)**:
+  - Replaced N+1 `verify_state()` subprocess calls per unmatched `~/.var/app` / `~/snap` directory with one batched `list_installed()` call per active adapter, failing safe (skipping source) if live verification raises.
+- **Non-Blocking GTK3 UI (`src/ulum/gui/window.py`)**:
+  - Rendered cached DB data immediately on launch while running `SystemDoctor.run_all_checks()` asynchronously via `_refresh_home_async()` without locking the window (`set_sensitive(False)`).
+  - Moved `KernelCleaner.plan_cleanup()` onto a background thread before showing the confirmation dialog, and guarded background `idle_add` callbacks with `_is_destroyed`.
+  - Expanded test suite to **100/100 passing tests** (`tests/unit/test_fs.py` + adapter/orchestrator/leftover regression tests).
+
+---
+
 ## [0.4.4] - 2026-12-21
 
 ### 🔒 Security & Reliability Audit Fixes
