@@ -78,6 +78,9 @@ def test_gui_window_initialization():
         assert hasattr(win, "btn_upgrade_self")
         assert hasattr(win, "btn_check_self")
         assert hasattr(win, "lbl_upgrade_btn")
+        assert hasattr(win, "reboot_banner")
+        assert hasattr(win, "btn_hold_selected")
+        assert hasattr(win, "holds_group")
         assert win.btn_upgrade_self.get_sensitive() is False
         assert hasattr(win, "op_revealer")
         assert hasattr(win, "op_progress")

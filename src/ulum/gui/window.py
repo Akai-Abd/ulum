@@ -41,8 +41,9 @@ from ulum.cli.display import format_bytes
 from ulum.core.config import load_config, save_config
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator
-from ulum.core.system import get_system_info
+from ulum.core.system import get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
+from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.db.repository import Repository
 from ulum.doctor.health import DoctorReport, SystemDoctor
 from ulum.doctor.repos import AptRepoDoctor
@@ -52,12 +53,14 @@ from ulum.gui.dialogs import (
     show_error_dialog,
     show_info_dialog,
     show_removal_confirm_dialog,
+    show_update_confirm_dialog,
 )
 from ulum.gui.drawer import OperationDrawer
 from ulum.gui.health import calculate_health_score
 from ulum.gui.models import HistoryItem, InstalledAppItem, LeftoverItem, UpdateItem
 from ulum.removal.kernels import KernelCleaner
 from ulum.removal.leftovers import LeftoverScanner
+from ulum.removal.system_cleanup import SystemCleaner
 from ulum.utils.fs import remove_cleanup_candidates
 from ulum.utils.self_update import SelfUpdater
 
@@ -439,6 +442,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._syncing_nav = False
         if show_content and self.split_view.get_collapsed():
             self.split_view.set_show_content(True)
+        if view_id == "settings" and not getattr(self, "_apt_holds_loaded", False):
+            self._refresh_apt_holds_async()
 
     def _update_badge(self, view_id: str, count: int) -> None:
         badge = self._nav_badges.get(view_id)
@@ -604,6 +609,13 @@ class MainWindow(Adw.ApplicationWindow):
         clamp.set_margin_end(16)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+        # Reboot Required Banner (shown when /var/run/reboot-required exists)
+        self.reboot_banner = Adw.Banner(title="System reboot required to finish applying updates")
+        self.reboot_banner.set_revealed(False)
+        self.reboot_banner.set_button_label("Dismiss")
+        self.reboot_banner.connect("button-clicked", lambda _b: self.reboot_banner.set_revealed(False))
+        root.append(self.reboot_banner)
 
         # Hero Health Score Card
         hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -789,7 +801,8 @@ class MainWindow(Adw.ApplicationWindow):
     def reload_home_data(self, doctor_rep: Optional[DoctorReport] = None) -> None:
         if doctor_rep is None:
             doctor_rep = SystemDoctor.run_all_checks(check_online=False)
-        health = calculate_health_score(self.repo, doctor_rep)
+        excluded = set(self.config.excluded_packages)
+        health = calculate_health_score(self.repo, doctor_rep, excluded_packages=excluded)
         score = health["score"]
         status = str(health["status"])
 
@@ -813,7 +826,10 @@ class MainWindow(Adw.ApplicationWindow):
                 "No deductions active. System is operating at peak health."
             )
 
-        updates = self.repo.get_updates()
+        updates = [
+            u for u in self.repo.get_updates()
+            if f"{u['source']}:{u['package_id']}" not in excluded
+        ]
         sec = sum(1 for u in updates if u.get("urgency") == "Security")
         crit = sum(1 for u in updates if u.get("urgency") == "Critical")
         feat = sum(1 for u in updates if u.get("urgency") == "Feature")
@@ -833,6 +849,15 @@ class MainWindow(Adw.ApplicationWindow):
         checks_by_name = {c.name: c for c in doctor_rep.checks}
 
         boot_res = checks_by_name.get("boot_health") or SystemDoctor.check_boot_health()
+        reboot_req = bool(boot_res.details.get("reboot_required", False))
+        reboot_pkgs = list(boot_res.details.get("reboot_packages") or [])
+        if reboot_req:
+            pkg_suffix = f" ({', '.join(reboot_pkgs[:4])})" if reboot_pkgs else ""
+            self.reboot_banner.set_title(f"Reboot required to apply pending updates{pkg_suffix}")
+            self.reboot_banner.set_revealed(True)
+        else:
+            self.reboot_banner.set_revealed(False)
+
         free_mb = float(boot_res.details.get("free_mb", 0.0))
         total_mb = float(boot_res.details.get("total_mb", 0.0))
         k_count = boot_res.details.get("installed_kernels_count", 0)
@@ -916,6 +941,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.btn_update_selected.connect("clicked", lambda _b: self.on_update_selected_clicked())
         tbar.append(self.btn_update_selected)
 
+        self.btn_hold_selected = _make_button("Hold", "changes-prevent-symbolic")
+        self.btn_hold_selected.connect("clicked", lambda _b: self.on_hold_selected_clicked())
+        tbar.append(self.btn_hold_selected)
+
         self.btn_update_all = _make_button(
             "Update All", "software-update-available-symbolic", suggested=True
         )
@@ -989,7 +1018,10 @@ class MainWindow(Adw.ApplicationWindow):
         return True
 
     def reload_updates_data(self, run_home_diagnostics: bool = True) -> None:
-        updates = self.repo.get_updates()
+        excluded = set(self.config.excluded_packages)
+        raw_updates = self.repo.get_updates()
+        updates = [u for u in raw_updates if f"{u['source']}:{u['package_id']}" not in excluded]
+        held_count = len(raw_updates) - len(updates)
         total_bytes = 0
         items: List[UpdateItem] = []
         for u in updates:
@@ -1011,6 +1043,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.upd_store.splice(0, self.upd_store.get_n_items(), items)
         self._update_badge("updates", len(updates))
         summary = f"{len(updates)} pending update(s)"
+        if held_count > 0:
+            summary += f" ({held_count} held)"
         if total_bytes > 0:
             summary += f" · Estimated download: {format_bytes(total_bytes)}"
             if total_bytes > 1024 * 1024 * 1024:
@@ -1048,13 +1082,65 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
         return results
 
+    def _preflight_info(
+        self,
+        package_ids: List[str],
+        row_sizes: Optional[List[int]] = None,
+        use_cached_summary: bool = False,
+    ) -> tuple[int, bool, bool]:
+        total_bytes = 0
+        if row_sizes is not None:
+            total_bytes = sum(int(s or 0) for s in row_sizes)
+        if total_bytes == 0 and use_cached_summary:
+            cached = getattr(self.orchestrator, "_last_download_summary", None)
+            if cached:
+                total_bytes = int(cached.get("total_bytes", 0) or 0)
+        is_large = total_bytes > 1024 * 1024 * 1024
+        includes_kernel = any(
+            any(tok in pid.lower() for tok in ("linux-image-", "linux-headers-", "linux-generic", "linux-hwe"))
+            for pid in package_ids
+        )
+        return total_bytes, is_large, includes_kernel
+
+    def on_hold_selected_clicked(self) -> None:
+        item = self.upd_selection.get_selected_item()
+        if item is None:
+            self.toast("Select an update from the list first.")
+            return
+        try:
+            qid = self.orchestrator.add_exclusion(item.qualified_id)
+        except Exception as e:
+            show_error_dialog(self, "Hold Failed", str(e))
+            return
+        self.reload_updates_data(run_home_diagnostics=True)
+        self._reload_holds_group()
+        self.toast(f"Excluded {qid} from updates.")
+
     def on_update_security_only_clicked(self) -> None:
+        excluded = set(self.config.excluded_packages)
         updates = self.repo.get_updates()
-        sec_targets = [
-            f"{u['source']}:{u['package_id']}"
-            for u in updates
+        sec_rows = [
+            u for u in updates
             if is_security_only(u.get("urgency", "Unknown"))
+            and f"{u['source']}:{u['package_id']}" not in excluded
         ]
+        sec_targets: List[str] = []
+        seen_qids: set[str] = set()
+        scopes_by_qid: Dict[str, set[str]] = {}
+        row_sizes: List[int] = []
+        for u in sec_rows:
+            qid = f"{u['source']}:{u['package_id']}"
+            row_sizes.append(int(u.get("download_size_bytes") or 0))
+            if u.get("source_scope"):
+                scopes_by_qid.setdefault(qid, set()).add(u["source_scope"])
+            if qid not in seen_qids:
+                seen_qids.add(qid)
+                sec_targets.append(qid)
+        sec_scopes = {
+            qid: next(iter(qscopes))
+            for qid, qscopes in scopes_by_qid.items()
+            if len(qscopes) == 1
+        }
         if not sec_targets:
             show_info_dialog(
                 self,
@@ -1063,35 +1149,55 @@ class MainWindow(Adw.ApplicationWindow):
             )
             return
 
-        def task(on_line, cancel_event):
-            return self._sync_after_update(
-                self.orchestrator.execute_updates(
-                    targets=sec_targets,
-                    dry_run=False,
-                    on_line=on_line,
-                    cancel_event=cancel_event,
-                )
-            )
+        total_bytes, is_large, includes_kernel = self._preflight_info(
+            sec_targets, row_sizes=row_sizes, use_cached_summary=False
+        )
 
-        def done(results, error):
-            self.reload_updates_data()
-            self.reload_installed_data()
-            self.reload_history_data()
-            if error:
-                show_error_dialog(self, "Update Failed", str(error))
-            elif not results or not all(r[1].success for r in results):
-                failed = [r for r in (results or []) if not r[1].success]
-                err_msg = "\n".join(
-                    f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
-                    for r in failed
+        def proceed() -> None:
+            def task(on_line, cancel_event):
+                return self._sync_after_update(
+                    self.orchestrator.execute_updates(
+                        targets=sec_targets,
+                        dry_run=False,
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                        target_scopes=sec_scopes,
+                    )
                 )
-                show_error_dialog(
-                    self, "Update Failed", err_msg or "No security updates were applied."
-                )
-            else:
-                self.toast(f"Processed {len(sec_targets)} security update(s).")
 
-        self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
+            def done(results, error):
+                self.reload_updates_data()
+                self.reload_installed_data()
+                self.reload_history_data()
+                if error:
+                    show_error_dialog(self, "Update Failed", str(error))
+                elif not results or not all(r[1].success for r in results):
+                    failed = [r for r in (results or []) if not r[1].success]
+                    err_msg = "\n".join(
+                        f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
+                        for r in failed
+                    )
+                    show_error_dialog(
+                        self, "Update Failed", err_msg or "No security updates were applied."
+                    )
+                else:
+                    msg = f"Processed {len(sec_targets)} security update(s)."
+                    if get_reboot_status()["required"]:
+                        msg += " Reboot required."
+                    self.toast(msg)
+
+            self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
+
+        show_update_confirm_dialog(
+            self,
+            heading="Install Security Updates?",
+            target_count=len(sec_targets),
+            download_size_bytes=total_bytes,
+            is_large_download=is_large,
+            includes_kernel=includes_kernel,
+            sample_packages=sec_targets,
+            on_confirm=proceed,
+        )
 
     def on_update_selected_clicked(self) -> None:
         item = self.upd_selection.get_selected_item()
@@ -1099,66 +1205,108 @@ class MainWindow(Adw.ApplicationWindow):
             self.toast("Select an update from the list first.")
             return
         qualified_id = item.qualified_id
+        target_scope = item.source_scope
+        dl_bytes = int(item.download_size_bytes or 0)
+        includes_kernel = any(
+            tok in qualified_id.lower() for tok in ("linux-image-", "linux-headers-", "linux-generic", "linux-hwe")
+        )
 
-        def task(on_line, cancel_event):
-            return self._sync_after_update(
-                self.orchestrator.execute_updates(
-                    targets=[qualified_id],
-                    dry_run=False,
-                    on_line=on_line,
-                    cancel_event=cancel_event,
+        def proceed() -> None:
+            def task(on_line, cancel_event):
+                return self._sync_after_update(
+                    self.orchestrator.execute_updates(
+                        targets=[qualified_id],
+                        dry_run=False,
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                        target_scopes={qualified_id: target_scope},
+                    )
                 )
-            )
 
-        def done(results, error):
-            self.reload_updates_data()
-            self.reload_installed_data()
-            self.reload_history_data()
-            if error:
-                show_error_dialog(self, "Update Failed", str(error))
-            elif not results or not all(r[1].success for r in results):
-                failed = [r for r in (results or []) if not r[1].success]
-                err_msg = "\n".join(
-                    r[1].error_summary or r[1].stderr or "Update command failed"
-                    for r in failed
-                )
-                show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
-            else:
-                self.toast(f"Updated {qualified_id}.")
+            def done(results, error):
+                self.reload_updates_data()
+                self.reload_installed_data()
+                self.reload_history_data()
+                if error:
+                    show_error_dialog(self, "Update Failed", str(error))
+                elif not results or not all(r[1].success for r in results):
+                    failed = [r for r in (results or []) if not r[1].success]
+                    err_msg = "\n".join(
+                        r[1].error_summary or r[1].stderr or "Update command failed"
+                        for r in failed
+                    )
+                    show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
+                else:
+                    msg = f"Updated {qualified_id}."
+                    if get_reboot_status()["required"]:
+                        msg += " Reboot required."
+                    self.toast(msg)
 
-        self.run_operation_stream(f"Updating {qualified_id}", task, done)
+            self.run_operation_stream(f"Updating {qualified_id}", task, done)
+
+        show_update_confirm_dialog(
+            self,
+            heading=f"Update {qualified_id}?",
+            target_count=1,
+            download_size_bytes=dl_bytes,
+            is_large_download=dl_bytes > 1024 * 1024 * 1024,
+            includes_kernel=includes_kernel,
+            on_confirm=proceed,
+        )
 
     def on_update_all_clicked(self) -> None:
-        if self.upd_store.get_n_items() == 0:
+        count = self.upd_store.get_n_items()
+        if count == 0:
             self.toast("No pending updates to install.")
             return
+        all_items = [self.upd_store.get_item(i) for i in range(count)]
+        all_ids = [it.qualified_id for it in all_items]
+        row_sizes = [int(it.download_size_bytes or 0) for it in all_items]
+        total_bytes, is_large, includes_kernel = self._preflight_info(
+            all_ids, row_sizes=row_sizes, use_cached_summary=True
+        )
 
-        def task(on_line, cancel_event):
-            return self._sync_after_update(
-                self.orchestrator.execute_updates(
-                    dry_run=False, on_line=on_line, cancel_event=cancel_event
+        def proceed() -> None:
+            def task(on_line, cancel_event):
+                return self._sync_after_update(
+                    self.orchestrator.execute_updates(
+                        dry_run=False, on_line=on_line, cancel_event=cancel_event
+                    )
                 )
-            )
 
-        def done(results, error):
-            self.reload_updates_data()
-            self.reload_installed_data()
-            self.reload_history_data()
-            if error:
-                show_error_dialog(self, "Update Failed", str(error))
-            elif not results or not all(r[1].success for r in results):
-                failed = [r for r in (results or []) if not r[1].success]
-                err_msg = "\n".join(
-                    f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update failed'}"
-                    for r in failed
-                )
-                show_error_dialog(
-                    self, "Update Failed", err_msg or "No updates were processed."
-                )
-            else:
-                self.toast("All updates finished processing.")
+            def done(results, error):
+                self.reload_updates_data()
+                self.reload_installed_data()
+                self.reload_history_data()
+                if error:
+                    show_error_dialog(self, "Update Failed", str(error))
+                elif not results or not all(r[1].success for r in results):
+                    failed = [r for r in (results or []) if not r[1].success]
+                    err_msg = "\n".join(
+                        f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update failed'}"
+                        for r in failed
+                    )
+                    show_error_dialog(
+                        self, "Update Failed", err_msg or "No updates were processed."
+                    )
+                else:
+                    msg = "All updates finished processing."
+                    if get_reboot_status()["required"]:
+                        msg += " Reboot required."
+                    self.toast(msg)
 
-        self.run_operation_stream("Updating All Software", task, done)
+            self.run_operation_stream("Updating All Software", task, done)
+
+        show_update_confirm_dialog(
+            self,
+            heading="Install All Pending Updates?",
+            target_count=count,
+            download_size_bytes=total_bytes,
+            is_large_download=is_large,
+            includes_kernel=includes_kernel,
+            sample_packages=all_ids,
+            on_confirm=proceed,
+        )
 
     # ─────────────────────────────────────────────────────────────
     # VIEW 2: INSTALLED SOFTWARE
@@ -1372,6 +1520,18 @@ class MainWindow(Adw.ApplicationWindow):
         btn_clean.connect("clicked", lambda _b: self.on_clean_leftovers_clicked())
         tbar.append(btn_clean)
 
+        btn_clean_sel = _make_button("Delete Selected", "edit-delete-symbolic")
+        btn_clean_sel.connect("clicked", lambda _b: self.on_clean_selected_leftover_clicked())
+        tbar.append(btn_clean_sel)
+
+        btn_ignore_sel = _make_button("Ignore Selected", "action-unavailable-symbolic")
+        btn_ignore_sel.connect("clicked", lambda _b: self.on_ignore_selected_leftover_clicked())
+        tbar.append(btn_ignore_sel)
+
+        btn_orphans = _make_button("Clean Orphans & Cache", "edit-clear-all-symbolic")
+        btn_orphans.connect("clicked", lambda _b: self.on_clean_system_clicked())
+        tbar.append(btn_orphans)
+
         btn_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
         btn_kernels.connect("clicked", lambda _b: self.on_clean_kernels_clicked())
         tbar.append(btn_kernels)
@@ -1422,7 +1582,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:
-        scanner = LeftoverScanner(self.repo, adapters=self.orchestrator.adapters)
+        scanner = LeftoverScanner(
+            self.repo,
+            adapters=self.orchestrator.adapters,
+            ignored_paths=self.config.ignored_leftovers,
+        )
 
         def task():
             cands = scanner.scan_leftovers()
@@ -1438,6 +1602,136 @@ class MainWindow(Adw.ApplicationWindow):
                 self.toast(f"Discovered {len(cands or [])} residual candidate(s).")
 
         self.run_in_background(task, done)
+
+    def on_ignore_selected_leftover_clicked(self) -> None:
+        item = self.leftover_selection.get_selected_item()
+        if item is None:
+            self.toast("Select a leftover candidate first.")
+            return
+        try:
+            saved = self.orchestrator.ignore_leftover(item.path)
+            self.repo.mark_candidate_removed(saved)
+        except Exception as e:
+            show_error_dialog(self, "Ignore Failed", str(e))
+            return
+        self.reload_leftovers_from_db()
+        self._refresh_home_async()
+        self.toast(f"Ignored {saved}.")
+
+    def on_clean_selected_leftover_clicked(self) -> None:
+        item = self.leftover_selection.get_selected_item()
+        if item is None:
+            self.toast("Select a leftover candidate first.")
+            return
+        target = {
+            "path": item.path,
+            "candidate_type": item.candidate_type,
+            "confidence": item.confidence,
+            "estimated_size": item.estimated_size_bytes,
+        }
+
+        def execute_single() -> None:
+            def task():
+                return remove_cleanup_candidates([target], self.repo)
+
+            def done(result, error):
+                if error:
+                    show_error_dialog(self, "Cleanup Failed", str(error))
+                    return
+                deleted, errors = result
+                self.reload_leftovers_from_db()
+                self._refresh_home_async()
+                if errors:
+                    show_error_dialog(self, "Cleanup Error", "\n".join(errors))
+                elif deleted:
+                    self.toast(f"Deleted {item.path}.")
+                else:
+                    self.toast("Path was skipped by safety checks or already removed.")
+
+            self.run_in_background(task, done)
+
+        show_confirm_dialog(
+            self,
+            title="Delete Selected Leftover?",
+            message=f"Permanently delete ({item.confidence.upper()}, {item.size_label}):\n{item.path}",
+            confirm_label="Delete Path",
+            destructive=True,
+            on_confirm=execute_single,
+        )
+
+    def on_clean_system_clicked(self) -> None:
+        def plan_task():
+            return SystemCleaner.plan_cleanup(include_orphans=True, include_cache=True)
+
+        def on_plan_ready(plan, error):
+            if error:
+                show_error_dialog(self, "System Cleanup Error", str(error))
+                return
+            if not plan or not plan.get("has_actions"):
+                show_info_dialog(
+                    self,
+                    "System Clean",
+                    "No orphaned APT packages, unused Flatpak runtimes, disabled Snap revisions, or obsolete APT caches found.",
+                )
+                return
+            lines = []
+            if plan.get("apt_orphans"):
+                lines.append(f"• APT orphans: {len(plan['apt_orphans'])} package(s)")
+            if plan.get("apt_cache_bytes", 0) > 0:
+                lines.append(f"• APT cache (autoclean): {plan['apt_cache_formatted']}")
+            if plan.get("flatpak_unused"):
+                lines.append(f"• Unused Flatpak runtimes: {len(plan['flatpak_unused'])}")
+            if plan.get("snap_disabled"):
+                lines.append(f"• Disabled Snap revisions: {len(plan['snap_disabled'])}")
+
+            def execute_sys() -> None:
+                def task(on_line, cancel_event):
+                    exec_res = SystemCleaner.execute_cleanup(
+                        plan, on_line=on_line, cancel_event=cancel_event
+                    )
+                    modified: List[str] = []
+                    for item in exec_res.removed_items:
+                        if item.startswith("apt-autoremove") and "apt" not in modified:
+                            modified.append("apt")
+                        elif item.startswith("flatpak-unused") and "flatpak" not in modified:
+                            modified.append("flatpak")
+                        elif item.startswith("snap:") and "snap" not in modified:
+                            modified.append("snap")
+                    if modified and not (cancel_event is not None and cancel_event.is_set()):
+                        try:
+                            self.orchestrator.scan_all(sources=modified)
+                        except Exception:
+                            pass
+                    return exec_res
+
+                def done(exec_res, err):
+                    if err:
+                        show_error_dialog(self, "System Cleanup Failed", str(err))
+                    elif exec_res and not exec_res.success:
+                        self.reload_installed_data()
+                        self._refresh_home_async()
+                        show_error_dialog(
+                            self,
+                            "System Cleanup Issues",
+                            exec_res.error_summary or exec_res.stderr or "Some cleanup steps failed.",
+                        )
+                    else:
+                        self.reload_installed_data()
+                        self._refresh_home_async()
+                        self.toast("Orphan & cache cleanup complete.")
+
+                self.run_operation_stream("System & Runtime Cleanup", task, done)
+
+            show_confirm_dialog(
+                self,
+                title="Clean Orphans & Cache?",
+                message="Proposed safe cleanup operations:\n" + "\n".join(lines),
+                confirm_label="Run Cleanup",
+                destructive=True,
+                on_confirm=execute_sys,
+            )
+
+        self.run_in_background(plan_task, on_plan_ready)
 
     def on_clean_leftovers_clicked(self) -> None:
         cands = self.repo.get_cleanup_candidates(confidence="verified")
@@ -1816,13 +2110,24 @@ class MainWindow(Adw.ApplicationWindow):
         self_group.add(rollback_row)
         page.add(self_group)
 
+        # Held & Excluded Packages Group
+        self.holds_group = Adw.PreferencesGroup(
+            title="Held &amp; Excluded Packages",
+            description="Packages skipped during ULUM checks and bulk upgrades (plus read-only APT holds).",
+        )
+        self._hold_rows: List[Gtk.Widget] = []
+        self._apt_holds_cache: List[str] = []
+        self._apt_holds_loaded = False
+        self._reload_holds_group(apt_holds=[])
+        page.add(self.holds_group)
+
         # Environment & Security Group
         env_group = Adw.PreferencesGroup(title="Environment &amp; Security")
         info = get_system_info()
         for title, value in (
             ("Privilege Model", "Unprivileged GUI + pkexec /usr/bin/ulum-helper"),
             ("Database Storage", str(get_db_path())),
-            ("Schema Version", "v3 (Scope-Aware Updates Active)"),
+            ("Schema Version", f"v{CURRENT_SCHEMA_VERSION} (Scope-Aware Updates Active)"),
             ("Platform Base", f"{info.distro_name} {info.distro_version}"),
             ("Architecture", f"{info.arch} ({platform.machine()})"),
             ("Kernel", info.kernel),
@@ -1832,6 +2137,64 @@ class MainWindow(Adw.ApplicationWindow):
         page.add(env_group)
 
         self.view_stack.add_named(page, "settings")
+
+    def _refresh_apt_holds_async(self) -> None:
+        def task():
+            return self.orchestrator.get_apt_holds()
+
+        def done(holds, error):
+            if error is None:
+                self._apt_holds_cache = list(holds or [])
+                self._apt_holds_loaded = True
+                self._reload_holds_group(apt_holds=self._apt_holds_cache)
+
+        self.run_in_background(task, done)
+
+    def _reload_holds_group(self, apt_holds: Optional[List[str]] = None) -> None:
+        if not hasattr(self, "holds_group"):
+            return
+        for row in self._hold_rows:
+            self.holds_group.remove(row)
+        self._hold_rows.clear()
+
+        exclusions = list(self.config.excluded_packages)
+        holds_list = self._apt_holds_cache if apt_holds is None else apt_holds
+
+        if not exclusions and not holds_list:
+            empty = Adw.ActionRow(use_markup=False)
+            empty.set_title("No packages held or excluded")
+            empty.set_subtitle("Select a package in Updates and click Hold, or run 'ulum hold --add <id>'.")
+            self.holds_group.add(empty)
+            self._hold_rows.append(empty)
+            return
+
+        for pkg_id in exclusions:
+            row = Adw.ActionRow(use_markup=False)
+            row.set_title(pkg_id)
+            row.set_subtitle("ULUM exclusion (config.toml)")
+            btn_unhold = _make_button("Remove", "list-remove-symbolic")
+            btn_unhold.set_valign(Gtk.Align.CENTER)
+            btn_unhold.connect("clicked", lambda _b, pid=pkg_id: self._on_remove_hold_clicked(pid))
+            row.add_suffix(btn_unhold)
+            self.holds_group.add(row)
+            self._hold_rows.append(row)
+
+        for apt_pkg in holds_list:
+            row = Adw.ActionRow(use_markup=False)
+            row.set_title(f"apt:{apt_pkg}")
+            row.set_subtitle("Native APT hold (apt-mark showhold · read-only)")
+            self.holds_group.add(row)
+            self._hold_rows.append(row)
+
+    def _on_remove_hold_clicked(self, pkg_id: str) -> None:
+        try:
+            self.orchestrator.remove_exclusion(pkg_id)
+        except Exception as e:
+            show_error_dialog(self, "Remove Hold Failed", str(e))
+            return
+        self._reload_holds_group()
+        self.reload_updates_data(run_home_diagnostics=True)
+        self.toast(f"Removed hold on {pkg_id}.")
 
     def _on_adapter_toggled(self, switch_row: Adw.SwitchRow, _param: Any, key: str) -> None:
         if self._suppress_adapter_saves:

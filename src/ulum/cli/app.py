@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
 import shlex
 import shutil
+import sys
 from typing import Optional
 import typer
 from rich.prompt import Confirm
@@ -17,7 +19,7 @@ from ulum.cli.display import (
 from ulum.core.config import get_user_home, load_config
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator
-from ulum.core.system import detect_package_managers, get_system_info
+from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
 from ulum.db.repository import Repository
 from ulum.doctor.repos import AptRepoDoctor
@@ -76,9 +78,42 @@ def check_cmd(
     refresh: bool = typer.Option(False, "--refresh", "-r", help="Refresh repository metadata before checking"),
     source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter check to a specific source (apt, flatpak, snap)"),
     security_only: bool = typer.Option(False, "--security-only", help="Filter check to only Security and Critical updates"),
+    json_output: bool = typer.Option(False, "--json", help="Output update check results as structured JSON"),
 ):
     """Check for available updates across all supported sources concurrently."""
     orc = get_orchestrator()
+    if json_output:
+        detailed = orc.check_updates_detailed(refresh=refresh, source=source)
+        updates = detailed["updates"]
+        if security_only:
+            updates = [u for u in updates if is_security_only(getattr(u, "urgency", "Unknown"))]
+        dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
+        payload = {
+            "updates": [
+                {
+                    "qualified_id": u.application.qualified_id,
+                    "source": u.application.source.value,
+                    "source_scope": u.application.source_scope.value,
+                    "package_id": u.application.package_id,
+                    "display_name": u.application.display_name,
+                    "current_version": u.application.installed_version,
+                    "available_version": u.available_version,
+                    "urgency": getattr(u, "urgency", "Unknown") or "Unknown",
+                    "download_size_bytes": getattr(u, "download_size_bytes", None),
+                }
+                for u in updates
+            ],
+            "count": len(updates),
+            "source_status": detailed.get("source_status", {}),
+            "download_summary": dl_summary,
+            "reboot_required": get_reboot_status(),
+            "is_cached": detailed.get("is_cached", False),
+            "cache_age_seconds": detailed.get("cache_age_seconds", 0.0),
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
     with console.status("[bold cyan]Checking for available updates concurrently...[/bold cyan]"):
         detailed = orc.check_updates_detailed(refresh=refresh, source=source)
         updates = detailed["updates"]
@@ -107,11 +142,17 @@ def check_cmd(
             if dl_summary["is_large_download"]:
                 console.print(f"    [bold yellow]⚠️ {dl_summary['warning']}[/bold yellow]")
 
+    reboot = get_reboot_status()
+    if reboot["required"]:
+        pkgs_txt = f" ({', '.join(reboot['packages'][:5])})" if reboot["packages"] else ""
+        console.print(f"  [bold yellow]↻ Reboot required to finish pending system updates{pkgs_txt}.[/bold yellow]")
+
 @app.command("list")
 def list_cmd(
     updates_only: bool = typer.Option(False, "--updates", "-u", help="Show only applications with available updates"),
     source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter by source (apt, flatpak, snap)"),
     security_only: bool = typer.Option(False, "--security-only", help="Filter to only Security and Critical updates"),
+    json_output: bool = typer.Option(False, "--json", help="Output results as structured JSON"),
 ):
     """List installed applications or pending updates."""
     orc = get_orchestrator()
@@ -119,6 +160,10 @@ def list_cmd(
         upds = orc.repo.get_updates(source=source)
         if security_only:
             upds = [u for u in upds if is_security_only(u.get("urgency", "Unknown"))]
+        if json_output:
+            sys.stdout.write(json.dumps(upds, indent=2) + "\n")
+            sys.stdout.flush()
+            return
         if not upds:
             msg = "No security updates recorded." if security_only else "No updates recorded. Run 'ulum check' to scan for new updates."
             console.print(f"[dim]{msg}[/dim]")
@@ -142,6 +187,22 @@ def list_cmd(
         print_updates_table(records)
     else:
         apps = orc.repo.get_applications(source=source)
+        if json_output:
+            payload = [
+                {
+                    "qualified_id": a.qualified_id,
+                    "source": a.source.value,
+                    "source_scope": a.source_scope.value,
+                    "package_id": a.package_id,
+                    "display_name": a.display_name,
+                    "installed_version": a.installed_version,
+                    "install_location": a.install_location,
+                }
+                for a in apps
+            ]
+            sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+            sys.stdout.flush()
+            return
         if not apps:
             console.print("[yellow]Inventory empty. Run 'ulum scan' first to index installed packages.[/yellow]")
             return
@@ -225,6 +286,10 @@ def update_cmd(
         except Exception as e:
             from ulum.utils.logging import logger
             logger.warning("Post-update inventory sync failed: %s", e)
+        reboot = get_reboot_status()
+        if reboot["required"]:
+            pkgs_txt = f" ({', '.join(reboot['packages'][:5])})" if reboot["packages"] else ""
+            console.print(f"[bold yellow]↻ Reboot required to apply updated system components{pkgs_txt}.[/bold yellow]")
     if had_failure:
         raise typer.Exit(code=1)
 
@@ -271,10 +336,52 @@ def remove_cmd(
         raise typer.Exit(code=res.exit_code or 1)
 
 @app.command("leftovers")
-def leftovers_cmd():
+def leftovers_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Output discovered leftover candidates as structured JSON"),
+    ignore: Optional[str] = typer.Option(None, "--ignore", help="Add a leftover path to the permanent ignore list"),
+    unignore: Optional[str] = typer.Option(None, "--unignore", help="Remove a leftover path from the ignore list"),
+):
     """Discover unassociated cache, configuration, or data leftovers."""
     orc = get_orchestrator()
-    scanner = LeftoverScanner(orc.repo, adapters=orc.adapters)
+    if ignore:
+        try:
+            saved = orc.ignore_leftover(ignore)
+        except ValueError as e:
+            console.print(f"[bold red]Error:[/bold red] {e}")
+            raise typer.Exit(code=1)
+        orc.repo.mark_candidate_removed(saved)
+        console.print(f"[bold green]✓ Ignored leftover path:[/bold green] {saved}")
+        return
+    if unignore:
+        if orc.unignore_leftover(unignore):
+            console.print(f"[bold green]✓ Unignored leftover path:[/bold green] {unignore}")
+        else:
+            console.print(f"[yellow]Path was not in ignore list:[/yellow] {unignore}")
+        return
+
+    scanner = LeftoverScanner(
+        orc.repo, adapters=orc.adapters, ignored_paths=orc.config.ignored_leftovers
+    )
+    if json_output:
+        candidates = scanner.scan_leftovers()
+        orc.repo.save_cleanup_candidates(candidates, source="system", package_id="<residual>")
+        payload = {
+            "candidates": [
+                {
+                    "path": str(c.path),
+                    "candidate_type": c.candidate_type,
+                    "confidence": c.confidence.value,
+                    "estimated_size_bytes": c.estimated_size_bytes,
+                    "evidence": c.evidence,
+                }
+                for c in candidates
+            ],
+            "count": len(candidates),
+            "total_estimated_bytes": sum(c.estimated_size_bytes for c in candidates),
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
     with console.status("[bold cyan]Scanning for residual leftover candidates...[/bold cyan]"):
         candidates = scanner.scan_leftovers()
     orc.repo.save_cleanup_candidates(candidates, source="system", package_id="<residual>")
@@ -282,12 +389,50 @@ def leftovers_cmd():
 
 @app.command("cleanup")
 def cleanup_cmd(
-    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation for verified leftovers or kernels"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation for verified leftovers, kernels, or system cleanup"),
     kernels: bool = typer.Option(False, "--kernels", "-k", help="Purge obsolete Linux kernels and free /boot partition space"),
+    orphans: bool = typer.Option(False, "--orphans", help="Remove orphaned APT packages, unused Flatpak runtimes, and disabled Snap revisions"),
+    cache: bool = typer.Option(False, "--cache", help="Clean obsolete cached APT .deb packages (apt-get autoclean)"),
     dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Simulate cleanup without modifying the system"),
+    json_output: bool = typer.Option(False, "--json", help="Output cleanup plan as structured JSON"),
 ):
-    """Review and remove verified residual leftover files or obsolete Linux kernels."""
+    """Review and remove verified residual leftovers, obsolete kernels, orphaned packages, or caches."""
     orc = get_orchestrator()
+    if orphans or cache:
+        from ulum.removal.system_cleanup import SystemCleaner
+        plan = SystemCleaner.plan_cleanup(include_orphans=orphans, include_cache=cache)
+        if json_output:
+            sys.stdout.write(json.dumps(plan, indent=2) + "\n")
+            sys.stdout.flush()
+            return
+        if not plan["has_actions"]:
+            console.print("[green]✓ System is clean. No orphaned packages, unused runtimes, disabled snaps, or obsolete caches found.[/green]")
+            return
+        console.print("[bold cyan]Planned System & Runtime Cleanup:[/bold cyan]")
+        if plan["apt_orphans"]:
+            console.print(f"  • APT Orphans ({len(plan['apt_orphans'])}): [red]{', '.join(plan['apt_orphans'][:10])}{'...' if len(plan['apt_orphans']) > 10 else ''}[/red]")
+        if plan["apt_cache_bytes"] > 0:
+            console.print(f"  • APT Archive Cache: [yellow]{plan['apt_cache_formatted']}[/yellow] (apt-get autoclean)")
+        if plan["flatpak_unused"]:
+            refs = ", ".join(f"{u['ref']} ({u['scope']})" for u in plan["flatpak_unused"][:8])
+            console.print(f"  • Unused Flatpak Runtimes ({len(plan['flatpak_unused'])}): [magenta]{refs}[/magenta]")
+        if plan["snap_disabled"]:
+            snaps = ", ".join(f"{s['name']}@{s['revision']}" for s in plan["snap_disabled"][:8])
+            console.print(f"  • Disabled Snap Revisions ({len(plan['snap_disabled'])}): [cyan]{snaps}[/cyan]")
+        if dry_run:
+            console.print("[bold yellow]Dry-run mode: No changes were made.[/bold yellow]")
+            return
+        if not yes and not Confirm.ask("Proceed with these safe system cleanup operations?"):
+            console.print("[dim]System cleanup cancelled.[/dim]")
+            return
+        with console.status("[bold red]Running system cleanup...[/bold red]"):
+            res = SystemCleaner.execute_cleanup(plan)
+        if res.success:
+            console.print(f"[bold green]✓ System cleanup complete.[/bold green] Actions: {', '.join(res.removed_items)}")
+        else:
+            console.print(f"[bold red]✗ System cleanup finished with errors:[/bold red] {res.error_summary or res.stderr}")
+            raise typer.Exit(code=res.exit_code or 1)
+        return
     if kernels:
         console.print("[bold cyan]Scanning for obsolete Linux kernels...[/bold cyan]")
         plan = KernelCleaner.plan_cleanup()
@@ -404,7 +549,6 @@ def doctor_cmd(
     report = SystemDoctor.run_all_checks()
 
     if json_output:
-        import sys
         sys.stdout.write(report.to_json() + "\n")
         sys.stdout.flush()
         if report.exit_code != 0:
@@ -507,7 +651,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c '"$1" check && UPDATES=$("$1" list -u | grep -E "apt:|flatpak:|snap:|appimage:" | wc -l); if [ "$UPDATES" -gt 0 ]; then notify-send "ULUM Updates Available" "$UPDATES updates are ready for installation." --icon=software-update-available; fi' _ "{systemd_bin}"
+ExecStart=/bin/bash -c 'OUT=$("$1" check --json) && COUNT=$(python3 -c "import json,sys; print(json.load(sys.stdin).get(\\"count\\",0))" <<< "$OUT"); if [ "$COUNT" -gt 0 ]; then notify-send "ULUM Updates Available" "$COUNT updates are ready for installation." --icon=software-update-available; fi' _ "{systemd_bin}"
 """
     timer_content = """[Unit]
 Description=Run ULUM background check daily
@@ -529,6 +673,60 @@ WantedBy=timers.target
         raise typer.Exit(code=1)
     console.print("[bold green]✓ Background update notification timer installed and activated.[/bold green]")
     console.print("ULUM will silently check daily and display a desktop notification when updates arrive.")
+
+@app.command("hold")
+def hold_cmd(
+    add: Optional[str] = typer.Option(None, "--add", "-a", help="Add a package ID to ULUM exclusions (e.g. apt:firefox)"),
+    remove: Optional[str] = typer.Option(None, "--remove", "-r", help="Remove a package ID from ULUM exclusions"),
+    list_holds: bool = typer.Option(False, "--list", "-l", help="List held/excluded packages"),
+    json_output: bool = typer.Option(False, "--json", help="Output holds as structured JSON"),
+):
+    """Manage ULUM update exclusions and view native APT holds."""
+    orc = get_orchestrator()
+    if add:
+        try:
+            norm = orc.add_exclusion(add)
+        except ValueError as e:
+            console.print(f"[bold red]Error:[/bold red] {e}")
+            raise typer.Exit(code=1)
+        console.print(f"[bold green]✓ Excluded from updates:[/bold green] [cyan]{norm}[/cyan]")
+        if not list_holds and not json_output:
+            return
+    if remove:
+        try:
+            removed = orc.remove_exclusion(remove)
+        except ValueError as e:
+            console.print(f"[bold red]Error:[/bold red] {e}")
+            raise typer.Exit(code=1)
+        if removed:
+            console.print(f"[bold green]✓ Removed exclusion:[/bold green] [cyan]{remove}[/cyan]")
+        else:
+            console.print(f"[yellow]Package '{remove}' was not in ULUM exclusions.[/yellow]")
+        if not list_holds and not json_output:
+            return
+
+    exclusions = list(orc.config.excluded_packages)
+    apt_holds = orc.get_apt_holds()
+    if json_output:
+        sys.stdout.write(
+            json.dumps({"excluded_packages": exclusions, "apt_holds": apt_holds}, indent=2) + "\n"
+        )
+        sys.stdout.flush()
+        return
+
+    console.print("[bold cyan]ULUM Excluded Packages:[/bold cyan]")
+    if exclusions:
+        for pkg in exclusions:
+            console.print(f"  • [yellow]{pkg}[/yellow]")
+    else:
+        console.print("  [dim]None configured (use 'ulum hold --add <id>').[/dim]")
+
+    console.print("\n[bold cyan]Native APT Holds (apt-mark showhold):[/bold cyan]")
+    if apt_holds:
+        for pkg in apt_holds:
+            console.print(f"  • [magenta]apt:{pkg}[/magenta]")
+    else:
+        console.print("  [dim]None.[/dim]")
 
 @app.command("integrate")
 def integrate_cmd(

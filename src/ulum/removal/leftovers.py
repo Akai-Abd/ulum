@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Sequence, Set
 from ulum.adapters.base import BaseAdapter
 from ulum.core.config import get_user_home
 from ulum.core.models import CleanupCandidate, ConfidenceLevel
@@ -9,9 +9,15 @@ from ulum.removal.safety import SafetyValidator
 from ulum.utils.logging import logger
 
 class LeftoverScanner:
-    def __init__(self, repo: Repository, adapters: Optional[Dict[str, BaseAdapter]] = None):
+    def __init__(
+        self,
+        repo: Repository,
+        adapters: Optional[Dict[str, BaseAdapter]] = None,
+        ignored_paths: Optional[Sequence[str]] = None,
+    ):
         self.repo = repo
         self.adapters = adapters
+        self._ignored_paths: Set[str] = {str(Path(p).expanduser()) for p in (ignored_paths or [])}
 
     def scan_leftovers(self) -> List[CleanupCandidate]:
         installed = self.repo.get_applications()
@@ -27,6 +33,9 @@ class LeftoverScanner:
 
         candidates: List[CleanupCandidate] = []
         home = get_user_home()
+
+        def _is_ignored(path: Path) -> bool:
+            return str(path) in self._ignored_paths or str(path.resolve()) in self._ignored_paths
 
         # Helper to batch-fetch live installed IDs once per adapter (fail-safe on error)
         def _fetch_live_ids(adapter_name: str) -> Optional[Set[str]]:
@@ -56,7 +65,7 @@ class LeftoverScanner:
                 live_flatpaks = _fetch_live_ids("flatpak")
                 if live_flatpaks is not None:
                     for entry in flatpak_entries:
-                        if entry.name.lower() in live_flatpaks:
+                        if entry.name.lower() in live_flatpaks or _is_ignored(entry):
                             continue
                         is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
                         if is_valid:
@@ -81,7 +90,7 @@ class LeftoverScanner:
                 live_snaps = _fetch_live_ids("snap")
                 if live_snaps is not None:
                     for entry in snap_entries:
-                        if entry.name.lower() in live_snaps:
+                        if entry.name.lower() in live_snaps or _is_ignored(entry):
                             continue
                         is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
                         if is_valid:
@@ -111,6 +120,8 @@ class LeftoverScanner:
                     continue
                 for entry in entries:
                     if entry.is_dir() and not entry.name.startswith("."):
+                        if _is_ignored(entry):
+                            continue
                         name_lower = entry.name.lower()
                         if name_lower in GENERIC_SYSTEM_DIRS:
                             continue

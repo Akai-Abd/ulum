@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.7.0] - 2026-12-21
+
+### ✨ Added
+
+- **Reboot-Required Detection & Alerting (`src/ulum/core/system.py`, Doctor, CLI, GUI)**: Added `get_reboot_status()` reading `/var/run/reboot-required` and `/var/run/reboot-required.pkgs`. Surfaced in `SystemDoctor.check_boot_health().details`, `ulum check` (human & `--json`), post-update `ulum update` summaries, and a dismissible Home `Adw.Banner`.
+- **GUI Pre-Flight Update Confirmation (`src/ulum/gui/dialogs.py`, `src/ulum/gui/window.py`)**: Added `show_update_confirm_dialog()` summarizing package count, estimated download size, metered warning (> 1 GB), and kernel/reboot notice before running `Update All`, `Security Only`, or `Update Selected`.
+- **Structured `--json` Output & Reliable Systemd Timer (`src/ulum/cli/app.py`)**: Added `--json` to `check`, `list`, `leftovers`, `hold`, and `cleanup --orphans/--cache`. Replaced fragile `grep` table parsing in `ulum schedule --install` with JSON parsing via Python.
+- **Package Holds & Exclusions (`ulum hold`, GUI)**: Added `normalize_qualified_id()`, `Orchestrator.add_exclusion()` / `remove_exclusion()` / `get_apt_holds()`, the `ulum hold [--add|--remove|--list|--json]` CLI command, an Updates **Hold** button, and a Settings **Held & Excluded Packages** group showing both ULUM exclusions and read-only native APT holds (`apt-mark showhold`).
+- **Safe System & Runtime Cleanup (`src/ulum/removal/system_cleanup.py`, `src/ulum/utils/helper.py`)**: Added `SystemCleaner` for previewed `apt-get autoremove`, `apt-get autoclean`, unused Flatpak runtimes (`--system`/`--user`), and disabled Snap revisions. Added allow-listed `ulum-helper` actions (`apt-autoremove`, `apt-autoclean`, `flatpak-system-uninstall-unused`, `snap-remove-revision`), `ulum cleanup --orphans --cache [--json]`, and the GUI **Clean Orphans & Cache** button.
+- **Selective Leftovers & Ignore List (`config.toml`, `LeftoverScanner`, CLI/GUI)**: Added `ignored_leftovers` persistence in `config.toml`, filtering inside `LeftoverScanner`, `ulum leftovers --ignore/--unignore`, and GUI **Delete Selected** / **Ignore Selected** buttons.
+
+### 🔧 Fixed
+
+- **Scope-Aware Update Clearing (`src/ulum/core/orchestrator.py`)**: Passed `source_scope` into `repo.delete_update()` (via `target_scopes` and unambiguous lookup) so updating a user-scope Flatpak never deletes a matching system-scope record.
+- **Stale Cache Guard With Exclusions (`src/ulum/core/orchestrator.py`)**: Bulk updates with `excluded_packages` now query live adapter updates when `last_check_at` is older than 1 hour instead of trusting stale DB cache.
+- **Dynamic Schema Version Label (`src/ulum/gui/window.py`)**: Replaced hardcoded `"v3"` in Settings with `CURRENT_SCHEMA_VERSION`, and filtered `excluded_packages` in `reload_updates_data()` and `on_update_security_only_clicked()`.
+- **Review & Hardening Fixes (`src/ulum/core/orchestrator.py`, `src/ulum/gui/window.py`, `src/ulum/gui/health.py`, `src/ulum/removal/system_cleanup.py`)**: Filtered `excluded_packages` in `execute_updates(security_only=True)`, `reload_home_data()`, and `calculate_health_score()`; refreshed Home diagnostics after hold/unhold; re-scanned modified package sources after GUI orphan/cache cleanup; deduplicated dual-scope Flatpak security updates; routed `--user` unused Flatpak cleanup through `FlatpakAdapter._run_user_flatpak()`; removed synchronous download-size queries from GUI `_preflight_info()`; preserved `HOME`/`XDG_DATA_HOME`/`FLATPAK_USER_DIR` in `SystemCleaner.get_unused_flatpaks()`; normalized paths (`expanduser().resolve()`) in `ignore_leftover()`/`unignore_leftover()`; lazy-loaded `apt-mark showhold` asynchronously when opening Settings; escaped GTK Pango markup in Settings group/row titles; and cleaned duplicate/unused imports.
+- Expanded test suite to **125/125 passing tests** (added `tests/unit/test_v070_features.py`, `tests/unit/test_system_cleanup.py`, and `tests/unit/test_review_regressions.py`, plus new widget assertions in `tests/unit/test_gui.py`).
+
+---
+
 ## [0.6.2] - 2026-12-21
 
 ### 🐞 Fixed

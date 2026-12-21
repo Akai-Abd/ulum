@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ulum import __version__
-from ulum.core.system import detect_package_managers, get_system_info
+from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
 from ulum.db.repository import Repository
 from ulum.doctor.repos import AptRepoDoctor
@@ -203,15 +203,21 @@ class SystemDoctor:
         ]
         kernel_count = len(installed_images) if installed_images else len(kernels)
 
+        reboot_info = get_reboot_status()
+        reboot_note = ""
+        if reboot_info["required"]:
+            pkg_hint = f" ({', '.join(reboot_info['packages'][:4])})" if reboot_info["packages"] else ""
+            reboot_note = f" [Reboot Required{pkg_hint}]"
+
         if free_mb > 0 and free_mb < 100:
             status = "fail"
-            msg = f"Critically low disk space on /boot: {free_mb:.1f} MB remaining ({free_pct:.1f}% free). Purge old kernels with 'ulum cleanup --kernels'!"
+            msg = f"Critically low disk space on /boot: {free_mb:.1f} MB remaining ({free_pct:.1f}% free). Purge old kernels with 'ulum cleanup --kernels'!{reboot_note}"
         elif free_mb > 0 and free_mb < 250:
             status = "warn"
-            msg = f"Low disk space on /boot: {free_mb:.1f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel})"
+            msg = f"Low disk space on /boot: {free_mb:.1f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel}){reboot_note}"
         else:
             status = "ok"
-            msg = f"{free_mb:.0f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel})"
+            msg = f"{free_mb:.0f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel}){reboot_note}"
 
         return HealthCheckResult(
             name="boot_health",
@@ -224,6 +230,8 @@ class SystemDoctor:
                 "free_percent": round(free_pct, 1),
                 "installed_kernels_count": kernel_count,
                 "booted_kernel": booted_kernel,
+                "reboot_required": reboot_info["required"],
+                "reboot_packages": reboot_info["packages"],
             },
         )
 

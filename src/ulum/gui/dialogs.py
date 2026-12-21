@@ -173,3 +173,37 @@ def show_dependencies_dialog(
     dlg.set_child(toolbar_view)
     dlg.present(parent)
     return dlg
+
+
+def show_update_confirm_dialog(
+    parent: Gtk.Window,
+    heading: str,
+    target_count: int,
+    download_size_bytes: int = 0,
+    is_large_download: bool = False,
+    includes_kernel: bool = False,
+    sample_packages: Optional[List[str]] = None,
+    on_confirm: Optional[Callable[[], None]] = None,
+) -> Adw.AlertDialog:
+    """Pre-flight confirmation dialog summarizing update count, bandwidth, and reboot risk."""
+    lines = [f"Ready to install {target_count} update(s)."]
+    if download_size_bytes > 0:
+        lines.append(f"Estimated download size: {format_bytes(download_size_bytes)}")
+    if is_large_download:
+        lines.append("⚠ Large download (> 1 GB). Use caution on metered connections.")
+    if includes_kernel:
+        lines.append("↻ Includes kernel/system packages — a reboot may be required afterward.")
+    if sample_packages:
+        preview = ", ".join(sample_packages[:6])
+        if len(sample_packages) > 6:
+            preview += f" (+{len(sample_packages) - 6} more)"
+        lines.append(f"Packages: {preview}")
+
+    return show_confirm_dialog(
+        parent,
+        title=heading,
+        message="\n".join(lines),
+        confirm_label="Install Updates",
+        suggested=True,
+        on_confirm=on_confirm,
+    )

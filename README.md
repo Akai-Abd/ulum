@@ -2,8 +2,8 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-0.6.2-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.6.2)
-[![Tests](https://img.shields.io/badge/tests-108%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Version](https://img.shields.io/badge/version-0.7.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.7.0)
+[![Tests](https://img.shields.io/badge/tests-125%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -28,7 +28,12 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 - **Broken PPA & 404 Repo Auto-Fix**: Diagnoses dead or expired repositories in `/etc/apt/sources.list.d/` and comments them out safely (`ulum doctor --fix-repos` or 1-click in GUI Diagnostics).
 - **Obsolete Kernel & `/boot` Partition Saver**: Intelligently identifies and purges obsolete Linux kernels and residual config files while strictly guarding active booted (`uname -r`) and fallback kernels (`ulum cleanup --kernels`).
 - **Standalone AppImage Desktop Integrator**: Auto-discovers AppImages in `~/Downloads` and `~/Applications`, applies executable bits (`chmod +x`), and registers standard XDG desktop launchers in your Start Menu (`ulum integrate --all`).
-- **Download Size & Metered Connection Warning**: Calculates pre-upgrade bandwidth consumption and warns before downloading large runtime updates (> 1 GB) on metered or mobile connections.
+- **Download Size & Metered Connection Warning**: Calculates pre-upgrade bandwidth consumption and warns before downloading large runtime updates (> 1 GB) on metered or mobile connections, with pre-flight GUI confirmation dialogs (`Adw.AlertDialog`) flagging kernel/reboot updates.
+- **Reboot-Required Detection & Alerting**: Detects `/var/run/reboot-required` and lists triggering packages in `ulum check`, post-update summaries, `ulum doctor`, and a dismissible Home `Adw.Banner`.
+- **Package Holds & Exclusions (`ulum hold`)**: Manage cross-source `excluded_packages` in `config.toml` from CLI or GUI (Updates **Hold** button + Settings **Held & Excluded Packages** group), alongside read-only native APT holds (`apt-mark showhold`).
+- **Safe System & Runtime Cleanup (`ulum cleanup --orphans --cache`)**: Preview and remove orphaned APT packages (`autoremove`), obsolete APT `.deb` caches (`autoclean`), unused Flatpak runtimes, and disabled Snap revisions through allow-listed `ulum-helper` actions.
+- **Selective Leftover Management**: Delete or permanently ignore (`ignored_leftovers` in `config.toml`) individual residual candidates in addition to bulk verified cleanup (`ulum leftovers --ignore/--unignore`).
+- **Structured `--json` Output**: Machine-readable JSON output across `check`, `list`, `leftovers`, `hold`, `cleanup --orphans/--cache`, and `doctor` (also used by the systemd background timer).
 - **In-App Self-Updater & Real Rollback Archive**: Check GitHub releases, preview release notes, archive the installed `.deb` via `dpkg-repack`, upgrade ULUM directly from the GUI Settings dashboard or CLI (`ulum self-update`), and roll back to previous archived versions (`ulum self-update --rollback` or GUI **Restore Previous Rollback**).
 - **Unprivileged GUI + Narrow PolicyKit Helper (`ulum-helper`)**: Runs the desktop GUI directly as the normal user (native Wayland/theme compatibility, user-owned DB/config) and elevates **only** allow-listed package operations through `pkexec /usr/bin/ulum-helper` — no root GUI or `xhost +SI:localuser:root`.
 - **Live Streaming Operation Drawer**: Real-time `run_cmd_stream()` output streaming with a pulsing progress bar, expandable monospace console, and **Cancel** button without freezing tabs.
@@ -79,9 +84,9 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.6.2_all.deb
+sudo dpkg -i ulum_0.7.0_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.6.2_all.deb
+sudo dpkg -i dist/ulum_0.7.0_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -122,24 +127,25 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 
 ## 💻 CLI Reference
 
-All **18** registered `ulum` commands:
+All **19** registered `ulum` commands:
 
 | Command | Description |
 | :--- | :--- |
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
-| `ulum version` | Display the installed ULUM version (`0.6.2`). |
+| `ulum version` | Display the installed ULUM version (`0.7.0`). |
 | `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
-| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (repairs stale locks/dpkg, disables broken 404 PPAs, restores backups, or outputs structured JSON). |
+| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (includes reboot-required status in `/boot` details). |
 | `ulum scan` | Index all installed packages across APT, Flatpak, Snap, and AppImage into local inventory. |
-| `ulum check [--refresh] [--source <src>] [--security-only]` | Query available updates across active package managers with estimated download sizes and optional security filtering. |
-| `ulum list [--updates] [--source <src>] [--security-only]` | Display installed applications or pending updates in rich tables. |
+| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Query available updates across active package managers with estimated download sizes, reboot status, and optional JSON output. |
+| `ulum list [--updates] [--source <src>] [--security-only] [--json]` | Display installed applications or pending updates in rich tables or structured JSON. |
 | `ulum info <id>` | Inspect metadata for a package (e.g. `apt:curl` or `flatpak:org.mozilla.firefox`). |
-| `ulum update [<id>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Update a specific application, one source, security-only candidates (APT-only), or all eligible packages with bandwidth/metered safety checks. |
-| `ulum schedule [--install] [--uninstall] [--status]` | Manage the systemd user timer for automated background update checks and desktop notifications. |
+| `ulum update [<id>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Update a specific application, one source, security-only candidates (APT-only), or all eligible packages with bandwidth/metered safety checks and reboot reminders. |
+| `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and inspect native APT holds (`apt-mark showhold`). |
+| `ulum schedule [--install] [--uninstall] [--status]` | Manage the systemd user timer for automated background update checks using JSON output and desktop notifications. |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or cleanly unintegrate/remove existing launchers. |
 | `ulum remove <id> [--complete] [--dry-run] [--yes]` | Perform standard native uninstallation or complete removal (purge configs and verified application data). |
-| `ulum leftovers` | Discover orphaned residual configuration and data directories. |
-| `ulum cleanup [--kernels] [--dry-run] [--yes]` | Review and delete verified residual leftovers, or purge obsolete Linux kernels while protecting running and fallback kernels. |
+| `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Discover orphaned residual directories or manage the persistent leftover ignore list. |
+| `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT `.deb` caches. |
 | `ulum self-update [--check] [--rollback] [--yes]` | Check for newer ULUM releases on GitHub, perform SHA256-verified in-place upgrades, or roll back to an archived `.deb`. |
 | `ulum dependencies <id>` | Inspect native package dependencies and reverse dependencies. |
 | `ulum history [--limit <n>]` | View historical record of software updates. |
@@ -158,13 +164,13 @@ ulum gui
 ```
 
 - **Responsive Split-View Shell**: Built on `Adw.Application` + `Adw.ApplicationWindow` with `Adw.NavigationSplitView` (7 sidebar views with live update/leftover badges), automatic `Adw.Breakpoint` collapse (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay` feedback pills, and a collapsible bottom **Live Operation Drawer** (`Gtk.Revealer`).
-- **Home (Bento Dashboard)**: Hero Health Score (`Gtk.LevelBar` 0-100 with status chip and deduction breakdown), interactive urgency metric pills (`Security`, `Critical`, `Feature`, `Other`) that navigate directly to filtered Updates, `/boot` partition storage gauge (`Gtk.ProgressBar`) with `< 100 MB` low-space warnings, Quick Actions `Adw.PreferencesGroup`, repository health card, and recent operations list.
-- **Updates View**: `Gtk.ColumnView` backed by `Gio.ListStore` + `Gtk.CustomFilter` with dual **Source** and **Urgency** `Gtk.DropDown` filters, estimated download summaries, and non-blocking streaming updates (`Check Updates`, `Security Only`, `Update Selected`, `Update All`).
+- **Home (Bento Dashboard)**: Dismissible **Reboot Required** `Adw.Banner` when `/var/run/reboot-required` is active, Hero Health Score (`Gtk.LevelBar` 0-100 with status chip and deduction breakdown), interactive urgency metric pills (`Security`, `Critical`, `Feature`, `Other`) that navigate directly to filtered Updates, `/boot` partition storage gauge (`Gtk.ProgressBar`) with `< 100 MB` low-space warnings, Quick Actions `Adw.PreferencesGroup`, repository health card, and recent operations list.
+- **Updates View**: `Gtk.ColumnView` backed by `Gio.ListStore` + `Gtk.CustomFilter` with dual **Source** and **Urgency** `Gtk.DropDown` filters, **Hold** button to exclude packages, pre-flight `Adw.AlertDialog` confirmation (package count, download size, metered warning, kernel/reboot notice), held count indicator, and non-blocking streaming updates (`Check Updates`, `Security Only`, `Update Selected`, `Update All`).
 - **Installed Software View**: Searchable, source-filtered `Gtk.ColumnView` with async `Adw.Dialog` dependency inspection, `Adw.AlertDialog` standard/complete removal confirmations, and 1-click **Integrate AppImages**.
-- **Leftovers & Cleanup View**: Residual candidates table with confidence badges and `Adw.AlertDialog`-confirmed **Clean Verified Leftovers** and **Clean Old Kernels**.
+- **Leftovers & Cleanup View**: Residual candidates table with confidence badges and `Adw.AlertDialog`-confirmed **Clean Verified Leftovers**, **Delete Selected**, **Ignore Selected**, **Clean Orphans & Cache**, and **Clean Old Kernels**.
 - **Diagnostics View (System Doctor)**: Native `Adw.ActionRow` 8-point checklist with 1-click **Run Diagnostics**, **Fix 404 Repos**, **Restore Repo Backups**, and **Repair Stale Locks**.
 - **Operation History View**: Linked toggle filter bar (`All Operations`, `Updates Only`, `Removals Only`) over a `Gtk.ColumnView` audit table.
-- **Settings & About View**: `Adw.PreferencesPage` with live-persisted `Adw.SwitchRow` package source toggles (`config.toml`), **ULUM Application Updates** (GitHub release check, SHA256-verified in-app upgrade, and real `.deb` rollback restore), and environment/privilege summary.
+- **Settings & About View**: `Adw.PreferencesPage` with live-persisted `Adw.SwitchRow` package source toggles (`config.toml`), **Held & Excluded Packages** management (1-click remove + read-only APT holds), **ULUM Application Updates** (GitHub release check, SHA256-verified in-app upgrade, and real `.deb` rollback restore), and environment/privilege summary displaying the dynamic schema version.
 - **Clean Cutover**: Legacy GTK3 `WebDashboardWindow`, `gir1.2-webkit2-4.1`, and the unused local HTTP API server (`server.py` / `web/index.html`) have been removed.
 - **Legacy NVIDIA Workaround**: Automatically selects GTK4's stable `gl` renderer (`GSK_RENDERER=gl`) when unset on proprietary NVIDIA drivers `< 500` (e.g. `470.xx` on GeForce GT 710) to prevent GTK 4.14 `ngl` missing-text rendering bugs on initial paint.
 
@@ -206,10 +212,13 @@ tests/unit/test_leftovers.py .....
 tests/unit/test_new_features.py ......................
 tests/unit/test_planner.py ...
 tests/unit/test_process_and_helper.py .....
+tests/unit/test_review_regressions.py .......
 tests/unit/test_safety.py .....
 tests/unit/test_system_and_config.py ...
+tests/unit/test_system_cleanup.py ....
+tests/unit/test_v070_features.py ......
 
-============================== 108 passed ==============================
+============================== 125 passed ==============================
 ```
 
 ---

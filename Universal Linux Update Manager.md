@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.6.2  
-**Status:** Complete (v0.6.2 — GTK4 + Libadwaita 1.5, performance polish & legacy NVIDIA renderer fix — 108/108 tests passing)  
+**Document version:** 0.7.0  
+**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup & selective leftovers — 125/125 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -423,32 +423,43 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Startup & List Performance (`v0.6.1`)**: Removed eager `set_tooltip_text()` calls inside `Gtk.ColumnView`'s `on_bind` handler (cutting real-display startup from ~4.9 s to ~0.30 s across 2,382 installed apps, 77 leftovers, and 50 history rows), switched `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data` from `remove_all()` + `append()` loops to batched `Gio.ListStore.splice()`, and added `set_size_request(360, 294)` to eliminate Libadwaita minimum-size breakpoint warnings.
 - **Legacy NVIDIA Renderer Compatibility (`v0.6.2`)**: `_configure_gsk_renderer()` detects proprietary NVIDIA kernel module versions `< 500` (via `/proc/driver/nvidia/version`) and sets `GSK_RENDERER=gl` when unset before GTK4 creates a display surface, preventing GTK 4.14 `ngl` missing-text rendering bugs until pointer hover while respecting explicit user overrides and leaving newer drivers untouched.
 
+### 7.22 Reboot detection, pre-flight confirmation, JSON CLI, holds, system cleanup & selective leftovers (v0.7.0)
+
+- **Reboot-Required Detection (`src/ulum/core/system.py`, Doctor, CLI, GUI)**: `get_reboot_status()` checks `/var/run/reboot-required` and deduplicates `/var/run/reboot-required.pkgs`. Surfaced in `SystemDoctor.check_boot_health().details`, `ulum check` (human and `--json`), post-update `ulum update` summaries, and a dismissible Home `Adw.Banner` in GTK4.
+- **GUI Pre-Flight Update Confirmation (`src/ulum/gui/dialogs.py`, `src/ulum/gui/window.py`)**: Added `show_update_confirm_dialog()` summarizing target count, estimated download size, metered connection warning (> 1 GB), and kernel/reboot notice before invoking `pkexec` on `Update All`, `Security Only`, or `Update Selected`.
+- **Structured `--json` Output & Reliable Systemd Timer (`src/ulum/cli/app.py`)**: Added `--json` output to `ulum check`, `ulum list`, `ulum leftovers`, `ulum hold`, and `ulum cleanup --orphans/--cache`. Updated `ulum schedule --install` unit files to parse `ulum check --json` via Python instead of `grep`ping Rich tables.
+- **Package Holds & Exclusions (`src/ulum/core/config.py`, `src/ulum/core/orchestrator.py`, CLI/GUI)**: Exposed `config.excluded_packages` via `ulum hold [--add|--remove|--list|--json]`, the Updates **Hold** button, and Settings **Held & Excluded Packages** group alongside read-only `apt-mark showhold`. Filtered exclusions in GUI `reload_updates_data()` and `on_update_security_only_clicked()`.
+- **Scope-Aware Deletes & Stale Cache Guard (`src/ulum/core/orchestrator.py`)**: Passed `source_scope` into `repo.delete_update()` (via `target_scopes` and unambiguous lookup) and forced live `check_updates(refresh=False)` during bulk updates with exclusions when `last_check_at` is older than 1 hour. Replaced hardcoded `"v3"` schema label in Settings with `CURRENT_SCHEMA_VERSION`.
+- **Safe System & Runtime Cleanup (`src/ulum/removal/system_cleanup.py`, `src/ulum/utils/helper.py`)**: Added `SystemCleaner` for previewed `apt-get autoremove`, `apt-get autoclean`, unused Flatpak runtimes (`--system`/`--user`), and disabled Snap revisions (`snap list --all`), strictly allow-listed in `ulum-helper` (`apt-autoremove`, `apt-autoclean`, `flatpak-system-uninstall-unused`, `snap-remove-revision`). Exposed via `ulum cleanup --orphans --cache [--json]` and GUI **Clean Orphans & Cache**.
+- **Selective Leftovers & Ignore List (`config.toml`, `LeftoverScanner`, CLI/GUI)**: Persisted `ignored_leftovers` in `config.toml`, filtered ignored entries in `LeftoverScanner`, added `ulum leftovers --ignore/--unignore`, and added **Delete Selected** and **Ignore Selected** buttons in the GUI Leftovers view.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**18** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
+Executable: `ulum` (**19** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
 
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.6.2`) |
+| `ulum version` | Show ULUM version (`0.7.0`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
-| `ulum check [--refresh] [--source <src>] [--security-only]` | Check for available updates concurrently with per-source timings and download estimates |
-| `ulum list [--updates] [--source <src>] [--security-only]` | List installed application records or pending updates |
+| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with per-source timings, download estimates, reboot status, and JSON output |
+| `ulum list [--updates] [--source <src>] [--security-only] [--json]` | List installed application records or pending updates (table or JSON) |
 | `ulum info <identifier>` | Show details for a source-qualified application |
-| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages |
+| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with reboot reminders |
+| `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and display read-only native APT holds |
 | `ulum remove <identifier> [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with preview support |
-| `ulum leftovers` | Find and classify possible residual leftovers |
-| `ulum cleanup [--kernels] [--dry-run] [--yes]` | Review and remove verified leftovers, or purge obsolete Linux kernels and free `/boot` space |
+| `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers or manage the persistent ignore list |
+| `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT caches |
 | `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |
 | `ulum history [--limit <n>]` | Show update history |
 | `ulum removal-history [--limit <n>]` | Show removal history |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
-| `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications |
+| `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications (JSON-backed) |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or remove launchers |
 | `ulum self-update [--check] [--rollback] [--yes]` | Check for new ULUM releases on GitHub, apply SHA256-verified updates, or roll back to an archived `.deb` |
 
-> Package exclusions (`excluded_packages`) and adapter toggles are persisted via `config.toml` (and editable in the GUI Settings view); dedicated `ulum exclude` and `ulum config` CLI subcommands are not yet implemented.
+> Package exclusions (`excluded_packages`), leftover ignores (`ignored_leftovers`), and adapter toggles are persisted atomically via `config.toml` and manageable from both CLI and GUI.
 
 Because names can collide across sources, commands should support an unambiguous form such as `apt:firefox`, `flatpak:org.mozilla.firefox`, or a stable inventory ID. The exact identifier grammar should be finalized during CLI design.
 

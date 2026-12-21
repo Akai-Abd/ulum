@@ -1,5 +1,5 @@
 """Pure-Python health score calculation (no GTK dependency)."""
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from ulum.cli.display import format_bytes
 from ulum.db.repository import Repository
@@ -7,14 +7,20 @@ from ulum.doctor.health import DoctorReport
 
 
 def calculate_health_score(
-    repo: Repository, doctor_report: Optional[DoctorReport] = None
+    repo: Repository,
+    doctor_report: Optional[DoctorReport] = None,
+    excluded_packages: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Calculates transparent health score (0-100) with itemized deductions per PRD §6.3."""
     score = 100
     deductions: List[Dict[str, Any]] = []
+    excluded = set(excluded_packages or ())
 
     # 1. Pending updates by urgency
-    updates = repo.get_updates()
+    updates = [
+        u for u in repo.get_updates()
+        if f"{u['source']}:{u['package_id']}" not in excluded
+    ]
     sec_only_count = sum(
         1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Security"
     )

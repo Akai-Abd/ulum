@@ -13,6 +13,7 @@ from typing import List, Optional, Sequence, Tuple
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]+[\w.+-]*$")
 _PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
+_SNAP_REV_RE = re.compile(r"^\d+$")
 _DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 _ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
 
@@ -77,6 +78,16 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, "apt-fix-broken accepts no extra arguments."
         return ["apt-get", "install", "-f", "-y"], dict(_ENV_SAFE), ""
 
+    if action == "apt-autoremove":
+        if rest:
+            return None, {}, "apt-autoremove accepts no extra arguments."
+        return ["apt-get", "autoremove", "-y"], dict(_ENV_SAFE), ""
+
+    if action == "apt-autoclean":
+        if rest:
+            return None, {}, "apt-autoclean accepts no extra arguments."
+        return ["apt-get", "autoclean"], dict(_ENV_SAFE), ""
+
     if action == "dpkg-configure":
         if rest:
             return None, {}, "dpkg-configure accepts no extra arguments."
@@ -100,6 +111,21 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, err
         cmd = ["snap", "remove"] + (["--purge"] if purge else []) + [rest[0]]
         return cmd, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "snap-remove-revision":
+        if len(rest) != 2:
+            return None, {}, "snap-remove-revision expects <snap-name> <revision>."
+        ok, err = _validate_pkg_tokens([rest[0]], require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        if not _SNAP_REV_RE.match(rest[1]):
+            return None, {}, f"Invalid snap revision: {rest[1]!r}"
+        return ["snap", "remove", rest[0], f"--revision={rest[1]}"], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "flatpak-system-uninstall-unused":
+        if rest:
+            return None, {}, "flatpak-system-uninstall-unused accepts no extra arguments."
+        return ["flatpak", "uninstall", "-y", "--noninteractive", "--system", "--unused"], {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "flatpak-system-update":
         ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
@@ -159,6 +185,10 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             return ["apt-update"]
         if args[:2] == ["install", "-f"]:
             return ["apt-fix-broken"]
+        if args in (["autoremove", "-y"], ["autoremove"]):
+            return ["apt-autoremove"]
+        if args == ["autoclean"]:
+            return ["apt-autoclean"]
         if args and args[0] == "dist-upgrade":
             pkgs = [a for a in args[1:] if a != "-y" and not a.startswith("-o") and not a.startswith("Dpkg::")]
             if not pkgs:
@@ -202,12 +232,18 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 return ["snap-refresh"] + pkgs
         if args and args[0] == "remove":
             rest = args[1:]
+            if len(rest) == 2 and rest[1].startswith("--revision="):
+                rev = rest[1].split("=", 1)[1]
+                if _SNAP_REV_RE.match(rev) and _PKG_ID_RE.match(rest[0]) and not rest[0].startswith("-"):
+                    return ["snap-remove-revision", rest[0], rev]
             if len(rest) == 2 and rest[0] == "--purge":
                 return ["snap-remove", "--purge", rest[1]]
             if len(rest) == 1 and not rest[0].startswith("-"):
                 return ["snap-remove", rest[0]]
 
     if prog == "flatpak" and "--system" in args:
+        if args[:1] == ["uninstall"] and "--unused" in args:
+            return ["flatpak-system-uninstall-unused"]
         if args[:1] == ["update"]:
             refs = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system")]
             if all(_PKG_ID_RE.match(r) and not r.startswith("-") for r in refs):

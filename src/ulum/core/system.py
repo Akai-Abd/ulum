@@ -1,7 +1,7 @@
 import os
 import platform
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, List
 from ulum.core.models import SystemInfo
 from ulum.utils.process import command_exists
 
@@ -50,5 +50,32 @@ def detect_package_managers() -> Dict[str, bool]:
         "snap": command_exists("snap"),
         "appimage": True,
     }
+
+
+def get_reboot_status(
+    reboot_flag_path: Path = Path("/var/run/reboot-required"),
+    reboot_pkgs_path: Path = Path("/var/run/reboot-required.pkgs"),
+) -> Dict[str, Any]:
+    """Detect pending reboot requirement and triggering packages on Debian/Ubuntu/Mint."""
+    required = False
+    packages: List[str] = []
+    try:
+        required = reboot_flag_path.exists()
+    except OSError:
+        return {"required": False, "packages": []}
+
+    if required:
+        try:
+            if reboot_pkgs_path.exists():
+                seen = set()
+                for line in reboot_pkgs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    pkg = line.strip()
+                    if pkg and pkg not in seen:
+                        seen.add(pkg)
+                        packages.append(pkg)
+        except OSError:
+            pass
+
+    return {"required": required, "packages": packages}
 
 

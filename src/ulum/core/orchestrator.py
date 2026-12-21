@@ -8,7 +8,7 @@ from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.base import BaseAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
 from ulum.adapters.snap import SnapAdapter
-from ulum.core.config import UlumConfig
+from ulum.core.config import UlumConfig, normalize_qualified_id, save_config
 from ulum.core.models import (
     ApplicationRecord,
     ExecutionResult,
@@ -316,6 +316,73 @@ class Orchestrator:
             return self._last_download_summary
         return self._compute_download_summary(self.get_available_adapters(), use_cached=use_cached)
 
+    def get_apt_holds(self) -> List[str]:
+        """Return packages natively held via apt-mark showhold (read-only)."""
+        from ulum.utils.process import command_exists, run_cmd
+        if not command_exists("apt-mark"):
+            return []
+        try:
+            res = run_cmd(["apt-mark", "showhold"], env={"LC_ALL": "C.UTF-8"}, timeout=10)
+            if res.returncode == 0 and res.stdout:
+                return sorted({line.strip() for line in res.stdout.splitlines() if line.strip()})
+        except Exception as e:
+            logger.debug("Failed reading apt-mark holds: %s", e)
+        return []
+
+    def add_exclusion(self, identifier: str) -> str:
+        """Add a normalized qualified package ID to config.excluded_packages and persist atomically."""
+        norm = normalize_qualified_id(identifier)
+        if norm not in self.config.excluded_packages:
+            self.config.excluded_packages.append(norm)
+            save_config(self.config)
+        return norm
+
+    def remove_exclusion(self, identifier: str) -> bool:
+        """Remove a normalized qualified package ID from config.excluded_packages and persist atomically."""
+        norm = normalize_qualified_id(identifier)
+        if norm in self.config.excluded_packages:
+            self.config.excluded_packages = [p for p in self.config.excluded_packages if p != norm]
+            save_config(self.config)
+            return True
+        return False
+
+    def ignore_leftover(self, path_str: str) -> str:
+        """Persist a normalized residual leftover path in config.ignored_leftovers so future scans skip it."""
+        from pathlib import Path
+        cleaned = str(path_str).strip()
+        if not cleaned:
+            raise ValueError("Leftover path cannot be empty.")
+        norm = str(Path(cleaned).expanduser().resolve())
+        if norm not in self.config.ignored_leftovers:
+            self.config.ignored_leftovers.append(norm)
+            save_config(self.config)
+        return norm
+
+    def unignore_leftover(self, path_str: str) -> bool:
+        from pathlib import Path
+        cleaned = str(path_str).strip()
+        if not cleaned:
+            return False
+        norm = str(Path(cleaned).expanduser().resolve())
+        if norm in self.config.ignored_leftovers or cleaned in self.config.ignored_leftovers:
+            self.config.ignored_leftovers = [
+                p for p in self.config.ignored_leftovers if p not in (norm, cleaned)
+            ]
+            save_config(self.config)
+            return True
+        return False
+
+    def _is_update_cache_stale(self, ttl_seconds: int = 3600) -> bool:
+        last_check_str = self.repo.get_setting("last_check_at")
+        if not last_check_str:
+            return False
+        try:
+            last_dt = datetime.datetime.fromisoformat(last_check_str)
+            age = (datetime.datetime.now(datetime.timezone.utc) - last_dt).total_seconds()
+            return age >= ttl_seconds
+        except Exception:
+            return True
+
     def execute_updates(
         self,
         targets: Optional[List[str]] = None,
@@ -324,7 +391,26 @@ class Orchestrator:
         dry_run: bool = False,
         on_line=None,
         cancel_event=None,
+        target_scopes: Optional[Dict[str, str]] = None,
     ) -> List[Tuple[str, ExecutionResult]]:
+        def _resolve_scope(src: str, pkg: str) -> Optional[str]:
+            if target_scopes:
+                qid = f"{src}:{pkg}"
+                if qid in target_scopes:
+                    return target_scopes[qid]
+            try:
+                matches = [
+                    u.get("source_scope")
+                    for u in self.repo.get_updates(source=src)
+                    if u.get("package_id") == pkg and u.get("source_scope")
+                ]
+                unique = set(matches)
+                if len(unique) == 1:
+                    return next(iter(unique))
+            except Exception:
+                pass
+            return None
+
         def _invoke_execute(adapter: BaseAdapter, pkgs):
             sig = inspect.signature(adapter.execute_update)
             kwargs: Dict[str, Any] = {}
@@ -335,17 +421,32 @@ class Orchestrator:
             return adapter.execute_update(pkgs, **kwargs)
         results: List[Tuple[str, ExecutionResult]] = []
         active_adapters = self.get_available_adapters()
+        resolved_scopes: Dict[str, str] = dict(target_scopes or {})
 
         if security_only:
+            excluded = set(self.config.excluded_packages)
             pending_upds = self.repo.get_updates(source=source)
             if not pending_upds and not dry_run and self.repo.get_setting("last_check_at") is None:
                 self.check_updates_detailed(refresh=True, source=source)
                 pending_upds = self.repo.get_updates(source=source)
-            sec_targets = [
-                f"{u['source']}:{u['package_id']}"
-                for u in pending_upds
-                if is_security_only(u.get("urgency", "Unknown"))
-            ]
+            sec_targets: List[str] = []
+            seen_sec: set[str] = set()
+            scopes_by_qid: Dict[str, set[str]] = {}
+            for u in pending_upds:
+                if not is_security_only(u.get("urgency", "Unknown")):
+                    continue
+                qid = f"{u['source']}:{u['package_id']}"
+                if qid in excluded:
+                    continue
+                if u.get("source_scope"):
+                    scopes_by_qid.setdefault(qid, set()).add(u["source_scope"])
+                if qid not in seen_sec:
+                    seen_sec.add(qid)
+                    sec_targets.append(qid)
+            for qid, qscopes in scopes_by_qid.items():
+                if len(qscopes) == 1 and qid not in resolved_scopes:
+                    resolved_scopes[qid] = next(iter(qscopes))
+            target_scopes = resolved_scopes
             if not sec_targets:
                 logger.info("No security updates found.")
                 return []
@@ -401,7 +502,7 @@ class Orchestrator:
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if res.success and not dry_run:
                         for pkg in pkgs:
-                            self.repo.delete_update(src, pkg)
+                            self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
                     for pkg in pkgs:
                         self.repo.record_update_history(
                             source=src,
@@ -428,6 +529,7 @@ class Orchestrator:
                     results.append((src, res))
         else:
             sources_to_run = [source] if source else list(active_adapters.keys())
+            cache_stale = self._is_update_cache_stale()
             for src in sources_to_run:
                 adapter = self.adapters.get(src)
                 if not adapter or not adapter.is_available():
@@ -441,16 +543,22 @@ class Orchestrator:
                     continue
                 if adapter and adapter.is_available():
                     src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
+                    pkg_scopes: Dict[str, Optional[str]] = {}
                     if src_excluded:
-                        cached_src = self.repo.get_updates(source=src)
+                        cached_src = [] if cache_stale else self.repo.get_updates(source=src)
                         if cached_src:
-                            pkgs = [u["package_id"] for u in cached_src if f"{src}:{u['package_id']}" not in src_excluded]
+                            pkgs = []
+                            for u in cached_src:
+                                if f"{src}:{u['package_id']}" not in src_excluded:
+                                    pkgs.append(u["package_id"])
+                                    pkg_scopes[u["package_id"]] = u.get("source_scope")
                         else:
-                            pkgs = [
-                                u.application.package_id
-                                for u in adapter.check_updates(refresh=False)
-                                if u.application.qualified_id not in src_excluded
-                            ]
+                            live_upds = adapter.check_updates(refresh=False)
+                            pkgs = []
+                            for u in live_upds:
+                                if u.application.qualified_id not in src_excluded:
+                                    pkgs.append(u.application.package_id)
+                                    pkg_scopes[u.application.package_id] = u.application.source_scope.value
                         if not pkgs:
                             continue
                     else:
@@ -468,7 +576,7 @@ class Orchestrator:
                     if res.success and not dry_run:
                         if pkgs is not None:
                             for pkg in pkgs:
-                                self.repo.delete_update(src, pkg)
+                                self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
                         else:
                             self.repo.delete_updates_by_source(src)
                     self.repo.record_update_history(
