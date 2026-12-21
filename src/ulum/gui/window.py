@@ -1,8 +1,32 @@
 """Native GTK 4.14 + Libadwaita 1.5 desktop GUI for ULUM (Phase 3)."""
+import os
 import platform
+import re
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+
+def _configure_gsk_renderer(
+    environ: Optional[Dict[str, str]] = None,
+    nvidia_version_path: Path = Path("/proc/driver/nvidia/version"),
+) -> Optional[str]:
+    """Use GTK4 legacy GL renderer on proprietary NVIDIA (<500) drivers to prevent blank ngl text."""
+    env = os.environ if environ is None else environ
+    if env.get("GSK_RENDERER"):
+        return None
+    try:
+        text = nvidia_version_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r"Kernel Module\s+(\d+)\.", text)
+    if match and int(match.group(1)) < 500:
+        env["GSK_RENDERER"] = "gl"
+        return "gl"
+    return None
+
+
+_configure_gsk_renderer()
 
 import gi
 

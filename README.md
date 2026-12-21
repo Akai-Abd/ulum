@@ -98,9 +98,9 @@ Snapshot verified against commit `95b2fcf` (`v0.6.1`, 2026-12-21):
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.6.1_all.deb
+sudo dpkg -i ulum_0.6.2_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.6.1_all.deb
+sudo dpkg -i dist/ulum_0.6.2_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -132,7 +132,7 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 ✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v3, 64.0 KB, Integrity: OK)
 ✓ 6. Package Manager Locks: No active or stale package manager locks detected
 ✓ 7. Inventory & Scan Freshness: Inventory scan completed 0.4 hours ago
-✓ 8. ULUM Version & Updates: v0.6.1 (Up to date)
+✓ 8. ULUM Version & Updates: v0.6.2 (Up to date)
 
 ✓ All diagnostic checks passed (System Healthy).
 ```
@@ -185,6 +185,7 @@ ulum gui
 - **Operation History View**: Linked toggle filter bar (`All Operations`, `Updates Only`, `Removals Only`) over a `Gtk.ColumnView` audit table.
 - **Settings & About View**: `Adw.PreferencesPage` with live-persisted `Adw.SwitchRow` package source toggles (`config.toml`), **ULUM Application Updates** (GitHub release check, SHA256-verified in-app upgrade, and real `.deb` rollback restore), and environment/privilege summary.
 - **Clean Cutover**: Legacy GTK3 `WebDashboardWindow`, `gir1.2-webkit2-4.1`, and the unused local HTTP API server (`server.py` / `web/index.html`) have been removed.
+- **Legacy NVIDIA Workaround**: Automatically selects GTK4's stable `gl` renderer (`GSK_RENDERER=gl`) when unset on proprietary NVIDIA drivers `< 500` (e.g. `470.xx` on GeForce GT 710) to prevent GTK 4.14 `ngl` missing-text rendering bugs on initial paint.
 
 > [!NOTE]
 > When launched from the application launcher, `ulum gui`, or `ulum-gui`, ULUM runs unprivileged as your desktop user (full Wayland and desktop-theme compatibility). Privileged actions (APT, Snap, system Flatpak, kernel purges, self-update install/rollback) invoke PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary.
@@ -219,7 +220,7 @@ tests/unit/test_db.py .........
 tests/unit/test_doctor.py ............
 tests/unit/test_executor.py ............
 tests/unit/test_fs.py ....
-tests/unit/test_gui.py ....
+tests/unit/test_gui.py .....
 tests/unit/test_leftovers.py .....
 tests/unit/test_new_features.py ......................
 tests/unit/test_planner.py ...
@@ -227,7 +228,7 @@ tests/unit/test_process_and_helper.py .....
 tests/unit/test_safety.py .....
 tests/unit/test_system_and_config.py ...
 
-========================= 107 passed in 21.90s =========================
+============================== 108 passed ==============================
 ```
 
 ---

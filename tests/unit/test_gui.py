@@ -116,3 +116,42 @@ def test_column_bind_avoids_eager_tooltip_text():
         src = inspect.getsource(getattr(MainWindow, name))
         assert ".splice(" in src
         assert ".remove_all()" not in src
+
+
+def test_configure_gsk_renderer_legacy_nvidia(tmp_path):
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import _configure_gsk_renderer
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    legacy_file = tmp_path / "nvidia_legacy"
+    legacy_file.write_text(
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module  470.256.02  Thu May  2 14:37:44 UTC 2024\n",
+        encoding="utf-8",
+    )
+    env = {}
+    assert _configure_gsk_renderer(environ=env, nvidia_version_path=legacy_file) == "gl"
+    assert env["GSK_RENDERER"] == "gl"
+
+    # Respect explicit user override
+    env_override = {"GSK_RENDERER": "cairo"}
+    assert _configure_gsk_renderer(environ=env_override, nvidia_version_path=legacy_file) is None
+    assert env_override["GSK_RENDERER"] == "cairo"
+
+    # Leave newer NVIDIA drivers (>=500) untouched
+    modern_file = tmp_path / "nvidia_modern"
+    modern_file.write_text(
+        "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.107.02  Wed Jul 24 23:07:37 UTC 2024\n",
+        encoding="utf-8",
+    )
+    env_modern = {}
+    assert _configure_gsk_renderer(environ=env_modern, nvidia_version_path=modern_file) is None
+    assert "GSK_RENDERER" not in env_modern
+
+    # Missing file (non-NVIDIA systems) is a clean no-op
+    env_none = {}
+    assert _configure_gsk_renderer(environ=env_none, nvidia_version_path=tmp_path / "missing") is None
+    assert "GSK_RENDERER" not in env_none

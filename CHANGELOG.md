@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.6.2] - 2026-12-21
+
+### 🐞 Fixed
+
+- **Missing Sidebar & Window Text on Legacy NVIDIA Drivers (`src/ulum/gui/window.py`)**: Added `_configure_gsk_renderer()` before GTK4 imports to automatically set `GSK_RENDERER=gl` when unset on proprietary NVIDIA drivers `< 500` (e.g. `470.256.02` on GeForce GT 710). Fixes the GTK 4.14 `GskNglRenderer` bug where text glyphs across the sidebar, headers, cards, and buttons were invisible on initial paint until hovering the pointer. Respects explicit `GSK_RENDERER` overrides and leaves newer/non-NVIDIA drivers untouched (**5/5** GUI tests passing in `tests/unit/test_gui.py`).
+
+---
+
 ## [0.6.1] - 2026-12-21
 
 ### ⚡ GTK4 Startup & List Performance Fix
