@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.6.1] - 2026-12-21
+
+### ⚡ GTK4 Startup & List Performance Fix
+
+- **Eliminated Eager Tooltip Binding (`src/ulum/gui/window.py`)**: Removed `lbl.set_tooltip_text(val)` from `_make_text_column`'s `on_bind` handler, which previously triggered synchronous `select.poll` overhead on every cell bind across `Gtk.ColumnView`. On real X11 display `:0` (`2,382` apps, `77` leftovers, `50` history rows):
+  - `MainWindow.__init__`: **4,865.8 ms → 299.3 ms** (~16× faster)
+  - `reload_installed_data`: **2,896.2 ms → 140.1 ms** (~21× faster)
+  - `reload_leftovers_from_db`: **987.9 ms → 38.6 ms** (~26× faster)
+  - `reload_history_data`: **572.4 ms → 23.9 ms** (~24× faster)
+- **Batched `Gio.ListStore.splice()` Updates (`src/ulum/gui/window.py`)**: Replaced `remove_all()` + per-row `append()` loops (and redundant post-load `filter.changed()` calls) with single `splice()` calls in `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data`.
+- **Minimum Window Size (`src/ulum/gui/window.py`)**: Added `self.set_size_request(360, 294)` to `MainWindow.__init__`, eliminating repeated `Adwaita-WARNING` messages when switching views with `Adw.Breakpoint`.
+- **Regression Tests (`tests/unit/test_gui.py`)**: Added `test_column_bind_avoids_eager_tooltip_text` and asserted `win.get_size_request() == (360, 294)` (**107/107 passing**).
+
+---
+
 ## [0.6.0] - 2026-12-21
 
 ### 🎨 GTK4 + Libadwaita 1.5 Redesign & Clean Cutover (Phase 3)

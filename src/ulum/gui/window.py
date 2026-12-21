@@ -201,9 +201,7 @@ def _make_text_column(
         item = list_item.get_item()
         lbl = list_item.get_child()
         if item is not None and lbl is not None:
-            val = str(getattr(item, attr, ""))
-            lbl.set_text(val)
-            lbl.set_tooltip_text(val)
+            lbl.set_text(str(getattr(item, attr, "")))
 
     factory.connect("setup", on_setup)
     factory.connect("bind", on_bind)
@@ -219,6 +217,7 @@ class MainWindow(Adw.ApplicationWindow):
     def __init__(self, application: Optional[Adw.Application] = None) -> None:
         super().__init__(application=application, title="ULUM Update Manager")
         self.set_default_size(1100, 720)
+        self.set_size_request(360, 294)
         self.set_icon_name("ulum")
 
         _init_styles()
@@ -966,13 +965,13 @@ class MainWindow(Adw.ApplicationWindow):
         return True
 
     def reload_updates_data(self, run_home_diagnostics: bool = True) -> None:
-        self.upd_store.remove_all()
         updates = self.repo.get_updates()
         total_bytes = 0
+        items: List[UpdateItem] = []
         for u in updates:
             size_b = int(u.get("download_size_bytes") or 0)
             total_bytes += size_b
-            self.upd_store.append(
+            items.append(
                 UpdateItem(
                     source=str(u["source"]),
                     source_scope=str(u.get("source_scope") or "system"),
@@ -985,7 +984,7 @@ class MainWindow(Adw.ApplicationWindow):
                     download_size_label=format_bytes(size_b) if size_b > 0 else "-",
                 )
             )
-        self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self.upd_store.splice(0, self.upd_store.get_n_items(), items)
         self._update_badge("updates", len(updates))
         summary = f"{len(updates)} pending update(s)"
         if total_bytes > 0:
@@ -1227,18 +1226,17 @@ class MainWindow(Adw.ApplicationWindow):
         return query in item.qualified_id.lower() or query in item.display_name.lower()
 
     def reload_installed_data(self) -> None:
-        self.inst_store.remove_all()
-        for app in self.repo.get_applications():
-            self.inst_store.append(
-                InstalledAppItem(
-                    qualified_id=app.qualified_id,
-                    display_name=app.display_name,
-                    source=app.source.value,
-                    source_scope=app.source_scope.value,
-                    installed_version=app.installed_version,
-                )
+        items = [
+            InstalledAppItem(
+                qualified_id=app.qualified_id,
+                display_name=app.display_name,
+                source=app.source.value,
+                source_scope=app.source_scope.value,
+                installed_version=app.installed_version,
             )
-        self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+            for app in self.repo.get_applications()
+        ]
+        self.inst_store.splice(0, self.inst_store.get_n_items(), items)
 
     def on_scan_clicked(self) -> None:
         def task():
@@ -1378,15 +1376,15 @@ class MainWindow(Adw.ApplicationWindow):
         self.view_stack.add_named(box, "leftovers")
 
     def reload_leftovers_from_db(self) -> None:
-        self.leftover_store.remove_all()
         rows = self.repo.get_cleanup_candidates()
         verified_count = 0
+        items: List[LeftoverItem] = []
         for row in rows:
             conf = str(row.get("confidence", "")).upper()
             if conf == "VERIFIED":
                 verified_count += 1
             size_b = int(row.get("estimated_size", 0) or 0)
-            self.leftover_store.append(
+            items.append(
                 LeftoverItem(
                     path=str(row["path"]),
                     candidate_type=str(row.get("candidate_type", "")),
@@ -1396,6 +1394,7 @@ class MainWindow(Adw.ApplicationWindow):
                     evidence=str(row.get("evidence", "")),
                 )
             )
+        self.leftover_store.splice(0, self.leftover_store.get_n_items(), items)
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:
@@ -1690,10 +1689,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.view_stack.add_named(box, "history")
 
     def reload_history_data(self) -> None:
-        self.hist_store.remove_all()
+        items: List[HistoryItem] = []
         if self.btn_hist_all.get_active():
             for row in self.repo.get_operation_history(limit=50):
-                self.hist_store.append(
+                items.append(
                     HistoryItem(
                         row_id=str(row["id"]),
                         kind=str(row.get("operation_type", "op")).upper(),
@@ -1704,7 +1703,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
         elif self.btn_hist_upd.get_active():
             for row in self.repo.get_update_history(limit=50):
-                self.hist_store.append(
+                items.append(
                     HistoryItem(
                         row_id=str(row["id"]),
                         kind=str(row["source"]),
@@ -1715,7 +1714,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
         else:
             for row in self.repo.get_removal_history(limit=50):
-                self.hist_store.append(
+                items.append(
                     HistoryItem(
                         row_id=str(row["id"]),
                         kind=str(row["source"]),
@@ -1724,6 +1723,7 @@ class MainWindow(Adw.ApplicationWindow):
                         date=str(row["started_at"])[:19],
                     )
                 )
+        self.hist_store.splice(0, self.hist_store.get_n_items(), items)
 
     # ─────────────────────────────────────────────────────────────
     # VIEW 6: SETTINGS & ABOUT (Adw.PreferencesPage)

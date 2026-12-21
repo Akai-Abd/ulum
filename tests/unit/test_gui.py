@@ -88,7 +88,31 @@ def test_gui_window_initialization():
         win._filter_updates_to("Security")
         assert win.upd_urgency_dropdown.get_selected_item().get_string() == "Security"
         assert win.view_stack.get_visible_child_name() == "updates"
+        assert win.get_size_request() == (360, 294)
 
         win.destroy()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
+
+
+def test_column_bind_avoids_eager_tooltip_text():
+    import inspect
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import _make_text_column, MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    assert "set_tooltip_text" not in inspect.getsource(_make_text_column)
+    for name in (
+        "reload_updates_data",
+        "reload_installed_data",
+        "reload_leftovers_from_db",
+        "reload_history_data",
+    ):
+        src = inspect.getsource(getattr(MainWindow, name))
+        assert ".splice(" in src
+        assert ".remove_all()" not in src

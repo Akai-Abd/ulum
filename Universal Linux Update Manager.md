@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.6.0  
-**Status:** Complete (v0.6.0 — Phase 3 GTK4 + Libadwaita 1.5 Redesign & Clean Cutover; legacy GTK3/WebKit2 removed)  
+**Document version:** 0.6.1  
+**Status:** Complete (v0.6.1 — GTK4 + Libadwaita 1.5 performance fix & batch store updates — 107/107 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -422,7 +422,9 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Schema v3 Scope-Aware Updates (`src/ulum/db/migrations.py`, `src/ulum/db/repository.py`)**: Migrates `updates` to include `source_scope` with `UNIQUE(source, source_scope, package_id)` and scope-aware joins/deletes so co-installed `system` and `user` Flatpaks never collide.
 - **Real Rollback `.deb` Archiving (`src/ulum/utils/self_update.py`, CLI/GUI)**: Archives the installed `ulum` package via `dpkg-repack` before self-updates (retaining the 3 newest archives), validates rollback targets against path traversal/symlinks, and executes real downgrades via `ulum self-update --rollback` or the GUI **Restore Previous Rollback** button.
 
-### 7.21 Phase 3 GTK4 + Libadwaita 1.5 redesign & clean cutover (v0.6.0)
+### 7.21 Phase 3 GTK4 + Libadwaita 1.5 redesign & performance polish (v0.6.0–v0.6.1)
+
+- **Startup & List Performance (`v0.6.1`)**: Removed eager `set_tooltip_text()` calls inside `Gtk.ColumnView`'s `on_bind` handler (cutting real-display startup from ~4.9 s to ~0.30 s across 2,382 installed apps, 77 leftovers, and 50 history rows), switched `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data` from `remove_all()` + `append()` loops to batched `Gio.ListStore.splice()`, and added `set_size_request(360, 294)` to eliminate Libadwaita minimum-size breakpoint warnings.
 
 - **Modular GUI Architecture (`src/ulum/gui/`)**: Replaced the 1,658-line GTK3 `window.py` with focused modules: pure-Python `health.py` (`calculate_health_score`, testable without GTK), `models.py` (`GObject.Object` list models), `dialogs.py` (async `Adw.AlertDialog` / `Adw.Dialog` helpers without blocking `dialog.run()`), `drawer.py` (collapsible `OperationDrawer` using `Gtk.Revealer`), and `window.py` (`UlumApplication` + `MainWindow`).
 - **GTK 4.14 + Libadwaita 1.5 Shell**: Adopts `Adw.NavigationSplitView` (7 sidebar views with live update and leftover count badges), responsive `Adw.Breakpoint` (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay`, `Adw.PreferencesPage`/`PreferencesGroup`/`ActionRow`/`SwitchRow` (persisting enabled adapters to `config.toml`), `Gtk.ColumnView` + `Gio.ListStore` + `Gtk.CustomFilter` + `Gtk.DropDown`, and markup-safe `set_use_markup(False)` on dynamic rows. Uses GTK4/Adw 1.5-safe widgets (`Gtk.Spinner`, `Gtk.Revealer`) for compatibility with Ubuntu 24.04 and Linux Mint 22.
