@@ -1,43 +1,11 @@
 import pytest
 
-gi = pytest.importorskip("gi")
-try:
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
-    from ulum.gui.window import MainWindow, calculate_health_score
-except Exception:
-    pytest.skip("Gtk 3.0 or PyGObject environment not available", allow_module_level=True)
-
-
-def test_gui_window_initialization():
-    try:
-        win = MainWindow()
-        assert win.header.props.title == "ULUM Update Manager"
-        assert win.notebook.get_n_pages() == 7
-        assert hasattr(win, "level_health")
-        assert hasattr(win, "progress_boot")
-        assert hasattr(win, "btn_pill_sec")
-        assert hasattr(win, "upd_urgency_combo")
-        assert hasattr(win, "btn_upgrade_self")
-        assert hasattr(win, "btn_check_self")
-        assert hasattr(win, "lbl_upgrade_btn")
-        assert win.btn_upgrade_self.get_sensitive() is False
-        assert hasattr(win, "op_revealer")
-        assert hasattr(win, "op_progress")
-        assert hasattr(win, "btn_op_cancel")
-        assert win.op_revealer.get_reveal_child() is False
-
-        # Test metric pill filter action
-        win._filter_updates_to("Security")
-        assert win.upd_urgency_combo.get_active_text() == "Security"
-
-        win.destroy()
-    except Exception as e:
-        pytest.skip(f"GUI display not available: {e}")
+from ulum.gui.health import calculate_health_score
 
 
 def test_health_score_calculation(temp_db):
     from ulum.core.models import CleanupCandidate, ConfidenceLevel
+
     repo, _ = temp_db
     res = calculate_health_score(repo)
     assert "score" in res
@@ -57,3 +25,70 @@ def test_health_score_calculation(temp_db):
     res_big = calculate_health_score(repo)
     assert res_big["score"] == 95
     assert any("1 GB" in d["factor"] for d in res_big["deductions"])
+
+
+def test_health_score_status_thresholds(temp_db):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+    repo, _ = temp_db
+    # 6 security updates -> -30 (capped) => 70 ("Degraded")
+    updates = [
+        UpdateRecord(
+            application=ApplicationRecord(
+                source=SourceType.APT,
+                source_scope=ScopeType.SYSTEM,
+                package_id=f"sec-pkg-{i}",
+                display_name=f"sec-pkg-{i}",
+                installed_version="1.0",
+            ),
+            available_version="1.1",
+            urgency="Security",
+        )
+        for i in range(6)
+    ]
+    repo.save_updates(updates)
+    res = calculate_health_score(repo)
+    assert res["score"] == 70
+    assert res["status"] == "Degraded"
+
+
+def test_gui_window_initialization():
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow, calculate_health_score as win_health_fn
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    assert win_health_fn is calculate_health_score
+
+    try:
+        win = MainWindow()
+        assert win.get_title() == "ULUM Update Manager"
+        assert hasattr(win, "split_view")
+        assert hasattr(win, "view_stack")
+        assert hasattr(win, "toast_overlay")
+        assert len(win._nav_rows) == 7
+        assert hasattr(win, "level_health")
+        assert hasattr(win, "progress_boot")
+        assert hasattr(win, "btn_pill_sec")
+        assert hasattr(win, "upd_urgency_dropdown")
+        assert hasattr(win, "upd_source_dropdown")
+        assert hasattr(win, "btn_upgrade_self")
+        assert hasattr(win, "btn_check_self")
+        assert hasattr(win, "lbl_upgrade_btn")
+        assert win.btn_upgrade_self.get_sensitive() is False
+        assert hasattr(win, "op_revealer")
+        assert hasattr(win, "op_progress")
+        assert hasattr(win, "btn_op_cancel")
+        assert win.op_revealer.get_reveal_child() is False
+
+        # Test metric pill filter action switches stack & dropdown
+        win._filter_updates_to("Security")
+        assert win.upd_urgency_dropdown.get_selected_item().get_string() == "Security"
+        assert win.view_stack.get_visible_child_name() == "updates"
+
+        win.destroy()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")

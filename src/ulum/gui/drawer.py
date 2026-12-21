@@ -1,0 +1,106 @@
+"""Collapsible bottom Live Operation Drawer with streaming output and cancellation."""
+from typing import Callable, Optional
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk
+
+
+class OperationDrawer:
+    """Encapsulates the non-blocking Gtk.Revealer drawer for streaming commands."""
+
+    def __init__(self, on_cancel: Callable[[], None]) -> None:
+        self.revealer = Gtk.Revealer()
+        self.revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.revealer.set_reveal_child(False)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.set_margin_start(12)
+        outer.set_margin_end(12)
+        outer.set_margin_bottom(12)
+        outer.set_margin_top(4)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("card")
+        card.add_css_class("op-drawer-card")
+        card.set_margin_top(0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.lbl_title = Gtk.Label(label="Idle")
+        self.lbl_title.add_css_class("heading")
+        self.lbl_title.set_xalign(0)
+        self.lbl_title.set_hexpand(True)
+        top_row.append(self.lbl_title)
+
+        self.btn_cancel = Gtk.Button(label="Cancel")
+        self.btn_cancel.add_css_class("destructive-action")
+        self.btn_cancel.connect("clicked", lambda _b: on_cancel())
+        top_row.append(self.btn_cancel)
+
+        self.btn_close = Gtk.Button(label="Dismiss")
+        self.btn_close.set_sensitive(False)
+        self.btn_close.connect("clicked", lambda _b: self.revealer.set_reveal_child(False))
+        top_row.append(self.btn_close)
+        card.append(top_row)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_text("Preparing...")
+        card.append(self.progress)
+
+        self.log_expander = Gtk.Expander(label="Live Output Log")
+        self.log_expander.set_expanded(False)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_min_content_height(130)
+        scroller.set_max_content_height(220)
+        scroller.set_propagate_natural_height(True)
+
+        self.log_buffer = Gtk.TextBuffer()
+        self.log_view = Gtk.TextView(buffer=self.log_buffer)
+        self.log_view.set_editable(False)
+        self.log_view.set_monospace(True)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        scroller.set_child(self.log_view)
+        self.log_expander.set_child(scroller)
+        card.append(self.log_expander)
+
+        outer.append(card)
+        self.revealer.set_child(outer)
+
+    def start(self, title: str) -> None:
+        self.log_buffer.set_text("")
+        self.lbl_title.set_text(title)
+        self.progress.set_text("Running...")
+        self.progress.set_fraction(0.0)
+        self.btn_cancel.set_sensitive(True)
+        self.btn_close.set_sensitive(False)
+        self.revealer.set_reveal_child(True)
+
+    def append_line(self, line: str) -> None:
+        end_iter = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end_iter, line + "\n")
+        self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0.0, 1.0)
+        stripped = line.strip()
+        if stripped:
+            short = stripped[:90] + ("…" if len(stripped) > 90 else "")
+            self.progress.set_text(short)
+
+    def set_cancelling(self) -> None:
+        self.btn_cancel.set_sensitive(False)
+        self.progress.set_text("Cancelling...")
+
+    def finish(self, state: str, label: Optional[str] = None) -> None:
+        """state is one of 'ok', 'cancelled', 'error'."""
+        self.btn_cancel.set_sensitive(False)
+        self.btn_close.set_sensitive(True)
+        if state == "cancelled":
+            self.progress.set_fraction(0.0)
+            self.progress.set_text(label or "Cancelled")
+        elif state == "error":
+            self.progress.set_fraction(0.0)
+            self.progress.set_text(label or "Failed")
+        else:
+            self.progress.set_fraction(1.0)
+            self.progress.set_text(label or "Finished")

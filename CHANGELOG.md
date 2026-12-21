@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.6.0] - 2026-12-21
+
+### 🎨 GTK4 + Libadwaita 1.5 Redesign & Clean Cutover (Phase 3)
+
+- **Modular Native GTK4 + Libadwaita 1.5 Architecture (`src/ulum/gui/`)**:
+  - Split the monolithic 1,658-line GTK3 `window.py` into focused modules: `health.py` (pure-Python `calculate_health_score` with zero GTK import), `models.py` (`GObject.Object` list models for `Gio.ListStore`), `dialogs.py` (async `Adw.AlertDialog` / `Adw.Dialog` helpers replacing blocking `dialog.run()`), `drawer.py` (collapsible `OperationDrawer`), and `window.py` (`UlumApplication` + `MainWindow`).
+  - Rebuilt the desktop shell with `Adw.Application`, `Adw.ApplicationWindow`, `Adw.NavigationSplitView` (7 sidebar views with live update and verified leftover badges), responsive `Adw.Breakpoint` (`max-width: 720sp`), `Adw.ViewStack`, and `Adw.ToastOverlay` non-blocking feedback pills.
+  - Migrated tables from `Gtk.TreeView`/`Gtk.ListStore` to `Gtk.ColumnView`/`Gio.ListStore`/`Gtk.CustomFilter`/`Gtk.SingleSelection` with `Gtk.DropDown` source and urgency filters.
+  - Upgraded Home, Diagnostics, and Settings to native `Adw.PreferencesPage` / `Adw.PreferencesGroup` / `Adw.ActionRow` / `Adw.SwitchRow` widgets with `set_use_markup(False)` on dynamic text for Pango markup safety.
+  - Persisted Settings package source toggles (`APT`, `Flatpak`, `Snap`, `AppImage`) directly to `config.toml` via atomic `save_config()`.
+  - Kept the Phase 2 collapsible **Live Operation Drawer** (`Gtk.Revealer`, pulsing `Gtk.ProgressBar`, expandable monospace output log, **Cancel**/**Dismiss**) and unprivileged `pkexec /usr/bin/ulum-helper` workflow intact, avoiding 1.6-only Libadwaita APIs so Ubuntu 24.04 and Linux Mint 22 (`libadwaita 1.5`) are supported out of the box.
+- **Clean Cutover & Packaging (`scripts/build_deb.sh`, `.github/workflows/release.yml`, `tests/unit/test_gui.py`)**:
+  - Removed legacy `WebDashboardWindow`, `src/ulum/gui/server.py`, `src/ulum/gui/web/index.html`, and `tests/unit/test_server.py` (eliminating unused HTTP API surface and the heavy WebKit2 dependency).
+  - Updated Debian package dependencies and release CI workflow from `gir1.2-gtk-3.0` / `gir1.2-webkit2-4.1` to `gir1.2-gtk-4.0` / `gir1.2-adw-1`, and removed the `|| pytest -v` fallback in CI so failures surface reliably.
+  - Decoupled pure-Python `calculate_health_score` tests from GTK display availability and updated GUI initialization tests for GTK4 + Libadwaita (`split_view`, `view_stack`, `toast_overlay`, `upd_urgency_dropdown`, `upd_source_dropdown`, `op_revealer`).
+
+---
+
 ## [0.5.0] - 2026-12-21
 
 ### 🚀 Streaming Progress, Unprivileged GUI Helper, Schema v3 & Rollback (Phase 2)

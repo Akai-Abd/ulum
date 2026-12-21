@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.5.0  
-**Status:** Complete (v0.5.0 — Phase 1 Performance + Phase 2 Streaming, Unprivileged GUI Helper, Schema v3 & Rollback — 106/106 Tests Passing; GTK4 + Libadwaita planned for Phase 3)  
-**Product type:** Open-source Linux CLI utility and Modern Native GTK Desktop GUI  
+**Document version:** 0.6.0  
+**Status:** Complete (v0.6.0 — Phase 3 GTK4 + Libadwaita 1.5 Redesign & Clean Cutover; legacy GTK3/WebKit2 removed)  
+**Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22.x and Ubuntu 24.04 LTS  
 **Primary implementation language:** Python 3.12+  
 **Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI)
@@ -421,6 +421,12 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Unprivileged GUI + Narrow `pkexec` Helper (`src/ulum/utils/helper.py`, `scripts/build_deb.sh`, `assets/org.ulum.pkexec.policy`, `run_gui.sh`)**: Runs `ulum-gui` / `ulum gui` directly as the desktop user without `xhost +SI:localuser:root`. Only strictly allow-listed actions (`apt-update`, `apt-upgrade`, `apt-remove`, `apt-purge`, `apt-fix-broken`, `dpkg-configure`, `snap-refresh`, `snap-remove`, `flatpak-system-update`, `flatpak-system-uninstall`, `kernel-purge`, `deb-install`) execute through `/usr/bin/ulum-helper` via `pkexec`.
 - **Schema v3 Scope-Aware Updates (`src/ulum/db/migrations.py`, `src/ulum/db/repository.py`)**: Migrates `updates` to include `source_scope` with `UNIQUE(source, source_scope, package_id)` and scope-aware joins/deletes so co-installed `system` and `user` Flatpaks never collide.
 - **Real Rollback `.deb` Archiving (`src/ulum/utils/self_update.py`, CLI/GUI)**: Archives the installed `ulum` package via `dpkg-repack` before self-updates (retaining the 3 newest archives), validates rollback targets against path traversal/symlinks, and executes real downgrades via `ulum self-update --rollback` or the GUI **Restore Previous Rollback** button.
+
+### 7.21 Phase 3 GTK4 + Libadwaita 1.5 redesign & clean cutover (v0.6.0)
+
+- **Modular GUI Architecture (`src/ulum/gui/`)**: Replaced the 1,658-line GTK3 `window.py` with focused modules: pure-Python `health.py` (`calculate_health_score`, testable without GTK), `models.py` (`GObject.Object` list models), `dialogs.py` (async `Adw.AlertDialog` / `Adw.Dialog` helpers without blocking `dialog.run()`), `drawer.py` (collapsible `OperationDrawer` using `Gtk.Revealer`), and `window.py` (`UlumApplication` + `MainWindow`).
+- **GTK 4.14 + Libadwaita 1.5 Shell**: Adopts `Adw.NavigationSplitView` (7 sidebar views with live update and leftover count badges), responsive `Adw.Breakpoint` (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay`, `Adw.PreferencesPage`/`PreferencesGroup`/`ActionRow`/`SwitchRow` (persisting enabled adapters to `config.toml`), `Gtk.ColumnView` + `Gio.ListStore` + `Gtk.CustomFilter` + `Gtk.DropDown`, and markup-safe `set_use_markup(False)` on dynamic rows. Uses GTK4/Adw 1.5-safe widgets (`Gtk.Spinner`, `Gtk.Revealer`) for compatibility with Ubuntu 24.04 and Linux Mint 22.
+- **Clean Cutover (Option A)**: Removed legacy `WebDashboardWindow`, `src/ulum/gui/server.py`, `src/ulum/gui/web/index.html`, and `tests/unit/test_server.py`. Updated Debian packaging (`scripts/build_deb.sh`) and CI (`.github/workflows/release.yml`) from `gir1.2-gtk-3.0` / `gir1.2-webkit2-4.1` to `gir1.2-gtk-4.0` / `gir1.2-adw-1`, removing the strict `|| pytest -v` fallback in CI so GUI test failures fail loudly.
 
 ## 8. CLI command specification
 

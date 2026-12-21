@@ -1,266 +1,499 @@
-"""Native GTK3 / Libadwaita-compatible desktop GUI window for ULUM v0.4."""
-import os
+"""Native GTK 4.14 + Libadwaita 1.5 desktop GUI for ULUM (Phase 3)."""
 import platform
-import shutil
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from ulum import __version__
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.cli.display import format_bytes
-from ulum.core.config import load_config
+from ulum.core.config import load_config, save_config
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator
 from ulum.core.system import get_system_info
-from ulum.db.database import get_data_dir, get_db_path, init_db
+from ulum.db.database import get_db_path, init_db
 from ulum.db.repository import Repository
 from ulum.doctor.health import DoctorReport, SystemDoctor
 from ulum.doctor.repos import AptRepoDoctor
-from ulum.gui.dialogs import RemovalConfirmDialog, show_error_dialog, show_info_dialog
+from ulum.gui.dialogs import (
+    show_confirm_dialog,
+    show_dependencies_dialog,
+    show_error_dialog,
+    show_info_dialog,
+    show_removal_confirm_dialog,
+)
+from ulum.gui.drawer import OperationDrawer
+from ulum.gui.health import calculate_health_score
+from ulum.gui.models import HistoryItem, InstalledAppItem, LeftoverItem, UpdateItem
 from ulum.removal.kernels import KernelCleaner
 from ulum.removal.leftovers import LeftoverScanner
-from ulum.removal.safety import SafetyValidator
+from ulum.utils.fs import remove_cleanup_candidates
 from ulum.utils.self_update import SelfUpdater
 
+APP_ID = "org.ulum.UpdateManager"
 
-def calculate_health_score(repo: Repository, doctor_report: Optional[DoctorReport] = None) -> Dict[str, Any]:
-    """Calculates transparent v0.4 health score (starts at 100 with deduction factors per PRD §6.3)."""
-    score = 100
-    deductions: List[Dict[str, Any]] = []
+NAV_ITEMS: List[tuple[str, str, str]] = [
+    ("home", "Home", "go-home-symbolic"),
+    ("updates", "Updates", "software-update-available-symbolic"),
+    ("installed", "Installed", "system-software-install-symbolic"),
+    ("leftovers", "Leftovers", "user-trash-symbolic"),
+    ("doctor", "Diagnostics", "dialog-information-symbolic"),
+    ("history", "History", "document-open-recent-symbolic"),
+    ("settings", "Settings", "emblem-system-symbolic"),
+]
 
-    # 1. Pending updates by urgency
-    updates = repo.get_updates()
-    sec_only_count = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Security")
-    crit_count = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Critical")
+VIEW_TITLES: Dict[str, tuple[str, str]] = {
+    "home": ("Home", "System health and pending updates"),
+    "updates": ("Updates", "Pending packages across all sources"),
+    "installed": ("Installed Software", "Search, inspect dependencies, and integrate AppImages"),
+    "leftovers": ("Leftovers & Cleanup", "Orphaned residual files and obsolete kernels"),
+    "doctor": ("Diagnostics", "8-point System Doctor health checklist"),
+    "history": ("Operation History", "Local audit log of updates and removals"),
+    "settings": ("Settings & About", "Package sources, self-updater, and environment"),
+}
 
-    sec_deduction = min(30, sec_only_count * 5)
-    if sec_deduction > 0:
-        score -= sec_deduction
-        deductions.append({"factor": f"{sec_only_count} pending Security update(s)", "points": -sec_deduction})
+URGENCY_OPTIONS = ["All Urgencies", "Security", "Critical", "Feature", "Unknown"]
+SOURCE_OPTIONS = ["All Sources", "apt", "flatpak", "snap", "appimage"]
+ADAPTER_DESCRIPTIONS = {
+    "apt": "System Debian packages and security repositories",
+    "flatpak": "Sandboxed applications and shared runtimes (system and user)",
+    "snap": "Containerized Snap packages managed by snapd",
+    "appimage": "Standalone AppImage binaries in ~/Applications and ~/Downloads",
+}
 
-    crit_deduction = min(20, crit_count * 4)
-    if crit_deduction > 0:
-        score -= crit_deduction
-        deductions.append({"factor": f"{crit_count} pending Critical update(s)", "points": -crit_deduction})
+__all__ = ["MainWindow", "UlumApplication", "calculate_health_score", "run_gui"]
 
-    # 2. Doctor report factors
-    if doctor_report:
-        for c in doctor_report.checks:
-            if c.name == "repositories" and c.status in ["warn", "fail"]:
-                broken = c.details.get("broken_entries_count", 0)
-                dead_deduction = min(20, max(10, broken * 10))
-                score -= dead_deduction
-                deductions.append({"factor": f"Repository health warning ({c.message})", "points": -dead_deduction})
-            elif c.name == "boot_health" and c.status in ["warn", "fail"]:
-                score -= 10
-                deductions.append({"factor": f"/boot health alert ({c.message})", "points": -10})
-            elif c.name == "scan_freshness" and c.status in ["warn", "fail"]:
-                score -= 10
-                deductions.append({"factor": "No scan in last 24h", "points": -10})
-            elif c.name == "locks" and c.status == "fail":
-                score -= 10
-                deductions.append({"factor": "Stale package manager locks", "points": -10})
 
-    # 3. Verified cleanup candidates > 1 GB
-    cands = repo.get_cleanup_candidates(confidence="verified")
-    total_bytes = sum(c.get("estimated_size", 0) for c in cands)
-    if total_bytes > 1024 * 1024 * 1024:
-        score -= 5
-        deductions.append({"factor": f"Verified leftovers exceed 1 GB ({format_bytes(total_bytes)})", "points": -5})
-
-    score = max(0, min(100, score))
-    status_label = "Healthy" if score >= 85 else ("Degraded" if score >= 60 else "Action Required")
-    return {
-        "score": score,
-        "status": status_label,
-        "deductions": deductions,
+def _init_styles() -> None:
+    """Applies minimal Libadwaita-harmonized styling for pills, badges, and drawer padding."""
+    css = """
+    .op-drawer-card {
+        padding: 12px;
     }
+    .metric-pill {
+        border-radius: 9999px;
+        padding: 6px 12px;
+        font-weight: 600;
+    }
+    .pill-danger {
+        background-color: alpha(#e01b24, 0.16);
+        color: #ff7b63;
+    }
+    .pill-warning {
+        background-color: alpha(#e5a50a, 0.18);
+        color: #e5a50a;
+    }
+    .pill-info {
+        background-color: alpha(#3584e4, 0.16);
+        color: #62a0ea;
+    }
+    .pill-neutral {
+        background-color: alpha(@window_fg_color, 0.10);
+    }
+    .sidebar-badge {
+        border-radius: 9999px;
+        padding: 1px 7px;
+        font-size: 11px;
+        font-weight: 700;
+        background-color: alpha(@window_fg_color, 0.14);
+    }
+    .sidebar-badge-accent {
+        background-color: @accent_bg_color;
+        color: @accent_fg_color;
+    }
+    .health-score-hero {
+        font-size: 32px;
+        font-weight: 800;
+    }
+    .status-chip {
+        border-radius: 9999px;
+        padding: 2px 10px;
+        font-size: 12px;
+        font-weight: 700;
+        color: #ffffff;
+    }
+    .status-healthy { background-color: #26a269; }
+    .status-degraded { background-color: #e5a50a; color: #1f1f1f; }
+    .status-critical { background-color: #c01c28; }
+    .bento-card {
+        padding: 16px;
+    }
+    """
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    try:
+        provider = Gtk.CssProvider()
+        provider.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+    except Exception:
+        pass
 
 
-class MainWindow(Gtk.Window):
-    """Primary native desktop GUI window for ULUM v0.4."""
+def _setup_app_icon() -> None:
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    try:
+        icon_dir = Path(__file__).resolve().parent.parent.parent.parent / "assets"
+        if (icon_dir / "ulum.svg").exists():
+            theme = Gtk.IconTheme.get_for_display(display)
+            theme.add_search_path(str(icon_dir))
+    except Exception:
+        pass
 
-    def __init__(self):
-        super().__init__(title="Universal Linux Update Manager (ULUM)")
-        self.set_default_size(1050, 680)
-        self.set_position(Gtk.WindowPosition.CENTER)
 
-        # Initialize backend
+def _make_button(
+    label: str,
+    icon_name: Optional[str] = None,
+    suggested: bool = False,
+    destructive: bool = False,
+) -> Gtk.Button:
+    btn = Gtk.Button()
+    if icon_name:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_halign(Gtk.Align.CENTER)
+        box.append(Gtk.Image.new_from_icon_name(icon_name))
+        box.append(Gtk.Label(label=label))
+        btn.set_child(box)
+    else:
+        btn.set_label(label)
+    if suggested:
+        btn.add_css_class("suggested-action")
+    if destructive:
+        btn.add_css_class("destructive-action")
+    return btn
+
+
+def _make_text_column(
+    title: str,
+    attr: str,
+    *,
+    expand: bool = False,
+    monospace: bool = False,
+    ellipsize: bool = True,
+) -> Gtk.ColumnViewColumn:
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label()
+        lbl.set_xalign(0)
+        lbl.set_margin_start(6)
+        lbl.set_margin_end(6)
+        lbl.set_margin_top(6)
+        lbl.set_margin_bottom(6)
+        if monospace:
+            lbl.add_css_class("monospace")
+        if ellipsize:
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        list_item.set_child(lbl)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        lbl = list_item.get_child()
+        if item is not None and lbl is not None:
+            val = str(getattr(item, attr, ""))
+            lbl.set_text(val)
+            lbl.set_tooltip_text(val)
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    col.set_expand(expand)
+    return col
+
+
+class MainWindow(Adw.ApplicationWindow):
+    """Primary GTK4 + Libadwaita 1.5 desktop window for ULUM."""
+
+    def __init__(self, application: Optional[Adw.Application] = None) -> None:
+        super().__init__(application=application, title="ULUM Update Manager")
+        self.set_default_size(1100, 720)
+        self.set_icon_name("ulum")
+
+        _init_styles()
+        _setup_app_icon()
+
+        # Backend state
         conn = init_db()
         self.repo = Repository(conn)
         self.config = load_config()
         self.orchestrator = Orchestrator(self.repo, self.config)
-
-        # HeaderBar
-        self.header = Gtk.HeaderBar()
-        self.header.set_show_close_button(True)
-        self.header.props.title = "ULUM Update Manager"
-        info = get_system_info()
-        self.header.props.subtitle = f"{info.distro_name} {info.distro_version} ({info.arch}, Linux {info.kernel})"
-        self.set_titlebar(self.header)
-
-        # Spinner in header
-        self.spinner = Gtk.Spinner()
-        self.header.pack_end(self.spinner)
-
-        # Quick Scan Button in header
-        self.btn_scan = self._make_button("Scan System", "system-search-symbolic")
-        self.btn_scan.connect("clicked", lambda b: self.on_scan_clicked())
-        self.header.pack_start(self.btn_scan)
-
-        # Apply CSS Provider for modern cards & widgets
-        self._init_styles()
-
-        # Main Layout: Notebook with 7 Views + collapsible Live Operation Drawer
-        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.notebook = Gtk.Notebook()
-        root_box.pack_start(self.notebook, True, True, 0)
-        self._build_operation_drawer(root_box)
-        self.add(root_box)
+        self.latest_release_info: Optional[Dict[str, Any]] = None
         self._active_cancel_event: Optional[threading.Event] = None
         self._pulse_timer_id: Optional[int] = None
-
-        self._build_home_tab()          # Tab 0: Home / Bento Dashboard
-        self._build_updates_tab()       # Tab 1: Updates
-        self._build_installed_tab()     # Tab 2: Installed Software
-        self._build_leftovers_tab()     # Tab 3: Leftovers & Cleanup
-        self._build_doctor_tab()        # Tab 4: Diagnostics (Doctor)
-        self._build_history_tab()       # Tab 5: History
-        self._build_settings_tab()      # Tab 6: Settings & About
-
+        self._bg_jobs = 0
         self._is_destroyed = False
+        self._suppress_adapter_saves = True
+        self._nav_rows: Dict[str, Gtk.ListBoxRow] = {}
+        self._nav_badges: Dict[str, Gtk.Label] = {}
+        self._doctor_rows: List[Adw.ActionRow] = []
+        self._syncing_nav = False
+
+        # Responsive NavigationSplitView shell
+        self.split_view = Adw.NavigationSplitView()
+        self.split_view.set_min_sidebar_width(210)
+        self.split_view.set_max_sidebar_width(260)
+        self.split_view.set_sidebar_width_fraction(0.24)
+
+        sidebar_page = self._build_sidebar()
+        content_page = self._build_content_shell()
+        self.split_view.set_sidebar(sidebar_page)
+        self.split_view.set_content(content_page)
+
+        self.set_content(self.split_view)
+
+        # Collapse sidebar automatically on narrow windows (Libadwaita 1.4+ Breakpoint)
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
+        bp.add_setter(self.split_view, "collapsed", True)
+        self.add_breakpoint(bp)
+
+        # Build the 7 views
+        self._build_home_view()
+        self._build_updates_view()
+        self._build_installed_view()
+        self._build_leftovers_view()
+        self._build_doctor_view()
+        self._build_history_view()
+        self._build_settings_view()
+
+        # Select Home initially
+        self._select_view("home", show_content=True)
+
+        self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._on_window_destroy)
 
-        # Initial population of views (render cached data immediately; run doctor async)
+        # Render cached data immediately, run local doctor asynchronously
         self.reload_installed_data()
         self.reload_updates_data(run_home_diagnostics=False)
+        self.reload_leftovers_from_db()
+        self.reload_history_data()
         self._refresh_home_async()
 
-    def _build_operation_drawer(self, parent_box: Gtk.Box):
-        """Builds a non-blocking bottom drawer displaying live streaming progress, logs, and Cancel."""
-        self.op_revealer = Gtk.Revealer()
-        self.op_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
-        self.op_revealer.set_reveal_child(False)
+    # ─────────────────────────────────────────────────────────────
+    # SHELL: SIDEBAR, HEADERBAR, TOAST OVERLAY & LIVE DRAWER
+    # ─────────────────────────────────────────────────────────────
+    def _build_sidebar(self) -> Adw.NavigationPage:
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle.new("ULUM", f"v{__version__}"))
+        toolbar_view.add_top_bar(header)
 
-        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        drawer.set_border_width(10)
-        drawer.get_style_context().add_class("dashboard-card")
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.lbl_op_title = Gtk.Label()
-        self.lbl_op_title.set_markup("<b>Idle</b>")
-        self.lbl_op_title.set_xalign(0)
-        top_row.pack_start(self.lbl_op_title, True, True, 0)
+        self.sidebar_list = Gtk.ListBox()
+        self.sidebar_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.sidebar_list.add_css_class("navigation-sidebar")
 
-        self.btn_op_cancel = self._make_button("Cancel", "process-stop-symbolic", destructive=True)
-        self.btn_op_cancel.connect("clicked", lambda b: self._on_cancel_operation_clicked())
-        top_row.pack_start(self.btn_op_cancel, False, False, 0)
+        for view_id, label, icon_name in NAV_ITEMS:
+            row = Gtk.ListBoxRow()
+            row.set_name(view_id)
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row_box.set_margin_top(8)
+            row_box.set_margin_bottom(8)
+            row_box.set_margin_start(8)
+            row_box.set_margin_end(8)
+            row_box.append(Gtk.Image.new_from_icon_name(icon_name))
 
-        self.btn_op_close = self._make_button("Dismiss", "window-close-symbolic")
-        self.btn_op_close.connect("clicked", lambda b: self.op_revealer.set_reveal_child(False))
-        self.btn_op_close.set_sensitive(False)
-        top_row.pack_start(self.btn_op_close, False, False, 0)
-        drawer.pack_start(top_row, False, False, 0)
+            lbl = Gtk.Label(label=label)
+            lbl.set_xalign(0)
+            lbl.set_hexpand(True)
+            row_box.append(lbl)
 
-        self.op_progress = Gtk.ProgressBar()
-        self.op_progress.set_show_text(True)
-        self.op_progress.set_text("Preparing...")
-        drawer.pack_start(self.op_progress, False, False, 0)
+            if view_id in ("updates", "leftovers"):
+                badge = Gtk.Label(label="0")
+                badge.add_css_class("sidebar-badge")
+                if view_id == "updates":
+                    badge.add_css_class("sidebar-badge-accent")
+                badge.set_visible(False)
+                row_box.append(badge)
+                self._nav_badges[view_id] = badge
 
-        expander = Gtk.Expander(label="Live Output Log")
-        expander.set_expanded(False)
-        log_scroller = Gtk.ScrolledWindow()
-        log_scroller.set_min_content_height(130)
-        self.op_log_buffer = Gtk.TextBuffer()
-        log_view = Gtk.TextView(buffer=self.op_log_buffer)
-        log_view.set_editable(False)
-        log_view.set_monospace(True)
-        log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        log_scroller.add(log_view)
-        expander.add(log_scroller)
-        self.op_log_expander = expander
-        self.op_log_view = log_view
-        drawer.pack_start(expander, False, False, 0)
+            row.set_child(row_box)
+            self.sidebar_list.append(row)
+            self._nav_rows[view_id] = row
 
-        self.op_revealer.add(drawer)
-        parent_box.pack_start(self.op_revealer, False, False, 0)
+        self.sidebar_list.connect("row-selected", self._on_sidebar_row_selected)
+        scroller.set_child(self.sidebar_list)
+        toolbar_view.set_content(scroller)
 
-    def _on_cancel_operation_clicked(self):
+        # Compact environment footer in sidebar
+        info = get_system_info()
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        footer.set_margin_start(14)
+        footer.set_margin_end(14)
+        footer.set_margin_top(8)
+        footer.set_margin_bottom(10)
+        distro_lbl = Gtk.Label(label=f"{info.distro_name} {info.distro_version}")
+        distro_lbl.add_css_class("caption")
+        distro_lbl.add_css_class("dim-label")
+        distro_lbl.set_xalign(0)
+        distro_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        footer.append(distro_lbl)
+
+        priv_lbl = Gtk.Label(label="Unprivileged · ulum-helper")
+        priv_lbl.add_css_class("caption")
+        priv_lbl.add_css_class("dim-label")
+        priv_lbl.add_css_class("monospace")
+        priv_lbl.set_xalign(0)
+        priv_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        footer.append(priv_lbl)
+        toolbar_view.add_bottom_bar(footer)
+
+        return Adw.NavigationPage.new(toolbar_view, "ULUM")
+
+    def _build_content_shell(self) -> Adw.NavigationPage:
+        toolbar_view = Adw.ToolbarView()
+
+        self.header = Adw.HeaderBar()
+        self.btn_scan = _make_button("Scan System", "system-search-symbolic")
+        self.btn_scan.connect("clicked", lambda _b: self.on_scan_clicked())
+        self.header.pack_start(self.btn_scan)
+
+        info = get_system_info()
+        self.window_title = Adw.WindowTitle.new(
+            "Home", f"{info.distro_name} {info.distro_version} ({info.arch}, Linux {info.kernel})"
+        )
+        self.header.set_title_widget(self.window_title)
+
+        self.spinner = Gtk.Spinner()
+        self.header.pack_end(self.spinner)
+        toolbar_view.add_top_bar(self.header)
+
+        # Toast overlay wrapping the ViewStack
+        self.toast_overlay = Adw.ToastOverlay()
+        self.view_stack = Adw.ViewStack()
+        self.view_stack.set_vhomogeneous(False)
+        self.view_stack.set_hhomogeneous(False)
+        self.toast_overlay.set_child(self.view_stack)
+        toolbar_view.set_content(self.toast_overlay)
+
+        # Bottom Live Operation Drawer (Phase 2 streaming + cancellation)
+        self.drawer = OperationDrawer(on_cancel=self._on_cancel_operation_clicked)
+        self.op_revealer = self.drawer.revealer
+        self.op_progress = self.drawer.progress
+        self.btn_op_cancel = self.drawer.btn_cancel
+        self.btn_op_close = self.drawer.btn_close
+        self.lbl_op_title = self.drawer.lbl_title
+        self.op_log_buffer = self.drawer.log_buffer
+        self.op_log_view = self.drawer.log_view
+        self.op_log_expander = self.drawer.log_expander
+        toolbar_view.add_bottom_bar(self.drawer.revealer)
+
+        self.content_page = Adw.NavigationPage.new(toolbar_view, "Home")
+        return self.content_page
+
+    def _on_sidebar_row_selected(
+        self, _listbox: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]
+    ) -> None:
+        if self._syncing_nav or row is None:
+            return
+        view_id = row.get_name()
+        if view_id in VIEW_TITLES:
+            self._select_view(view_id, show_content=True)
+
+    def _select_view(self, view_id: str, show_content: bool = True) -> None:
+        self.view_stack.set_visible_child_name(view_id)
+        title, subtitle = VIEW_TITLES.get(view_id, ("ULUM", ""))
+        self.window_title.set_title(title)
+        self.window_title.set_subtitle(subtitle)
+        self.content_page.set_title(title)
+        row = self._nav_rows.get(view_id)
+        if row is not None:
+            self._syncing_nav = True
+            self.sidebar_list.select_row(row)
+            self._syncing_nav = False
+        if show_content and self.split_view.get_collapsed():
+            self.split_view.set_show_content(True)
+
+    def _update_badge(self, view_id: str, count: int) -> None:
+        badge = self._nav_badges.get(view_id)
+        if badge is None:
+            return
+        badge.set_text(str(count))
+        badge.set_visible(count > 0)
+
+    def toast(self, message: str, timeout: int = 3) -> None:
+        if self._is_destroyed:
+            return
+        t = Adw.Toast.new(message)
+        t.set_timeout(timeout)
+        self.toast_overlay.add_toast(t)
+
+    # ─────────────────────────────────────────────────────────────
+    # ASYNC & STREAMING OPERATION RUNNERS
+    # ─────────────────────────────────────────────────────────────
+    def _on_cancel_operation_clicked(self) -> None:
         if self._active_cancel_event is not None:
             self._active_cancel_event.set()
-            self.btn_op_cancel.set_sensitive(False)
-            self.op_progress.set_text("Cancelling...")
+            self.drawer.set_cancelling()
 
-    def _append_op_log(self, line: str):
-        if getattr(self, "_is_destroyed", False):
+    def _append_op_log(self, line: str) -> bool:
+        if self._is_destroyed:
             return False
-        end_iter = self.op_log_buffer.get_end_iter()
-        self.op_log_buffer.insert(end_iter, line + "\n")
-        if hasattr(self, "op_log_view"):
-            self.op_log_view.scroll_to_iter(self.op_log_buffer.get_end_iter(), 0.0, False, 0.0, 1.0)
-        if line.strip():
-            short = line.strip()
-            self.op_progress.set_text(short[:90] + ("…" if len(short) > 90 else ""))
+        self.drawer.append_line(line)
         return False
 
-    def _pulse_op_bar(self):
-        if getattr(self, "_is_destroyed", False) or self._active_cancel_event is None:
+    def _pulse_op_bar(self) -> bool:
+        if self._is_destroyed or self._active_cancel_event is None:
             self._pulse_timer_id = None
             return False
         self.op_progress.pulse()
         return True
 
-    def run_operation_stream(self, title: str, task_func: Callable, on_complete: Optional[Callable] = None):
-        """Runs a long-running task with live log streaming and cancellation without locking tabs."""
+    def run_operation_stream(
+        self, title: str, task_func: Callable, on_complete: Optional[Callable] = None
+    ) -> None:
+        """Runs a long-running task with live log streaming and cancellation without locking views."""
         if self._active_cancel_event is not None:
-            show_info_dialog(self, "Operation Running", "Another operation is already in progress. Wait or cancel it first.")
+            show_info_dialog(
+                self,
+                "Operation Running",
+                "Another operation is already in progress. Wait for it to finish or click Cancel.",
+            )
             return
 
         cancel_event = threading.Event()
         self._active_cancel_event = cancel_event
-        self.op_log_buffer.set_text("")
-        self.lbl_op_title.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
-        self.op_progress.set_text("Running...")
-        self.op_progress.set_fraction(0.0)
-        self.btn_op_cancel.set_sensitive(True)
-        self.btn_op_close.set_sensitive(False)
-        self.op_revealer.set_reveal_child(True)
+        self.drawer.start(title)
+        self._bg_jobs += 1
         self.spinner.start()
 
         if self._pulse_timer_id is None:
             self._pulse_timer_id = GLib.timeout_add(140, self._pulse_op_bar)
 
-        def on_line(line: str):
+        def on_line(line: str) -> None:
             GLib.idle_add(self._append_op_log, line)
 
-        def finish(res, err):
+        def finish(res: Any, err: Optional[Exception]) -> bool:
             self._active_cancel_event = None
-            if getattr(self, "_is_destroyed", False):
+            self._bg_jobs = max(0, self._bg_jobs - 1)
+            if self._is_destroyed:
                 return False
-            self.spinner.stop()
-            self.btn_op_cancel.set_sensitive(False)
-            self.btn_op_close.set_sensitive(True)
+            if self._bg_jobs == 0:
+                self.spinner.stop()
             if cancel_event.is_set():
-                self.op_progress.set_fraction(0.0)
-                self.op_progress.set_text("Cancelled")
+                self.drawer.finish("cancelled")
             elif err:
-                self.op_progress.set_fraction(0.0)
-                self.op_progress.set_text("Failed")
+                self.drawer.finish("error")
             else:
-                self.op_progress.set_fraction(1.0)
-                self.op_progress.set_text("Finished")
+                self.drawer.finish("ok")
             if on_complete:
                 on_complete(res, err)
             return False
 
-        def worker():
+        def worker() -> None:
             res = None
             err = None
             try:
@@ -271,15 +504,47 @@ class MainWindow(Gtk.Window):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_window_destroy(self, *args):
+    def run_in_background(
+        self, task_func: Callable, on_complete: Optional[Callable] = None
+    ) -> None:
+        """Runs a task on a worker thread without freezing the UI."""
+        self._bg_jobs += 1
+        self.spinner.start()
+
+        def finish(res: Any, err: Optional[Exception]) -> bool:
+            self._bg_jobs = max(0, self._bg_jobs - 1)
+            if self._is_destroyed:
+                return False
+            if self._bg_jobs == 0:
+                self.spinner.stop()
+            if on_complete:
+                on_complete(res, err)
+            return False
+
+        def worker() -> None:
+            res = None
+            err = None
+            try:
+                res = task_func()
+            except Exception as e:
+                err = e
+            GLib.idle_add(finish, res, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_close_request(self, _window: Gtk.Window) -> bool:
         self._is_destroyed = True
         if self._active_cancel_event is not None:
             self._active_cancel_event.set()
-        Gtk.main_quit()
+        return False
 
-    def _refresh_home_async(self):
-        """Runs local doctor checks off the GTK main thread without locking the window."""
-        def worker():
+    def _on_window_destroy(self, *_args: Any) -> None:
+        self._is_destroyed = True
+        if self._active_cancel_event is not None:
+            self._active_cancel_event.set()
+
+    def _refresh_home_async(self) -> None:
+        def worker() -> None:
             try:
                 rep = SystemDoctor.run_all_checks(check_online=False)
             except Exception:
@@ -288,467 +553,450 @@ class MainWindow(Gtk.Window):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_home_report(self, rep: Optional[DoctorReport]):
-        if getattr(self, "_is_destroyed", False):
+    def _apply_home_report(self, rep: Optional[DoctorReport]) -> bool:
+        if self._is_destroyed:
             return False
         if rep is not None:
             self.reload_home_data(doctor_rep=rep)
         return False
 
-    def _init_styles(self):
-        """Applies a lightweight, theme-respecting CSS stylesheet for modern dashboard visuals."""
-        css = b"""
-        .dashboard-card {
-            background-color: alpha(@theme_bg_color, 0.7);
-            border: 1px solid alpha(@borders, 0.5);
-            border-radius: 8px;
-            padding: 8px;
-        }
-        .metric-pill {
-            border-radius: 12px;
-            padding: 3px 8px;
-            font-weight: bold;
-        }
-        .pill-danger {
-            background-color: #e01b24;
-            color: #ffffff;
-        }
-        .pill-warning {
-            background-color: #ff7800;
-            color: #ffffff;
-        }
-        .pill-info {
-            background-color: #3584e4;
-            color: #ffffff;
-        }
-        .pill-neutral {
-            background-color: alpha(@theme_fg_color, 0.12);
-        }
-        """
-        try:
-            provider = Gtk.CssProvider()
-            provider.load_from_data(css)
-            screen = Gdk.Screen.get_default()
-            if screen:
-                Gtk.StyleContext.add_provider_for_screen(
-                    screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-                )
-        except Exception:
-            pass
-
-    def _make_button(self, label: str, icon_name: Optional[str] = None, suggested: bool = False, destructive: bool = False) -> Gtk.Button:
-        btn = Gtk.Button()
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        if icon_name:
-            icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
-            box.pack_start(icon, False, False, 0)
-        lbl = Gtk.Label(label=label)
-        box.pack_start(lbl, False, False, 0)
-        btn.add(box)
-        if suggested:
-            btn.get_style_context().add_class("suggested-action")
-        if destructive:
-            btn.get_style_context().add_class("destructive-action")
-        return btn
-
-    def _make_pill_button(self, label: str, css_class: str, on_clicked: Callable) -> Gtk.Button:
-        btn = Gtk.Button(label=label)
-        btn.get_style_context().add_class("metric-pill")
-        btn.get_style_context().add_class(css_class)
-        btn.connect("clicked", lambda b: on_clicked())
-        return btn
-
-    def _create_card(self, title: str, icon_name: str) -> tuple[Gtk.Frame, Gtk.Box]:
-        frame = Gtk.Frame()
-        frame.get_style_context().add_class("dashboard-card")
-
-        lbl_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
-        lbl = Gtk.Label()
-        lbl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
-        lbl_box.pack_start(icon, False, False, 0)
-        lbl_box.pack_start(lbl, False, False, 0)
-        lbl_box.show_all()
-        frame.set_label_widget(lbl_box)
-
-        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        content_box.set_border_width(8)
-        frame.add(content_box)
-        return frame, content_box
-
-    def _create_tab_label(self, title: str, icon_name: str) -> Gtk.Box:
-        tbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        icon = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
-        lbl = Gtk.Label(label=title)
-        tbox.pack_start(icon, False, False, 0)
-        tbox.pack_start(lbl, False, False, 0)
-        tbox.show_all()
-        return tbox
-
-    def _filter_updates_to(self, urgency_name: str):
+    def _filter_updates_to(self, urgency_name: str) -> None:
         mapping = {"Security": 1, "Critical": 2, "Feature": 3, "Unknown": 4}
-        if hasattr(self, "upd_urgency_combo"):
-            idx = mapping.get(urgency_name, 0)
-            self.upd_urgency_combo.set_active(idx)
-        self.notebook.set_current_page(1)
-
-    def run_in_background(self, task_func: Callable, on_complete: Optional[Callable] = None):
-        self.spinner.start()
-        self.set_sensitive(False)
-
-        def finish_and_dispatch(res, err):
-            if getattr(self, "_is_destroyed", False):
-                return False
-            self._task_finished()
-            if on_complete:
-                on_complete(res, err)
-            return False
-
-        def worker():
-            res = None
-            err = None
-            try:
-                res = task_func()
-            except Exception as e:
-                err = e
-            GLib.idle_add(finish_and_dispatch, res, err)
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-
-    def _task_finished(self):
-        self.spinner.stop()
-        self.set_sensitive(True)
+        if hasattr(self, "upd_urgency_dropdown"):
+            self.upd_urgency_dropdown.set_selected(mapping.get(urgency_name, 0))
+        self._select_view("updates", show_content=True)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 0: HOME / BENTO DASHBOARD (PRD §6.2)
+    # VIEW 0: HOME / BENTO DASHBOARD
     # ─────────────────────────────────────────────────────────────
-    def _build_home_tab(self):
+    def _build_home_view(self) -> None:
         scroller = Gtk.ScrolledWindow()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        box.set_border_width(18)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
-        # Header Title with Icon
-        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title_icon = Gtk.Image.new_from_icon_name("computer-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        title_box.pack_start(title_icon, False, False, 0)
-        title_lbl = Gtk.Label()
-        title_lbl.set_markup("<big><b>System Dashboard &amp; Health Status</b></big>")
-        title_lbl.set_xalign(0)
-        title_box.pack_start(title_lbl, False, False, 0)
-        box.pack_start(title_box, False, False, 0)
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(960)
+        clamp.set_margin_top(20)
+        clamp.set_margin_bottom(24)
+        clamp.set_margin_start(16)
+        clamp.set_margin_end(16)
 
-        # Health Banner Card
-        self.health_card, h_box = self._create_card("System Health (Transparent Breakdown)", "security-high-symbolic")
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
-        score_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        self.lbl_health_score = Gtk.Label()
-        self.lbl_health_score.set_markup("<b>Health Score: 100/100 (Calculating...)</b>")
-        self.lbl_health_score.set_xalign(0)
-        score_row.pack_start(self.lbl_health_score, True, True, 0)
-        h_box.pack_start(score_row, False, False, 0)
+        # Hero Health Score Card
+        hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hero_card.add_css_class("card")
+        hero_card.add_css_class("bento-card")
 
-        # Health LevelBar
+        eyebrow = Gtk.Label(label="SYSTEM HEALTH SCORE")
+        eyebrow.add_css_class("caption")
+        eyebrow.add_css_class("dim-label")
+        eyebrow.set_xalign(0)
+        hero_card.append(eyebrow)
+
+        score_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_health_score = Gtk.Label(label="100")
+        self.lbl_health_score.add_css_class("health-score-hero")
+        score_row.append(self.lbl_health_score)
+
+        denom = Gtk.Label(label="/ 100")
+        denom.add_css_class("dim-label")
+        denom.set_valign(Gtk.Align.END)
+        denom.set_margin_bottom(6)
+        score_row.append(denom)
+
+        self.lbl_health_badge = Gtk.Label(label="Calculating...")
+        self.lbl_health_badge.add_css_class("status-chip")
+        self.lbl_health_badge.add_css_class("status-healthy")
+        self.lbl_health_badge.set_valign(Gtk.Align.CENTER)
+        score_row.append(self.lbl_health_badge)
+        hero_card.append(score_row)
+
         self.level_health = Gtk.LevelBar()
         self.level_health.set_min_value(0)
         self.level_health.set_max_value(100)
         self.level_health.add_offset_value(Gtk.LEVEL_BAR_OFFSET_LOW, 60.0)
         self.level_health.add_offset_value(Gtk.LEVEL_BAR_OFFSET_HIGH, 85.0)
         self.level_health.set_value(100)
-        h_box.pack_start(self.level_health, False, False, 2)
+        hero_card.append(self.level_health)
 
-        self.lbl_health_deductions = Gtk.Label()
-        self.lbl_health_deductions.set_markup("<small>No active deductions. System is operating normally.</small>")
+        self.lbl_health_deductions = Gtk.Label(label="Checking local system health...")
+        self.lbl_health_deductions.add_css_class("caption")
+        self.lbl_health_deductions.add_css_class("dim-label")
         self.lbl_health_deductions.set_xalign(0)
-        h_box.pack_start(self.lbl_health_deductions, False, False, 0)
-        box.pack_start(self.health_card, False, False, 0)
+        self.lbl_health_deductions.set_wrap(True)
+        hero_card.append(self.lbl_health_deductions)
 
-        # Bento Grid
+        # Interactive Urgency Metric Pills
+        pills = Gtk.FlowBox()
+        pills.set_selection_mode(Gtk.SelectionMode.NONE)
+        pills.set_homogeneous(True)
+        pills.set_column_spacing(8)
+        pills.set_row_spacing(8)
+        pills.set_max_children_per_line(4)
+        pills.set_min_children_per_line(2)
+
+        def _make_pill(text: str, css_class: str, target: str) -> Gtk.Button:
+            btn = Gtk.Button(label=text)
+            btn.add_css_class("metric-pill")
+            btn.add_css_class(css_class)
+            btn.connect("clicked", lambda _b: self._filter_updates_to(target))
+            return btn
+
+        self.btn_pill_sec = _make_pill("Security: 0", "pill-danger", "Security")
+        self.btn_pill_crit = _make_pill("Critical: 0", "pill-warning", "Critical")
+        self.btn_pill_feat = _make_pill("Feature: 0", "pill-info", "Feature")
+        self.btn_pill_unk = _make_pill("Other: 0", "pill-neutral", "Unknown")
+        for btn in (self.btn_pill_sec, self.btn_pill_crit, self.btn_pill_feat, self.btn_pill_unk):
+            pills.append(btn)
+        hero_card.append(pills)
+        root.append(hero_card)
+
+        # Responsive 2-column Bento Grid
         grid = Gtk.Grid()
-        grid.set_column_spacing(12)
-        grid.set_row_spacing(12)
+        grid.set_column_spacing(14)
+        grid.set_row_spacing(14)
         grid.set_column_homogeneous(True)
 
-        # Card 1: Updates by Urgency
-        upd_card, u_box = self._create_card("Updates by Urgency", "software-update-available-symbolic")
+        # Card: /boot & Kernels
+        boot_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        boot_card.add_css_class("card")
+        boot_card.add_css_class("bento-card")
+        boot_hdr = Gtk.Label(label="/boot Partition & Kernels")
+        boot_hdr.add_css_class("heading")
+        boot_hdr.set_xalign(0)
+        boot_card.append(boot_hdr)
 
-        # Metric Pill buttons for one-click filter navigation
-        pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.btn_pill_sec = self._make_pill_button("🛡️ 0 Security", "pill-danger", lambda: self._filter_updates_to("Security"))
-        self.btn_pill_crit = self._make_pill_button("⚠️ 0 Critical", "pill-warning", lambda: self._filter_updates_to("Critical"))
-        self.btn_pill_feat = self._make_pill_button("✨ 0 Feature", "pill-info", lambda: self._filter_updates_to("Feature"))
-        self.btn_pill_unk = self._make_pill_button("📦 0 Other", "pill-neutral", lambda: self._filter_updates_to("Unknown"))
-        pill_box.pack_start(self.btn_pill_sec, True, True, 0)
-        pill_box.pack_start(self.btn_pill_crit, True, True, 0)
-        pill_box.pack_start(self.btn_pill_feat, True, True, 0)
-        pill_box.pack_start(self.btn_pill_unk, True, True, 0)
-        u_box.pack_start(pill_box, False, False, 0)
-
-        self.lbl_urgency_counts = Gtk.Label()
-        self.lbl_urgency_counts.set_markup("<small><i>Note: Security urgency tagging is APT-only in v0.4</i></small>")
-        self.lbl_urgency_counts.set_xalign(0)
-        u_box.pack_start(self.lbl_urgency_counts, True, True, 0)
-
-        self.btn_sec_upd = self._make_button("Update Security Only", "security-high-symbolic")
-        self.btn_sec_upd.connect("clicked", lambda b: self.on_update_security_only_clicked())
-        u_box.pack_start(self.btn_sec_upd, False, False, 0)
-        grid.attach(upd_card, 0, 0, 1, 1)
-
-        # Card 2: /boot & Kernel Health
-        boot_card, b_box = self._create_card("/boot Partition & Kernels", "drive-harddisk-symbolic")
-        self.lbl_boot_status = Gtk.Label()
-        self.lbl_boot_status.set_markup("<b>Kernels:</b> Inspecting...\n<small>Inspecting storage</small>")
+        self.lbl_boot_status = Gtk.Label(label="Inspecting kernels...")
         self.lbl_boot_status.set_xalign(0)
-        b_box.pack_start(self.lbl_boot_status, False, False, 0)
+        self.lbl_boot_status.set_wrap(True)
+        boot_card.append(self.lbl_boot_status)
 
-        # Storage Progress Bar
         self.progress_boot = Gtk.ProgressBar()
         self.progress_boot.set_show_text(True)
         self.progress_boot.set_text("Inspecting storage...")
-        b_box.pack_start(self.progress_boot, False, False, 4)
+        boot_card.append(self.progress_boot)
 
-        self.btn_clean_kernels = self._make_button("Clean Old Kernels", "edit-clear-symbolic")
-        self.btn_clean_kernels.connect("clicked", lambda b: self.on_clean_kernels_clicked())
-        b_box.pack_start(self.btn_clean_kernels, False, False, 0)
-        grid.attach(boot_card, 1, 0, 1, 1)
+        self.btn_clean_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
+        self.btn_clean_kernels.connect("clicked", lambda _b: self.on_clean_kernels_clicked())
+        boot_card.append(self.btn_clean_kernels)
+        grid.attach(boot_card, 0, 0, 1, 1)
 
-        # Card 3: Repository Health
-        repo_card, r_box = self._create_card("Repository Health", "network-server-symbolic")
-        self.lbl_repo_status = Gtk.Label()
-        self.lbl_repo_status.set_markup("<b>Sources:</b> Active repos healthy\n<small>AptRepoDoctor monitoring active</small>")
+        # Card: Quick Actions
+        qa_group = Adw.PreferencesGroup(title="Quick Actions")
+        self.row_qa_sec = Adw.ActionRow(title="Update Security Only", subtitle="Apply APT security fixes first")
+        self.row_qa_sec.set_activatable(True)
+        self.row_qa_sec.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
+        self.row_qa_sec.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        self.row_qa_sec.connect("activated", lambda _r: self.on_update_security_only_clicked())
+        qa_group.add(self.row_qa_sec)
+
+        row_qa_repos = Adw.ActionRow(title="Fix 404 Repos", subtitle="Comment out broken PPAs with automatic backup")
+        row_qa_repos.set_activatable(True)
+        row_qa_repos.add_prefix(Gtk.Image.new_from_icon_name("tools-check-symbolic"))
+        row_qa_repos.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        row_qa_repos.connect("activated", lambda _r: self.on_fix_repos_clicked())
+        qa_group.add(row_qa_repos)
+
+        row_qa_left = Adw.ActionRow(title="Review Leftovers", subtitle="Inspect orphaned config and cache directories")
+        row_qa_left.set_activatable(True)
+        row_qa_left.add_prefix(Gtk.Image.new_from_icon_name("user-trash-symbolic"))
+        row_qa_left.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        row_qa_left.connect("activated", lambda _r: self._select_view("leftovers"))
+        qa_group.add(row_qa_left)
+        grid.attach(qa_group, 1, 0, 1, 1)
+
+        # Card: Repository Health
+        repo_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        repo_card.add_css_class("card")
+        repo_card.add_css_class("bento-card")
+        repo_hdr = Gtk.Label(label="Repository Health")
+        repo_hdr.add_css_class("heading")
+        repo_hdr.set_xalign(0)
+        repo_card.append(repo_hdr)
+
+        self.lbl_repo_status = Gtk.Label(label="Checking repository sources...")
         self.lbl_repo_status.set_xalign(0)
-        r_box.pack_start(self.lbl_repo_status, True, True, 0)
+        self.lbl_repo_status.set_wrap(True)
+        repo_card.append(self.lbl_repo_status)
 
-        r_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_fix_repos = self._make_button("Fix 404 Repos", "tools-check-symbolic")
-        btn_fix_repos.connect("clicked", lambda b: self.on_fix_repos_clicked())
-        r_btn_box.pack_start(btn_fix_repos, True, True, 0)
-        btn_restore_repos = self._make_button("Restore Backups", "edit-undo-symbolic")
-        btn_restore_repos.connect("clicked", lambda b: self.on_restore_repos_clicked())
-        r_btn_box.pack_start(btn_restore_repos, True, True, 0)
-        r_box.pack_start(r_btn_box, False, False, 0)
+        repo_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_open_doc = _make_button("Open Diagnostics", "dialog-information-symbolic")
+        btn_open_doc.connect("clicked", lambda _b: self._select_view("doctor"))
+        repo_btns.append(btn_open_doc)
+        btn_restore = _make_button("Restore Backups", "edit-undo-symbolic")
+        btn_restore.connect("clicked", lambda _b: self.on_restore_repos_clicked())
+        repo_btns.append(btn_restore)
+        repo_card.append(repo_btns)
         grid.attach(repo_card, 0, 1, 1, 1)
 
-        # Card 4: Residual Cleanups
-        left_card, l_box = self._create_card("Residual Storage & Leftovers", "user-trash-symbolic")
-        self.lbl_leftover_status = Gtk.Label()
-        self.lbl_leftover_status.set_markup("<b>Verified Leftovers:</b> 0 bytes\n<small>Ready for clean removal</small>")
-        self.lbl_leftover_status.set_xalign(0)
-        l_box.pack_start(self.lbl_leftover_status, True, True, 0)
+        # Card: Residual Storage
+        left_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        left_card.add_css_class("card")
+        left_card.add_css_class("bento-card")
+        left_hdr = Gtk.Label(label="Residual Storage & Leftovers")
+        left_hdr.add_css_class("heading")
+        left_hdr.set_xalign(0)
+        left_card.append(left_hdr)
 
-        btn_review_leftovers = self._make_button("Review Leftovers Tab", "go-next-symbolic")
-        btn_review_leftovers.connect("clicked", lambda b: self.notebook.set_current_page(3))
-        l_box.pack_start(btn_review_leftovers, False, False, 0)
+        self.lbl_leftover_status = Gtk.Label(label="Verified Leftovers: 0 B")
+        self.lbl_leftover_status.set_xalign(0)
+        self.lbl_leftover_status.set_wrap(True)
+        left_card.append(self.lbl_leftover_status)
+
+        btn_rev_left = _make_button("Open Leftovers", "go-next-symbolic")
+        btn_rev_left.connect("clicked", lambda _b: self._select_view("leftovers"))
+        left_card.append(btn_rev_left)
         grid.attach(left_card, 1, 1, 1, 1)
 
-        box.pack_start(grid, False, False, 0)
+        root.append(grid)
 
-        # Recent Operations Frame
-        recent_card, recent_box = self._create_card("Recent System Operations", "document-open-recent-symbolic")
-        self.lbl_recent_ops = Gtk.Label()
-        self.lbl_recent_ops.set_markup("<small>No recent operations recorded in local history.</small>")
-        self.lbl_recent_ops.set_xalign(0)
-        recent_box.pack_start(self.lbl_recent_ops, False, False, 0)
-        box.pack_start(recent_card, False, False, 0)
+        # Recent Operations Group
+        self.recent_ops_group = Adw.PreferencesGroup(title="Recent System Operations")
+        btn_view_hist = Gtk.Button(label="View all")
+        btn_view_hist.add_css_class("flat")
+        btn_view_hist.connect("clicked", lambda _b: self._select_view("history"))
+        self.recent_ops_group.set_header_suffix(btn_view_hist)
+        self._recent_ops_rows: List[Adw.ActionRow] = []
+        root.append(self.recent_ops_group)
 
-        scroller.add(box)
-        self.notebook.append_page(scroller, self._create_tab_label("Home", "go-home-symbolic"))
+        clamp.set_child(root)
+        scroller.set_child(clamp)
+        self.view_stack.add_named(scroller, "home")
 
-    def reload_home_data(self, doctor_rep: Optional[DoctorReport] = None):
-        """Refreshes all cards on the Home Bento dashboard."""
+    def reload_home_data(self, doctor_rep: Optional[DoctorReport] = None) -> None:
         if doctor_rep is None:
             doctor_rep = SystemDoctor.run_all_checks(check_online=False)
-        health_data = calculate_health_score(self.repo, doctor_rep)
+        health = calculate_health_score(self.repo, doctor_rep)
+        score = health["score"]
+        status = str(health["status"])
 
-        score = health_data["score"]
-        status = GLib.markup_escape_text(str(health_data["status"]))
-        color = "#2ec27e" if score >= 85 else ("#ff7800" if score >= 60 else "#e01b24")
-        self.lbl_health_score.set_markup(
-            f"<span size='24000' weight='heavy' color='{color}'>{score}</span>"
-            f"<span size='large' weight='bold'>/100</span>  "
-            f"<span background='{color}' color='white' weight='bold'>  {status}  </span>"
-        )
-        if hasattr(self, "level_health"):
-            self.level_health.set_value(score)
-
-        if health_data["deductions"]:
-            ded_lines = [
-                f"• {GLib.markup_escape_text(d['factor'])} (<span color='red'>{d['points']} pts</span>)"
-                for d in health_data["deductions"]
-            ]
-            self.lbl_health_deductions.set_markup("\n".join(ded_lines))
+        self.lbl_health_score.set_text(str(score))
+        self.lbl_health_badge.set_text(status)
+        for cls in ("status-healthy", "status-degraded", "status-critical"):
+            self.lbl_health_badge.remove_css_class(cls)
+        if score >= 85:
+            self.lbl_health_badge.add_css_class("status-healthy")
+        elif score >= 60:
+            self.lbl_health_badge.add_css_class("status-degraded")
         else:
-            self.lbl_health_deductions.set_markup("<small>No deductions active. System is operating at peak health.</small>")
+            self.lbl_health_badge.add_css_class("status-critical")
+        self.level_health.set_value(score)
 
-        # Urgency counts & metric pills
+        if health["deductions"]:
+            lines = [f"• {d['factor']} ({d['points']} pts)" for d in health["deductions"]]
+            self.lbl_health_deductions.set_text("\n".join(lines))
+        else:
+            self.lbl_health_deductions.set_text(
+                "No deductions active. System is operating at peak health."
+            )
+
         updates = self.repo.get_updates()
         sec = sum(1 for u in updates if u.get("urgency") == "Security")
         crit = sum(1 for u in updates if u.get("urgency") == "Critical")
         feat = sum(1 for u in updates if u.get("urgency") == "Feature")
         unk = sum(1 for u in updates if u.get("urgency") not in ("Security", "Critical", "Feature"))
 
-        if hasattr(self, "btn_pill_sec"):
-            self.btn_pill_sec.set_label(f"🛡️ {sec} Security")
-            self.btn_pill_crit.set_label(f"⚠️ {crit} Critical")
-            self.btn_pill_feat.set_label(f"✨ {feat} Feature")
-            self.btn_pill_unk.set_label(f"📦 {unk} Other")
-
-        self.lbl_urgency_counts.set_markup(
-            f"<b>Urgency Distribution:</b> {sec} Security, {crit} Critical, {feat} Feature, {unk} Other\n"
-            f"<small><i>Note: Security urgency tagging is APT-only in v0.4 (Click a badge above to filter)</i></small>"
+        self.btn_pill_sec.set_label(f"Security: {sec}")
+        self.btn_pill_crit.set_label(f"Critical: {crit}")
+        self.btn_pill_feat.set_label(f"Feature: {feat}")
+        self.btn_pill_unk.set_label(f"Other: {unk}")
+        self.row_qa_sec.set_subtitle(
+            f"{sec + crit} security/critical package(s) pending"
+            if (sec + crit) > 0
+            else "No security updates pending (APT-only tagging)"
         )
-
-        if hasattr(self, "btn_sec_upd"):
-            ctx = self.btn_sec_upd.get_style_context()
-            if sec > 0:
-                if not ctx.has_class("suggested-action"):
-                    ctx.add_class("suggested-action")
-            else:
-                if ctx.has_class("suggested-action"):
-                    ctx.remove_class("suggested-action")
+        self._update_badge("updates", len(updates))
 
         checks_by_name = {c.name: c for c in doctor_rep.checks}
 
-        # /boot status & progress bar
         boot_res = checks_by_name.get("boot_health") or SystemDoctor.check_boot_health()
-        free_mb = boot_res.details.get("free_mb", 0.0)
-        total_mb = boot_res.details.get("total_mb", 0.0)
+        free_mb = float(boot_res.details.get("free_mb", 0.0))
+        total_mb = float(boot_res.details.get("total_mb", 0.0))
         k_count = boot_res.details.get("installed_kernels_count", 0)
-        b_kernel = GLib.markup_escape_text(str(boot_res.details.get("booted_kernel", "unknown")))
-        self.lbl_boot_status.set_markup(
-            f"<b>Kernels:</b> {k_count} installed (Booted: {b_kernel})"
-        )
+        b_kernel = str(boot_res.details.get("booted_kernel", "unknown"))
+        self.lbl_boot_status.set_text(f"{k_count} kernels installed · Booted: {b_kernel}")
+        if total_mb > 0:
+            used_mb = max(0.0, total_mb - free_mb)
+            frac = min(1.0, max(0.0, used_mb / total_mb))
+            self.progress_boot.set_fraction(frac)
+            self.progress_boot.set_text(
+                f"{used_mb:.0f} MB / {total_mb:.0f} MB ({frac * 100:.0f}% used) — {free_mb:.0f} MB free"
+            )
+        else:
+            self.progress_boot.set_fraction(0.0)
+            self.progress_boot.set_text(f"{free_mb:.0f} MB free")
 
-        if hasattr(self, "progress_boot"):
-            if total_mb > 0:
-                used_mb = max(0.0, total_mb - free_mb)
-                fraction = min(1.0, max(0.0, used_mb / total_mb))
-                pct = fraction * 100
-                self.progress_boot.set_fraction(fraction)
-                self.progress_boot.set_text(f"{used_mb:.0f} MB / {total_mb:.0f} MB ({pct:.0f}% used) — {free_mb:.0f} MB free")
-            else:
-                self.progress_boot.set_fraction(0.0)
-                self.progress_boot.set_text(f"{free_mb:.0f} MB free")
+        if 0 < free_mb < 100:
+            self.btn_clean_kernels.add_css_class("destructive-action")
+        else:
+            self.btn_clean_kernels.remove_css_class("destructive-action")
 
-        if hasattr(self, "btn_clean_kernels"):
-            ctx = self.btn_clean_kernels.get_style_context()
-            if free_mb > 0 and free_mb < 100:
-                if not ctx.has_class("destructive-action"):
-                    ctx.add_class("destructive-action")
-            else:
-                if ctx.has_class("destructive-action"):
-                    ctx.remove_class("destructive-action")
-
-        # Repo status
         repo_res = checks_by_name.get("repositories") or SystemDoctor.check_repositories()
         act_cnt = repo_res.details.get("active_entries_count", 0)
         dis_cnt = repo_res.details.get("disabled_by_ulum", 0)
-        self.lbl_repo_status.set_markup(
-            f"<b>Active Sources:</b> {act_cnt}\n"
-            f"<small>Disabled by ULUM: {dis_cnt}</small>"
+        self.lbl_repo_status.set_text(
+            f"Active sources: {act_cnt} · Disabled by ULUM: {dis_cnt}"
         )
 
-        # Leftovers status
         leftovers = self.repo.get_cleanup_candidates(confidence="verified")
         left_bytes = sum(c.get("estimated_size", 0) for c in leftovers)
-        self.lbl_leftover_status.set_markup(
-            f"<b>Verified Leftovers:</b> {format_bytes(left_bytes)} ({len(leftovers)} candidates)\n"
-            f"<small>Ready for safe removal</small>"
+        self.lbl_leftover_status.set_text(
+            f"Verified leftovers: {format_bytes(left_bytes)} ({len(leftovers)} candidates)"
         )
+        self._update_badge("leftovers", len(leftovers))
 
-        # Recent operations
+        for old_row in self._recent_ops_rows:
+            self.recent_ops_group.remove(old_row)
+        self._recent_ops_rows.clear()
+
         ops = self.repo.get_operation_history(limit=3)
         if ops:
-            op_lines = []
             for op in ops:
                 ts = str(op.get("started_at", ""))[:19]
-                st = GLib.markup_escape_text(str(op.get("status", "unknown")))
-                target_str = GLib.markup_escape_text(str(op.get("target_id") or "all"))
-                op_type = GLib.markup_escape_text(str(op.get("operation_type", "op")).upper())
-                op_lines.append(f"• <b>{op_type}</b>: {target_str} — {st} ({ts})")
-            self.lbl_recent_ops.set_markup("\n".join(op_lines))
+                st = str(op.get("status", "unknown"))
+                target = str(op.get("target_id") or "all")
+                op_type = str(op.get("operation_type", "op")).upper()
+                row = Adw.ActionRow(
+                    use_markup=False, title=f"{op_type}: {target}", subtitle=f"{st} · {ts}"
+                )
+                self.recent_ops_group.add(row)
+                self._recent_ops_rows.append(row)
         else:
-            self.lbl_recent_ops.set_markup("<small>No recent operations recorded in local history.</small>")
+            empty_row = Adw.ActionRow(
+                title="No recent operations",
+                subtitle="Updates, removals, and repairs will appear here.",
+            )
+            empty_row.set_use_markup(False)
+            self.recent_ops_group.add(empty_row)
+            self._recent_ops_rows.append(empty_row)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 1: UPDATES
+    # VIEW 1: UPDATES
     # ─────────────────────────────────────────────────────────────
-    def _build_updates_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
+    def _build_updates_view(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
-        # Toolbar
         tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_check_upd = self._make_button("Check for Updates", "view-refresh-symbolic")
-        self.btn_check_upd.connect("clicked", lambda b: self.on_check_updates_clicked())
-        tbar.pack_start(self.btn_check_upd, False, False, 0)
+        self.btn_check_upd = _make_button("Check Updates", "view-refresh-symbolic")
+        self.btn_check_upd.connect("clicked", lambda _b: self.on_check_updates_clicked())
+        tbar.append(self.btn_check_upd)
 
-        self.btn_sec_only = self._make_button("Update Security Only", "security-high-symbolic")
-        self.btn_sec_only.connect("clicked", lambda b: self.on_update_security_only_clicked())
-        tbar.pack_start(self.btn_sec_only, False, False, 0)
+        self.btn_sec_only = _make_button("Security Only", "security-high-symbolic")
+        self.btn_sec_only.connect("clicked", lambda _b: self.on_update_security_only_clicked())
+        tbar.append(self.btn_sec_only)
 
-        self.btn_update_selected = self._make_button("Update Selected", "emblem-default-symbolic")
-        self.btn_update_selected.connect("clicked", lambda b: self.on_update_selected_clicked())
-        tbar.pack_start(self.btn_update_selected, False, False, 0)
+        self.btn_update_selected = _make_button("Update Selected", "emblem-default-symbolic")
+        self.btn_update_selected.connect("clicked", lambda _b: self.on_update_selected_clicked())
+        tbar.append(self.btn_update_selected)
 
-        self.btn_update_all = self._make_button("Update All", "software-update-available-symbolic", suggested=True)
-        self.btn_update_all.connect("clicked", lambda b: self.on_update_all_clicked())
-        tbar.pack_start(self.btn_update_all, False, False, 0)
+        self.btn_update_all = _make_button(
+            "Update All", "software-update-available-symbolic", suggested=True
+        )
+        self.btn_update_all.connect("clicked", lambda _b: self.on_update_all_clicked())
+        tbar.append(self.btn_update_all)
 
-        # Urgency filter dropdown in updates toolbar
-        lbl_filt = Gtk.Label(label="Filter:")
-        tbar.pack_start(lbl_filt, False, False, 4)
-        self.upd_urgency_combo = Gtk.ComboBoxText()
-        for u in ["All Urgencies", "Security", "Critical", "Feature", "Unknown"]:
-            self.upd_urgency_combo.append_text(u)
-        self.upd_urgency_combo.set_active(0)
-        self.upd_urgency_combo.connect("changed", lambda c: self.upd_filter.refilter())
-        tbar.pack_start(self.upd_urgency_combo, False, False, 0)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        tbar.append(spacer)
 
-        box.pack_start(tbar, False, False, 0)
+        self.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
+        self.upd_source_dropdown.connect(
+            "notify::selected", lambda *_a: self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        )
+        tbar.append(self.upd_source_dropdown)
 
-        # TreeView: Source, Qualified ID, Urgency, Current Ver, Available Ver
-        self.upd_store = Gtk.ListStore(str, str, str, str, str)
-        self.upd_filter = self.upd_store.filter_new()
-        self.upd_filter.set_visible_func(self._upd_filter_func)
-        self.upd_view = Gtk.TreeView(model=self.upd_filter)
+        self.upd_urgency_dropdown = Gtk.DropDown.new(Gtk.StringList.new(URGENCY_OPTIONS), None)
+        self.upd_urgency_dropdown.connect(
+            "notify::selected", lambda *_a: self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        )
+        tbar.append(self.upd_urgency_dropdown)
+        box.append(tbar)
 
-        for idx, title in enumerate(["Source", "Application ID", "Urgency", "Current Version", "New Version"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            col.set_sort_column_id(idx)
-            self.upd_view.append_column(col)
+        self.upd_store = Gio.ListStore.new(UpdateItem)
+        self.upd_filter = Gtk.CustomFilter.new(self._upd_filter_func)
+        self.upd_filter_model = Gtk.FilterListModel.new(self.upd_store, self.upd_filter)
+        self.upd_selection = Gtk.SingleSelection.new(self.upd_filter_model)
+
+        self.upd_view = Gtk.ColumnView.new(self.upd_selection)
+        self.upd_view.set_show_column_separators(False)
+        self.upd_view.set_show_row_separators(True)
+        self.upd_view.append_column(_make_text_column("Source", "source"))
+        self.upd_view.append_column(_make_text_column("Scope", "source_scope"))
+        self.upd_view.append_column(
+            _make_text_column("Package ID", "qualified_id", expand=True)
+        )
+        self.upd_view.append_column(_make_text_column("Urgency", "urgency"))
+        self.upd_view.append_column(
+            _make_text_column("Current", "current_version", monospace=True)
+        )
+        self.upd_view.append_column(
+            _make_text_column("Available", "available_version", monospace=True)
+        )
+        self.upd_view.append_column(_make_text_column("Size", "download_size_label"))
 
         scroller = Gtk.ScrolledWindow()
-        scroller.add(self.upd_view)
-        box.pack_start(scroller, True, True, 0)
+        scroller.set_vexpand(True)
+        scroller.add_css_class("card")
+        scroller.set_child(self.upd_view)
+        box.append(scroller)
 
-        self.notebook.append_page(box, self._create_tab_label("Updates", "software-update-available-symbolic"))
+        self.lbl_upd_summary = Gtk.Label(label="0 pending updates")
+        self.lbl_upd_summary.add_css_class("caption")
+        self.lbl_upd_summary.add_css_class("dim-label")
+        self.lbl_upd_summary.set_xalign(0)
+        box.append(self.lbl_upd_summary)
 
-    def _upd_filter_func(self, model, tree_iter, data):
-        if not hasattr(self, "upd_urgency_combo"):
-            return True
-        sel = self.upd_urgency_combo.get_active_text()
-        if not sel or sel == "All Urgencies":
-            return True
-        return model[tree_iter][2] == sel
+        self.view_stack.add_named(box, "updates")
 
-    def reload_updates_data(self, run_home_diagnostics: bool = True):
-        self.upd_store.clear()
+    def _dropdown_text(self, dropdown: Gtk.DropDown) -> str:
+        item = dropdown.get_selected_item()
+        return item.get_string() if item is not None else ""
+
+    def _upd_filter_func(self, item: UpdateItem) -> bool:
+        urgency = self._dropdown_text(self.upd_urgency_dropdown)
+        source = self._dropdown_text(self.upd_source_dropdown)
+        if urgency and urgency != "All Urgencies" and item.urgency != urgency:
+            return False
+        if source and source != "All Sources" and item.source.lower() != source.lower():
+            return False
+        return True
+
+    def reload_updates_data(self, run_home_diagnostics: bool = True) -> None:
+        self.upd_store.remove_all()
         updates = self.repo.get_updates()
+        total_bytes = 0
         for u in updates:
-            self.upd_store.append([
-                u["source"],
-                f"{u['source']}:{u['package_id']}",
-                u.get("urgency", "Unknown"),
-                u["current_version"],
-                u["available_version"],
-            ])
-        if hasattr(self, "upd_filter"):
-            self.upd_filter.refilter()
+            size_b = int(u.get("download_size_bytes") or 0)
+            total_bytes += size_b
+            self.upd_store.append(
+                UpdateItem(
+                    source=str(u["source"]),
+                    source_scope=str(u.get("source_scope") or "system"),
+                    package_id=str(u["package_id"]),
+                    qualified_id=f"{u['source']}:{u['package_id']}",
+                    urgency=str(u.get("urgency", "Unknown")),
+                    current_version=str(u.get("current_version", "")),
+                    available_version=str(u.get("available_version", "")),
+                    download_size_bytes=size_b,
+                    download_size_label=format_bytes(size_b) if size_b > 0 else "-",
+                )
+            )
+        self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._update_badge("updates", len(updates))
+        summary = f"{len(updates)} pending update(s)"
+        if total_bytes > 0:
+            summary += f" · Estimated download: {format_bytes(total_bytes)}"
+            if total_bytes > 1024 * 1024 * 1024:
+                summary += " (Large download > 1 GB)"
+        self.lbl_upd_summary.set_text(summary)
         if run_home_diagnostics:
             self._refresh_home_async()
 
-    def on_check_updates_clicked(self):
+    def on_check_updates_clicked(self) -> None:
         def task():
             return self.orchestrator.check_updates(refresh=True)
 
@@ -758,13 +1006,16 @@ class MainWindow(Gtk.Window):
             else:
                 self.reload_updates_data()
                 count = len(result or [])
-                msg = f"Check finished. {count} update(s) available." if count else "System is fully up to date."
-                show_info_dialog(self, "Update Check", msg)
+                msg = (
+                    f"{count} update(s) available."
+                    if count
+                    else "System is fully up to date."
+                )
+                self.toast(msg)
 
         self.run_in_background(task, done)
 
     def _sync_after_update(self, results):
-        """Re-sync pending updates and installed versions only for succeeded sources."""
         succeeded_sources = [r[0] for r in (results or []) if r[1].success]
         if succeeded_sources:
             try:
@@ -774,7 +1025,7 @@ class MainWindow(Gtk.Window):
                 pass
         return results
 
-    def on_update_security_only_clicked(self):
+    def on_update_security_only_clicked(self) -> None:
         updates = self.repo.get_updates()
         sec_targets = [
             f"{u['source']}:{u['package_id']}"
@@ -782,17 +1033,27 @@ class MainWindow(Gtk.Window):
             if is_security_only(u.get("urgency", "Unknown"))
         ]
         if not sec_targets:
-            show_info_dialog(self, "No Security Updates", "No pending Security or Critical updates detected.")
+            show_info_dialog(
+                self,
+                "No Security Updates",
+                "No pending Security or Critical updates detected.",
+            )
             return
 
         def task(on_line, cancel_event):
             return self._sync_after_update(
                 self.orchestrator.execute_updates(
-                    targets=sec_targets, dry_run=False, on_line=on_line, cancel_event=cancel_event
+                    targets=sec_targets,
+                    dry_run=False,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
                 )
             )
 
         def done(results, error):
+            self.reload_updates_data()
+            self.reload_installed_data()
+            self.reload_history_data()
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
             elif not results or not all(r[1].success for r in results):
@@ -801,32 +1062,35 @@ class MainWindow(Gtk.Window):
                     f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
                     for r in failed
                 )
-                self.reload_updates_data()
-                self.reload_installed_data()
-                show_error_dialog(self, "Update Failed", err_msg or "No security updates were applied.")
+                show_error_dialog(
+                    self, "Update Failed", err_msg or "No security updates were applied."
+                )
             else:
-                self.reload_updates_data()
-                self.reload_installed_data()
-                show_info_dialog(self, "Security Update Complete", f"Successfully processed {len(sec_targets)} security updates.")
+                self.toast(f"Processed {len(sec_targets)} security update(s).")
 
         self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
-    def on_update_selected_clicked(self):
-        sel = self.upd_view.get_selection()
-        model, tree_iter = sel.get_selected()
-        if not tree_iter:
-            show_info_dialog(self, "Selection Required", "Please select an update from the list.")
+    def on_update_selected_clicked(self) -> None:
+        item = self.upd_selection.get_selected_item()
+        if item is None:
+            self.toast("Select an update from the list first.")
             return
-        qualified_id = model[tree_iter][1]
+        qualified_id = item.qualified_id
 
         def task(on_line, cancel_event):
             return self._sync_after_update(
                 self.orchestrator.execute_updates(
-                    targets=[qualified_id], dry_run=False, on_line=on_line, cancel_event=cancel_event
+                    targets=[qualified_id],
+                    dry_run=False,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
                 )
             )
 
         def done(results, error):
+            self.reload_updates_data()
+            self.reload_installed_data()
+            self.reload_history_data()
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
             elif not results or not all(r[1].success for r in results):
@@ -835,27 +1099,28 @@ class MainWindow(Gtk.Window):
                     r[1].error_summary or r[1].stderr or "Update command failed"
                     for r in failed
                 )
-                self.reload_updates_data()
-                self.reload_installed_data()
                 show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
             else:
-                self.reload_updates_data()
-                self.reload_installed_data()
-                show_info_dialog(self, "Update Complete", f"Successfully updated {qualified_id}.")
+                self.toast(f"Updated {qualified_id}.")
 
         self.run_operation_stream(f"Updating {qualified_id}", task, done)
 
-    def on_update_all_clicked(self):
-        if not len(self.upd_store):
-            show_info_dialog(self, "No Updates", "No pending updates to install.")
+    def on_update_all_clicked(self) -> None:
+        if self.upd_store.get_n_items() == 0:
+            self.toast("No pending updates to install.")
             return
 
         def task(on_line, cancel_event):
             return self._sync_after_update(
-                self.orchestrator.execute_updates(dry_run=False, on_line=on_line, cancel_event=cancel_event)
+                self.orchestrator.execute_updates(
+                    dry_run=False, on_line=on_line, cancel_event=cancel_event
+                )
             )
 
         def done(results, error):
+            self.reload_updates_data()
+            self.reload_installed_data()
+            self.reload_history_data()
             if error:
                 show_error_dialog(self, "Update Failed", str(error))
             elif not results or not all(r[1].success for r in results):
@@ -864,107 +1129,118 @@ class MainWindow(Gtk.Window):
                     f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update failed'}"
                     for r in failed
                 )
-                self.reload_updates_data()
-                self.reload_installed_data()
-                show_error_dialog(self, "Update Failed", err_msg or "No updates were processed.")
+                show_error_dialog(
+                    self, "Update Failed", err_msg or "No updates were processed."
+                )
             else:
-                self.reload_updates_data()
-                self.reload_installed_data()
-                show_info_dialog(self, "Bulk Update Complete", "All updates finished processing.")
+                self.toast("All updates finished processing.")
 
         self.run_operation_stream("Updating All Software", task, done)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 2: INSTALLED APPLICATIONS
+    # VIEW 2: INSTALLED SOFTWARE
     # ─────────────────────────────────────────────────────────────
-    def _build_installed_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
+    def _build_installed_view(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
-        # Search & Filter bar
-        filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text("Search installed software...")
-        self.search_entry.connect("search-changed", lambda e: self.filter_installed())
-        filter_box.pack_start(self.search_entry, True, True, 0)
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect(
+            "search-changed", lambda _e: self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        )
+        filter_bar.append(self.search_entry)
 
-        self.source_combo = Gtk.ComboBoxText()
-        for s in ["All Sources", "apt", "flatpak", "snap", "appimage"]:
-            self.source_combo.append_text(s)
-        self.source_combo.set_active(0)
-        self.source_combo.connect("changed", lambda c: self.filter_installed())
-        filter_box.pack_start(self.source_combo, False, False, 0)
+        self.source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
+        self.source_dropdown.connect(
+            "notify::selected", lambda *_a: self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        )
+        filter_bar.append(self.source_dropdown)
+        box.append(filter_bar)
 
-        box.pack_start(filter_box, False, False, 0)
+        self.inst_store = Gio.ListStore.new(InstalledAppItem)
+        self.inst_filter = Gtk.CustomFilter.new(self._inst_filter_func)
+        self.inst_filter_model = Gtk.FilterListModel.new(self.inst_store, self.inst_filter)
+        self.inst_selection = Gtk.SingleSelection.new(self.inst_filter_model)
 
-        # TreeView: Qualified ID, Name, Source, Scope, Version
-        self.inst_store = Gtk.ListStore(str, str, str, str, str)
-        self.inst_filter = self.inst_store.filter_new()
-        self.inst_filter.set_visible_func(self._filter_func)
-
-        self.inst_view = Gtk.TreeView(model=self.inst_filter)
-
-        for idx, title in enumerate(["Qualified ID", "Name", "Source", "Scope", "Version"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            col.set_sort_column_id(idx)
-            self.inst_view.append_column(col)
+        self.inst_view = Gtk.ColumnView.new(self.inst_selection)
+        self.inst_view.set_show_column_separators(False)
+        self.inst_view.set_show_row_separators(True)
+        self.inst_view.append_column(
+            _make_text_column("Qualified ID", "qualified_id", expand=True, monospace=True)
+        )
+        self.inst_view.append_column(_make_text_column("Name", "display_name", expand=True))
+        self.inst_view.append_column(_make_text_column("Source", "source"))
+        self.inst_view.append_column(_make_text_column("Scope", "source_scope"))
+        self.inst_view.append_column(
+            _make_text_column("Version", "installed_version", monospace=True)
+        )
 
         scroller = Gtk.ScrolledWindow()
-        scroller.add(self.inst_view)
-        box.pack_start(scroller, True, True, 0)
+        scroller.set_vexpand(True)
+        scroller.add_css_class("card")
+        scroller.set_child(self.inst_view)
+        box.append(scroller)
 
-        # Action Buttons
-        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_uninstall = Gtk.Button(label="Standard Uninstall")
-        self.btn_uninstall.connect("clicked", lambda b: self.on_remove_clicked(complete=False))
-        act_box.pack_start(self.btn_uninstall, False, False, 0)
+        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_uninstall = _make_button("Standard Uninstall", "user-trash-symbolic")
+        btn_uninstall.connect("clicked", lambda _b: self.on_remove_clicked(complete=False))
+        act_bar.append(btn_uninstall)
 
-        self.btn_complete_uninstall = Gtk.Button(label="Complete Uninstall (Purge + Data)")
-        self.btn_complete_uninstall.connect("clicked", lambda b: self.on_remove_clicked(complete=True))
-        act_box.pack_start(self.btn_complete_uninstall, False, False, 0)
+        btn_complete = _make_button(
+            "Complete Uninstall", "edit-delete-symbolic", destructive=True
+        )
+        btn_complete.connect("clicked", lambda _b: self.on_remove_clicked(complete=True))
+        act_bar.append(btn_complete)
 
-        self.btn_deps = Gtk.Button(label="Inspect Dependencies")
-        self.btn_deps.connect("clicked", lambda b: self.on_inspect_deps_clicked())
-        act_box.pack_start(self.btn_deps, False, False, 0)
+        btn_deps = _make_button("Inspect Dependencies", "dialog-information-symbolic")
+        btn_deps.connect("clicked", lambda _b: self.on_inspect_deps_clicked())
+        act_bar.append(btn_deps)
 
-        self.btn_integrate = Gtk.Button(label="Integrate AppImages")
-        self.btn_integrate.connect("clicked", lambda b: self.on_integrate_appimages_clicked())
-        act_box.pack_start(self.btn_integrate, False, False, 0)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        act_bar.append(spacer)
 
-        box.pack_start(act_box, False, False, 0)
-        self.notebook.append_page(box, self._create_tab_label("Installed Software", "system-software-install-symbolic"))
+        btn_integrate = _make_button("Integrate AppImages", "list-add-symbolic", suggested=True)
+        btn_integrate.connect("clicked", lambda _b: self.on_integrate_appimages_clicked())
+        act_bar.append(btn_integrate)
+        box.append(act_bar)
 
-    def _filter_func(self, model, tree_iter, data):
+        self.view_stack.add_named(box, "installed")
+
+    def _inst_filter_func(self, item: InstalledAppItem) -> bool:
         query = self.search_entry.get_text().lower().strip()
-        selected_source = self.source_combo.get_active_text()
-
-        qid = model[tree_iter][0].lower()
-        name = model[tree_iter][1].lower()
-        source = model[tree_iter][2].lower()
-
-        if selected_source and selected_source != "All Sources" and source != selected_source:
+        selected_source = self._dropdown_text(self.source_dropdown)
+        if (
+            selected_source
+            and selected_source != "All Sources"
+            and item.source.lower() != selected_source.lower()
+        ):
             return False
-
         if not query:
             return True
-        return query in qid or query in name
+        return query in item.qualified_id.lower() or query in item.display_name.lower()
 
-    def filter_installed(self):
-        self.inst_filter.refilter()
+    def reload_installed_data(self) -> None:
+        self.inst_store.remove_all()
+        for app in self.repo.get_applications():
+            self.inst_store.append(
+                InstalledAppItem(
+                    qualified_id=app.qualified_id,
+                    display_name=app.display_name,
+                    source=app.source.value,
+                    source_scope=app.source_scope.value,
+                    installed_version=app.installed_version,
+                )
+            )
+        self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
 
-    def reload_installed_data(self):
-        self.inst_store.clear()
-        apps = self.repo.get_applications()
-        for a in apps:
-            self.inst_store.append([
-                a.qualified_id,
-                a.display_name,
-                a.source.value,
-                a.source_scope.value,
-                a.installed_version,
-            ])
-
-    def on_scan_clicked(self):
+    def on_scan_clicked(self) -> None:
         def task():
             return self.orchestrator.scan_all()
 
@@ -973,55 +1249,48 @@ class MainWindow(Gtk.Window):
                 show_error_dialog(self, "Scan Error", str(error))
             else:
                 self.reload_installed_data()
-                self.reload_home_data()
+                self._refresh_home_async()
                 total = sum(counts.values()) if counts else 0
-                show_info_dialog(self, "Scan Finished", f"Successfully indexed {total} applications.")
+                self.toast(f"Indexed {total} installed applications.")
 
         self.run_in_background(task, done)
 
-    def on_remove_clicked(self, complete: bool = False):
-        sel = self.inst_view.get_selection()
-        model, tree_iter = sel.get_selected()
-        if not tree_iter:
-            show_info_dialog(self, "Selection Required", "Please select an application to uninstall.")
+    def on_remove_clicked(self, complete: bool = False) -> None:
+        item = self.inst_selection.get_selected_item()
+        if item is None:
+            self.toast("Select an application to uninstall first.")
             return
-
-        qualified_id = model[tree_iter][0]
+        qualified_id = item.qualified_id
         try:
-            app_rec, plan = self.orchestrator.plan_removal(qualified_id, complete=complete)
+            _app_rec, plan = self.orchestrator.plan_removal(qualified_id, complete=complete)
         except Exception as e:
             show_error_dialog(self, "Plan Error", str(e))
             return
 
-        dlg = RemovalConfirmDialog(self, plan)
-        response = dlg.run()
-        dlg.destroy()
+        def execute_removal() -> None:
+            def task():
+                return self.orchestrator.execute_removal(plan, dry_run=False)
 
-        if response != Gtk.ResponseType.OK:
+            def done(res, error):
+                if error or (res and not res.success):
+                    err = error or (res.error_summary if res else "Unknown removal failure")
+                    show_error_dialog(self, "Removal Failed", str(err))
+                else:
+                    self.reload_installed_data()
+                    self.reload_history_data()
+                    self._refresh_home_async()
+                    self.toast(f"Removed {qualified_id}.")
+
+            self.run_in_background(task, done)
+
+        show_removal_confirm_dialog(self, plan, on_confirm=execute_removal)
+
+    def on_inspect_deps_clicked(self) -> None:
+        item = self.inst_selection.get_selected_item()
+        if item is None:
+            self.toast("Select an application to inspect first.")
             return
-
-        def task():
-            return self.orchestrator.execute_removal(plan, dry_run=False)
-
-        def done(res, error):
-            if error or (res and not res.success):
-                err = error or (res.error_summary if res else "Unknown removal failure")
-                show_error_dialog(self, "Removal Failed", str(err))
-            else:
-                self.reload_installed_data()
-                self.reload_home_data()
-                show_info_dialog(self, "Removal Succeeded", f"Uninstallation of {qualified_id} finished successfully.")
-
-        self.run_in_background(task, done)
-
-    def on_inspect_deps_clicked(self):
-        sel = self.inst_view.get_selection()
-        model, tree_iter = sel.get_selected()
-        if not tree_iter:
-            show_info_dialog(self, "Selection Required", "Please select an application to inspect.")
-            return
-
-        qualified_id = model[tree_iter][0]
+        qualified_id = item.qualified_id
         src, pkg = qualified_id.split(":", 1) if ":" in qualified_id else ("apt", qualified_id)
         adapter = self.orchestrator.adapters.get(src)
         if not adapter:
@@ -1034,78 +1303,102 @@ class MainWindow(Gtk.Window):
             if error:
                 show_error_dialog(self, "Dependency Lookup Failed", str(error))
                 return
-            msg_lines = []
-            for dtype, items in (deps or {}).items():
-                msg_lines.append(f"{dtype.capitalize()} ({len(items)}):")
-                for it in items[:15]:
-                    msg_lines.append(f"  • {it}")
-                if len(items) > 15:
-                    msg_lines.append(f"  ... and {len(items) - 15} more")
-                msg_lines.append("")
-            show_info_dialog(self, f"Dependencies for {qualified_id}", "\n".join(msg_lines) if msg_lines else "None reported.")
+            show_dependencies_dialog(self, qualified_id, deps)
 
         self.run_in_background(task, done)
 
-    def on_integrate_appimages_clicked(self):
+    def on_integrate_appimages_clicked(self) -> None:
         def task():
             return AppImageAdapter.integrate_all_unintegrated()
 
         def done(res, error):
             if error:
                 show_error_dialog(self, "Integration Failed", str(error))
+                return
+            results = res or []
+            succeeded = [r for r in results if r.get("success")]
+            failed = [r for r in results if not r.get("success")]
+            self.reload_installed_data()
+            if failed and not succeeded:
+                err_msg = "\n".join(r.get("message", "Integration failed") for r in failed)
+                show_error_dialog(self, "Integration Failed", err_msg)
+            elif not results:
+                self.toast("No unintegrated AppImages found.")
             else:
-                results = res or []
-                succeeded = [r for r in results if r.get("success")]
-                failed = [r for r in results if not r.get("success")]
-                self.reload_installed_data()
-                if failed and not succeeded:
-                    err_msg = "\n".join(r.get("message", "Integration failed") for r in failed)
-                    show_error_dialog(self, "Integration Failed", err_msg)
-                elif not results:
-                    show_info_dialog(self, "AppImage Integration", "No unintegrated AppImages found.")
-                else:
-                    show_info_dialog(self, "AppImage Integration", f"Successfully registered {len(succeeded)} AppImage launcher(s).")
+                self.toast(f"Registered {len(succeeded)} AppImage launcher(s).")
 
         self.run_in_background(task, done)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 3: LEFTOVERS & CLEANUP
+    # VIEW 3: LEFTOVERS & CLEANUP
     # ─────────────────────────────────────────────────────────────
-    def _build_leftovers_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
+    def _build_leftovers_view(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
         tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_scan_leftovers = Gtk.Button(label="Find Residual Files")
-        self.btn_scan_leftovers.connect("clicked", lambda b: self.on_scan_leftovers_clicked())
-        tbar.pack_start(self.btn_scan_leftovers, False, False, 0)
+        btn_scan = _make_button("Find Residual Files", "system-search-symbolic")
+        btn_scan.connect("clicked", lambda _b: self.on_scan_leftovers_clicked())
+        tbar.append(btn_scan)
 
-        self.btn_clean_leftovers = Gtk.Button(label="Clean Verified Leftovers")
-        self.btn_clean_leftovers.connect("clicked", lambda b: self.on_clean_leftovers_clicked())
-        tbar.pack_start(self.btn_clean_leftovers, False, False, 0)
+        btn_clean = _make_button(
+            "Clean Verified Leftovers", "user-trash-symbolic", destructive=True
+        )
+        btn_clean.connect("clicked", lambda _b: self.on_clean_leftovers_clicked())
+        tbar.append(btn_clean)
 
-        self.btn_kernels = Gtk.Button(label="Clean Old Kernels")
-        self.btn_kernels.connect("clicked", lambda b: self.on_clean_kernels_clicked())
-        tbar.pack_start(self.btn_kernels, False, False, 0)
+        btn_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
+        btn_kernels.connect("clicked", lambda _b: self.on_clean_kernels_clicked())
+        tbar.append(btn_kernels)
+        box.append(tbar)
 
-        box.pack_start(tbar, False, False, 0)
+        self.leftover_store = Gio.ListStore.new(LeftoverItem)
+        self.leftover_selection = Gtk.SingleSelection.new(self.leftover_store)
 
-        # TreeView: Path, Type, Confidence, Est. Size, Evidence
-        self.leftover_store = Gtk.ListStore(str, str, str, str, str)
-        self.leftover_view = Gtk.TreeView(model=self.leftover_store)
-
-        for idx, title in enumerate(["Residual Path", "Type", "Confidence", "Est. Size", "Evidence"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            col.set_sort_column_id(idx)
-            self.leftover_view.append_column(col)
+        self.leftover_view = Gtk.ColumnView.new(self.leftover_selection)
+        self.leftover_view.set_show_column_separators(False)
+        self.leftover_view.set_show_row_separators(True)
+        self.leftover_view.append_column(
+            _make_text_column("Residual Path", "path", expand=True, monospace=True)
+        )
+        self.leftover_view.append_column(_make_text_column("Type", "candidate_type"))
+        self.leftover_view.append_column(_make_text_column("Confidence", "confidence"))
+        self.leftover_view.append_column(_make_text_column("Est. Size", "size_label"))
+        self.leftover_view.append_column(_make_text_column("Evidence", "evidence", expand=True))
 
         scroller = Gtk.ScrolledWindow()
-        scroller.add(self.leftover_view)
-        box.pack_start(scroller, True, True, 0)
+        scroller.set_vexpand(True)
+        scroller.add_css_class("card")
+        scroller.set_child(self.leftover_view)
+        box.append(scroller)
 
-        self.notebook.append_page(box, self._create_tab_label("Leftovers & Cleanup", "user-trash-symbolic"))
+        self.view_stack.add_named(box, "leftovers")
 
-    def on_scan_leftovers_clicked(self):
+    def reload_leftovers_from_db(self) -> None:
+        self.leftover_store.remove_all()
+        rows = self.repo.get_cleanup_candidates()
+        verified_count = 0
+        for row in rows:
+            conf = str(row.get("confidence", "")).upper()
+            if conf == "VERIFIED":
+                verified_count += 1
+            size_b = int(row.get("estimated_size", 0) or 0)
+            self.leftover_store.append(
+                LeftoverItem(
+                    path=str(row["path"]),
+                    candidate_type=str(row.get("candidate_type", "")),
+                    confidence=conf,
+                    estimated_size_bytes=size_b,
+                    size_label=format_bytes(size_b),
+                    evidence=str(row.get("evidence", "")),
+                )
+            )
+        self._update_badge("leftovers", verified_count)
+
+    def on_scan_leftovers_clicked(self) -> None:
         scanner = LeftoverScanner(self.repo, adapters=self.orchestrator.adapters)
 
         def task():
@@ -1117,69 +1410,51 @@ class MainWindow(Gtk.Window):
             if error:
                 show_error_dialog(self, "Leftover Scan Error", str(error))
             else:
-                self.leftover_store.clear()
-                for c in cands:
-                    self.leftover_store.append([
-                        str(c.path),
-                        c.candidate_type,
-                        c.confidence.value.upper(),
-                        format_bytes(c.estimated_size_bytes),
-                        c.evidence,
-                    ])
-                self.reload_home_data()
-                show_info_dialog(self, "Leftover Scan", f"Discovered {len(cands)} residual candidates.")
+                self.reload_leftovers_from_db()
+                self._refresh_home_async()
+                self.toast(f"Discovered {len(cands or [])} residual candidate(s).")
 
         self.run_in_background(task, done)
 
-    def on_clean_leftovers_clicked(self):
+    def on_clean_leftovers_clicked(self) -> None:
         cands = self.repo.get_cleanup_candidates(confidence="verified")
         if not cands:
-            show_info_dialog(self, "No Leftovers", "No verified leftovers pending deletion.")
+            self.toast("No verified leftovers pending deletion.")
             return
 
-        msg = f"Permanently delete {len(cands)} verified leftover items?"
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text="Confirm Leftover Deletion",
-        )
-        dlg.format_secondary_text(msg)
-        res = dlg.run()
-        dlg.destroy()
-        if res != Gtk.ResponseType.OK:
-            return
+        def execute_cleanup() -> None:
+            def task():
+                deleted, errors = remove_cleanup_candidates(cands, self.repo)
+                return deleted, len(errors)
 
-        def task():
-            from ulum.utils.fs import remove_cleanup_candidates
-            deleted, errors = remove_cleanup_candidates(cands, self.repo)
-            remaining = self.repo.get_cleanup_candidates()
-            return deleted, len(errors), remaining
-
-        def done(result, error):
-            if error:
-                show_error_dialog(self, "Cleanup Failed", str(error))
-            else:
-                deleted, failed, remaining = result
-                self.leftover_store.clear()
-                for c in remaining:
-                    self.leftover_store.append([
-                        str(c["path"]),
-                        c["candidate_type"],
-                        str(c["confidence"]).upper(),
-                        format_bytes(c.get("estimated_size", 0)),
-                        c["evidence"],
-                    ])
-                self.reload_home_data()
+            def done(result, error):
+                if error:
+                    show_error_dialog(self, "Cleanup Failed", str(error))
+                    return
+                deleted, failed = result
+                self.reload_leftovers_from_db()
+                self._refresh_home_async()
                 if failed:
-                    show_error_dialog(self, "Cleanup Partially Completed", f"Removed {deleted} item(s), but {failed} failed to delete.")
+                    show_error_dialog(
+                        self,
+                        "Cleanup Partially Completed",
+                        f"Removed {deleted} item(s), but {failed} failed to delete.",
+                    )
                 else:
-                    show_info_dialog(self, "Cleanup Complete", f"Successfully removed {deleted} residual item(s).")
+                    self.toast(f"Removed {deleted} verified residual item(s).")
 
-        self.run_in_background(task, done)
+            self.run_in_background(task, done)
 
-    def on_clean_kernels_clicked(self):
+        show_confirm_dialog(
+            self,
+            "Confirm Leftover Deletion",
+            f"Permanently delete {len(cands)} verified leftover item(s)?",
+            confirm_label="Delete Leftovers",
+            destructive=True,
+            on_confirm=execute_cleanup,
+        )
+
+    def on_clean_kernels_clicked(self) -> None:
         def plan_task():
             return KernelCleaner.plan_cleanup()
 
@@ -1191,381 +1466,456 @@ class MainWindow(Gtk.Window):
 
         self.run_in_background(plan_task, on_plan_ready)
 
-    def _confirm_and_clean_kernels(self, plan):
+    def _confirm_and_clean_kernels(self, plan: Dict[str, Any]) -> None:
         if not plan.get("is_safe", True) and plan.get("safety_error"):
             show_error_dialog(self, "Kernel Cleanup Blocked", plan["safety_error"])
             return
 
         pkgs = plan.get("packages_to_remove", [])
         if not pkgs:
-            show_info_dialog(self, "No Old Kernels", "System is clean. No obsolete kernels found to remove.")
+            self.toast("No obsolete kernels found to remove.")
             return
 
         space = format_bytes(plan.get("estimated_freed_bytes", 0))
         dkms_notes = ""
         if plan.get("dkms_warnings"):
-            dkms_notes = "\n\nDKMS Warnings:\n" + "\n".join(f"• {w}" for w in plan["dkms_warnings"])
+            dkms_notes = "\n\nDKMS Warnings:\n" + "\n".join(
+                f"• {w}" for w in plan["dkms_warnings"]
+            )
         msg = (
             f"Purge {len(pkgs)} obsolete kernel package(s) freeing ~{space}?\n\n"
             f"Active kernel ({plan.get('running_kernel', 'unknown')}) is strictly protected."
             f"{dkms_notes}"
         )
 
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text="Confirm Kernel Cleanup",
+        def execute_purge() -> None:
+            def task(on_line, cancel_event):
+                return KernelCleaner.execute_cleanup(
+                    plan, dry_run=False, on_line=on_line, cancel_event=cancel_event
+                )
+
+            def done(exec_res, error):
+                self._refresh_home_async()
+                self.reload_history_data()
+                if error or (exec_res and not exec_res.success):
+                    err = error or (
+                        exec_res.error_summary if exec_res else "Kernel cleanup failed"
+                    )
+                    show_error_dialog(
+                        self,
+                        "Kernel Cleanup Failed",
+                        f"{err}\n\nDo NOT reboot until fixed: run 'sudo apt --fix-broken install'",
+                    )
+                else:
+                    self.toast(f"Purged {len(pkgs)} obsolete kernel package(s) (~{space}).")
+
+            self.run_operation_stream(
+                f"Purging {len(pkgs)} Obsolete Kernel Packages", task, done
+            )
+
+        show_confirm_dialog(
+            self,
+            "Confirm Kernel Cleanup",
+            msg,
+            confirm_label="Purge Kernels",
+            destructive=True,
+            on_confirm=execute_purge,
         )
-        dlg.format_secondary_text(msg)
-        res = dlg.run()
-        dlg.destroy()
-        if res != Gtk.ResponseType.OK:
-            return
-
-        def task(on_line, cancel_event):
-            return KernelCleaner.execute_cleanup(plan, dry_run=False, on_line=on_line, cancel_event=cancel_event)
-
-        def done(exec_res, error):
-            if error or (exec_res and not exec_res.success):
-                err = error or (exec_res.error_summary if exec_res else "Kernel cleanup failed")
-                show_error_dialog(self, "Kernel Cleanup Failed", f"{err}\n\nDo NOT reboot until fixed: run 'sudo apt --fix-broken install'")
-            else:
-                self.reload_home_data()
-                show_info_dialog(self, "Kernel Cleanup Complete", f"Purged {len(pkgs)} packages freeing ~{space}.")
-
-        self.run_operation_stream(f"Purging {len(pkgs)} Obsolete Kernel Packages", task, done)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 4: DIAGNOSTICS (SYSTEM DOCTOR - PRD §12)
+    # VIEW 4: DIAGNOSTICS (SYSTEM DOCTOR)
     # ─────────────────────────────────────────────────────────────
-    def _build_doctor_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
+    def _build_doctor_view(self) -> None:
+        page = Adw.PreferencesPage()
 
-        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_run_doctor = Gtk.Button(label="Run Health Diagnostics")
-        self.btn_run_doctor.connect("clicked", lambda b: self.reload_doctor_data())
-        tbar.pack_start(self.btn_run_doctor, False, False, 0)
+        actions_group = Adw.PreferencesGroup(title="Repair Actions")
+        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_run = _make_button("Run Diagnostics", "view-refresh-symbolic", suggested=True)
+        btn_run.connect("clicked", lambda _b: self.reload_doctor_data())
+        act_bar.append(btn_run)
 
-        self.btn_fix_404 = Gtk.Button(label="Fix 404 Repos")
-        self.btn_fix_404.connect("clicked", lambda b: self.on_fix_repos_clicked())
-        tbar.pack_start(self.btn_fix_404, False, False, 0)
+        btn_fix = _make_button("Fix 404 Repos", "tools-check-symbolic")
+        btn_fix.connect("clicked", lambda _b: self.on_fix_repos_clicked())
+        act_bar.append(btn_fix)
 
-        self.btn_repair_locks = Gtk.Button(label="Repair Stale Locks")
-        self.btn_repair_locks.connect("clicked", lambda b: self.on_repair_locks_clicked())
-        tbar.pack_start(self.btn_repair_locks, False, False, 0)
+        btn_restore = _make_button("Restore Repo Backups", "edit-undo-symbolic")
+        btn_restore.connect("clicked", lambda _b: self.on_restore_repos_clicked())
+        act_bar.append(btn_restore)
 
-        box.pack_start(tbar, False, False, 0)
+        btn_locks = _make_button("Repair Stale Locks", "system-lock-screen-symbolic")
+        btn_locks.connect("clicked", lambda _b: self.on_repair_locks_clicked())
+        act_bar.append(btn_locks)
+        actions_group.add(act_bar)
+        page.add(actions_group)
 
-        # TreeView: Status Icon, Check Title, Status, Details
-        self.doc_store = Gtk.ListStore(str, str, str, str)
-        self.doc_view = Gtk.TreeView(model=self.doc_store)
+        self.doctor_group = Adw.PreferencesGroup(title="8-Point System Health Checklist")
+        placeholder = Adw.ActionRow(
+            use_markup=False,
+            title="Click 'Run Diagnostics' to inspect system health",
+            subtitle="Checks distro, package managers, repos, /boot, SQLite v3, locks, freshness, and updates.",
+        )
+        self.doctor_group.add(placeholder)
+        self._doctor_rows.append(placeholder)
+        page.add(self.doctor_group)
 
-        for idx, title in enumerate(["Status", "Check Name", "Result", "Diagnostics Message"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            self.doc_view.append_column(col)
+        self.view_stack.add_named(page, "doctor")
 
-        scroller = Gtk.ScrolledWindow()
-        scroller.add(self.doc_view)
-        box.pack_start(scroller, True, True, 0)
-
-        self.notebook.append_page(box, self._create_tab_label("Diagnostics", "dialog-information-symbolic"))
-
-    def reload_doctor_data(self):
+    def reload_doctor_data(self) -> None:
         def task():
             return SystemDoctor.run_all_checks()
 
         def done(report, error):
             if error:
                 show_error_dialog(self, "Diagnostics Failed", str(error))
-            else:
-                self.doc_store.clear()
-                for i, c in enumerate(report.checks, 1):
-                    icon = "✓" if c.status == "ok" else ("!" if c.status == "warn" else "✗")
-                    self.doc_store.append([
-                        icon,
-                        f"{i}. {c.title}",
-                        c.status.upper(),
-                        c.message,
-                    ])
-                self.reload_home_data(doctor_rep=report)
+                return
+            for old in self._doctor_rows:
+                self.doctor_group.remove(old)
+            self._doctor_rows.clear()
+            for i, c in enumerate(report.checks, 1):
+                icon_name = (
+                    "emblem-ok-symbolic"
+                    if c.status == "ok"
+                    else ("dialog-warning-symbolic" if c.status == "warn" else "dialog-error-symbolic")
+                )
+                row = Adw.ActionRow(use_markup=False, title=f"{i}. {c.title}", subtitle=c.message)
+                row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
+                status_lbl = Gtk.Label(label=c.status.upper())
+                status_lbl.add_css_class("caption")
+                status_lbl.add_css_class("dim-label")
+                row.add_suffix(status_lbl)
+                self.doctor_group.add(row)
+                self._doctor_rows.append(row)
+            self.reload_home_data(doctor_rep=report)
+            self.toast("System diagnostics completed.")
 
         self.run_in_background(task, done)
 
-    def on_fix_repos_clicked(self):
+    def on_fix_repos_clicked(self) -> None:
         def task():
             return AptRepoDoctor.fix_all_broken(dry_run=False)
 
         def done(res, error):
             if error:
                 show_error_dialog(self, "Fix Repos Failed", str(error))
-            else:
-                cnt = res.get("disabled_count", 0)
-                msg = f"Disabled {cnt} broken repository source(s)." if cnt else "All APT repositories are healthy."
-                show_info_dialog(self, "AptRepoDoctor", msg)
-                self.reload_doctor_data()
+                return
+            cnt = res.get("disabled_count", 0)
+            msg = (
+                f"Disabled {cnt} broken repository source(s)."
+                if cnt
+                else "All APT repositories are healthy."
+            )
+            self.toast(msg)
+            self.reload_doctor_data()
 
         self.run_in_background(task, done)
 
-    def on_restore_repos_clicked(self):
+    def on_restore_repos_clicked(self) -> None:
         def task():
             return AptRepoDoctor.restore_all_backups()
 
         def done(res, error):
             if error:
                 show_error_dialog(self, "Restore Failed", str(error))
-            else:
-                cnt = res.get("restored_count", 0)
-                msg = f"Restored {cnt} repository source file(s) from safety backups." if cnt else "No backups found to restore."
-                show_info_dialog(self, "Restore Repositories", msg)
-                self.reload_doctor_data()
+                return
+            cnt = res.get("restored_count", 0)
+            msg = (
+                f"Restored {cnt} repository source file(s) from backups."
+                if cnt
+                else "No repository backups found."
+            )
+            self.toast(msg)
+            self.reload_doctor_data()
 
         self.run_in_background(task, done)
 
-    def on_repair_locks_clicked(self):
+    def on_repair_locks_clicked(self) -> None:
         def task():
             return SystemDoctor.repair_stale_locks()
 
         def done(res, error):
             if error:
                 show_error_dialog(self, "Lock Repair Failed", str(error))
-            else:
-                rem = len(res.get("removed_stale_locks", []))
-                show_info_dialog(self, "Lock & Package Repair", f"Removed {rem} stale locks. Interrupted package states repaired.")
-                self.reload_doctor_data()
+                return
+            rem = len(res.get("removed_stale_locks", []))
+            self.toast(f"Removed {rem} stale lock(s) and checked dpkg state.")
+            self.reload_doctor_data()
 
         self.run_in_background(task, done)
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 5: HISTORY
+    # VIEW 5: HISTORY
     # ─────────────────────────────────────────────────────────────
-    def _build_history_tab(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
+    def _build_history_view(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
 
-        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_hist_all = Gtk.RadioButton.new_with_label(None, "All Operations")
-        self.btn_hist_upd = Gtk.RadioButton.new_with_label_from_widget(self.btn_hist_all, "Updates Only")
-        self.btn_hist_rem = Gtk.RadioButton.new_with_label_from_widget(self.btn_hist_all, "Removals Only")
-        self.btn_hist_all.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
-        self.btn_hist_upd.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
-        self.btn_hist_rem.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
+        linked = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        linked.add_css_class("linked")
+        linked.set_halign(Gtk.Align.START)
 
-        tbar.pack_start(self.btn_hist_all, False, False, 0)
-        tbar.pack_start(self.btn_hist_upd, False, False, 0)
-        tbar.pack_start(self.btn_hist_rem, False, False, 0)
-        box.pack_start(tbar, False, False, 0)
+        self.btn_hist_all = Gtk.ToggleButton(label="All Operations")
+        self.btn_hist_all.set_active(True)
+        self.btn_hist_upd = Gtk.ToggleButton(label="Updates Only")
+        self.btn_hist_upd.set_group(self.btn_hist_all)
+        self.btn_hist_rem = Gtk.ToggleButton(label="Removals Only")
+        self.btn_hist_rem.set_group(self.btn_hist_all)
 
-        # TreeView: ID, Type/Source, Target, Status, Date
-        self.hist_store = Gtk.ListStore(str, str, str, str, str)
-        self.hist_view = Gtk.TreeView(model=self.hist_store)
+        for btn in (self.btn_hist_all, self.btn_hist_upd, self.btn_hist_rem):
+            btn.connect("toggled", lambda b: b.get_active() and self.reload_history_data())
+            linked.append(btn)
+        box.append(linked)
 
-        for idx, title in enumerate(["ID", "Operation / Source", "Target / Package", "Status", "Date"]):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=idx)
-            self.hist_view.append_column(col)
+        self.hist_store = Gio.ListStore.new(HistoryItem)
+        self.hist_selection = Gtk.SingleSelection.new(self.hist_store)
+        self.hist_view = Gtk.ColumnView.new(self.hist_selection)
+        self.hist_view.set_show_column_separators(False)
+        self.hist_view.set_show_row_separators(True)
+        self.hist_view.append_column(_make_text_column("ID", "row_id"))
+        self.hist_view.append_column(_make_text_column("Operation / Source", "kind"))
+        self.hist_view.append_column(
+            _make_text_column("Target / Package", "target", expand=True, monospace=True)
+        )
+        self.hist_view.append_column(_make_text_column("Status", "status"))
+        self.hist_view.append_column(_make_text_column("Date", "date", monospace=True))
 
         scroller = Gtk.ScrolledWindow()
-        scroller.add(self.hist_view)
-        box.pack_start(scroller, True, True, 0)
+        scroller.set_vexpand(True)
+        scroller.add_css_class("card")
+        scroller.set_child(self.hist_view)
+        box.append(scroller)
 
-        self.notebook.append_page(box, self._create_tab_label("History", "document-open-recent-symbolic"))
-        self.reload_history_data()
+        self.view_stack.add_named(box, "history")
 
-    def reload_history_data(self):
-        self.hist_store.clear()
+    def reload_history_data(self) -> None:
+        self.hist_store.remove_all()
         if self.btn_hist_all.get_active():
-            hist = self.repo.get_operation_history(limit=50)
-            for row in hist:
-                self.hist_store.append([
-                    str(row["id"]),
-                    row.get("operation_type", "op").upper(),
-                    row.get("target_id") or "-",
-                    row.get("status", "unknown"),
-                    str(row.get("started_at", ""))[:19],
-                ])
+            for row in self.repo.get_operation_history(limit=50):
+                self.hist_store.append(
+                    HistoryItem(
+                        row_id=str(row["id"]),
+                        kind=str(row.get("operation_type", "op")).upper(),
+                        target=str(row.get("target_id") or "-"),
+                        status=str(row.get("status", "unknown")),
+                        date=str(row.get("started_at", ""))[:19],
+                    )
+                )
         elif self.btn_hist_upd.get_active():
-            hist = self.repo.get_update_history(limit=50)
-            for row in hist:
-                self.hist_store.append([
-                    str(row["id"]),
-                    row["source"],
-                    row["package_id"],
-                    row["status"],
-                    str(row["started_at"])[:19],
-                ])
+            for row in self.repo.get_update_history(limit=50):
+                self.hist_store.append(
+                    HistoryItem(
+                        row_id=str(row["id"]),
+                        kind=str(row["source"]),
+                        target=str(row["package_id"]),
+                        status=str(row["status"]),
+                        date=str(row["started_at"])[:19],
+                    )
+                )
         else:
-            hist = self.repo.get_removal_history(limit=50)
-            for row in hist:
-                self.hist_store.append([
-                    str(row["id"]),
-                    row["source"],
-                    row["package_id"],
-                    row["status"],
-                    str(row["started_at"])[:19],
-                ])
+            for row in self.repo.get_removal_history(limit=50):
+                self.hist_store.append(
+                    HistoryItem(
+                        row_id=str(row["id"]),
+                        kind=str(row["source"]),
+                        target=str(row["package_id"]),
+                        status=str(row["status"]),
+                        date=str(row["started_at"])[:19],
+                    )
+                )
 
     # ─────────────────────────────────────────────────────────────
-    # TAB 6: SETTINGS & ABOUT
+    # VIEW 6: SETTINGS & ABOUT (Adw.PreferencesPage)
     # ─────────────────────────────────────────────────────────────
-    def _build_settings_tab(self):
-        scroller = Gtk.ScrolledWindow()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        box.set_border_width(18)
+    def _build_settings_view(self) -> None:
+        page = Adw.PreferencesPage()
 
-        # Self-Updater Card (PRD §5.5)
-        self_card = Gtk.Frame(label="ULUM Application Updates (SelfUpdater)")
-        s_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        s_box.set_border_width(12)
+        # Package Sources Group (persisted via save_config)
+        sources_group = Adw.PreferencesGroup(
+            title="Package Sources",
+            description="Choose which package managers are included in scans and updates.",
+        )
+        enabled = set(self.config.enabled_adapters)
+        self._adapter_switches: Dict[str, Adw.SwitchRow] = {}
+        for key in ("apt", "flatpak", "snap", "appimage"):
+            row = Adw.SwitchRow(
+                use_markup=False,
+                title=key.upper() if key != "appimage" else "AppImage",
+                subtitle=ADAPTER_DESCRIPTIONS[key],
+            )
+            row.set_active(key in enabled)
+            row.connect("notify::active", self._on_adapter_toggled, key)
+            sources_group.add(row)
+            self._adapter_switches[key] = row
+        self._suppress_adapter_saves = False
+        page.add(sources_group)
 
-        self.lbl_self_status = Gtk.Label()
-        self.lbl_self_status.set_markup(f"<b>Current Version:</b> v{__version__}\n<small>Cryptographic SHA256 verification enabled</small>")
-        self.lbl_self_status.set_xalign(0)
-        s_box.pack_start(self.lbl_self_status, False, False, 0)
+        # Self-Updater Group
+        self_group = Adw.PreferencesGroup(
+            title="ULUM Application Updates",
+            description="GitHub-host-pinned SHA256 verification with automatic dpkg-repack rollback archives.",
+        )
+        self.self_status_row = Adw.ActionRow(
+            use_markup=False,
+            title=f"Current Version: v{__version__}",
+            subtitle="Cryptographic SHA256 verification enabled",
+        )
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_valign(Gtk.Align.CENTER)
 
-        s_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_check_self = self._make_button("Check GitHub Releases", "view-refresh-symbolic")
-        self.btn_check_self.connect("clicked", lambda b: self.on_check_self_clicked())
-        s_btn_box.pack_start(self.btn_check_self, False, False, 0)
+        self.btn_check_self = _make_button("Check Releases", "view-refresh-symbolic")
+        self.btn_check_self.connect("clicked", lambda _b: self.on_check_self_clicked())
+        btn_box.append(self.btn_check_self)
 
         self.btn_upgrade_self = Gtk.Button()
         upg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        upg_icon = Gtk.Image.new_from_icon_name("software-update-available-symbolic", Gtk.IconSize.BUTTON)
+        upg_box.append(Gtk.Image.new_from_icon_name("software-update-available-symbolic"))
         self.lbl_upgrade_btn = Gtk.Label(label="Upgrade Application")
-        upg_box.pack_start(upg_icon, False, False, 0)
-        upg_box.pack_start(self.lbl_upgrade_btn, False, False, 0)
-        self.btn_upgrade_self.add(upg_box)
-        self.btn_upgrade_self.get_style_context().add_class("suggested-action")
+        upg_box.append(self.lbl_upgrade_btn)
+        self.btn_upgrade_self.set_child(upg_box)
+        self.btn_upgrade_self.add_css_class("suggested-action")
         self.btn_upgrade_self.set_sensitive(False)
-        self.btn_upgrade_self.connect("clicked", lambda b: self.on_upgrade_self_clicked())
-        s_btn_box.pack_start(self.btn_upgrade_self, False, False, 0)
+        self.btn_upgrade_self.connect("clicked", lambda _b: self.on_upgrade_self_clicked())
+        btn_box.append(self.btn_upgrade_self)
+        self.self_status_row.add_suffix(btn_box)
+        self_group.add(self.self_status_row)
 
-        self.btn_rollback = self._make_button("Restore Previous Rollback", "edit-undo-symbolic")
-        self.btn_rollback.connect("clicked", lambda b: self.on_rollback_clicked())
-        s_btn_box.pack_start(self.btn_rollback, False, False, 0)
-
-        s_box.pack_start(s_btn_box, False, False, 0)
-        self_card.add(s_box)
-        box.pack_start(self_card, False, False, 0)
-
-        # Configuration & Info Frame
-        cfg_card = Gtk.Frame(label="Database & Environment Configuration")
-        c_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        c_box.set_border_width(12)
-
-        db_path = get_db_path()
-        info = get_system_info()
-        cfg_lbl = Gtk.Label()
-        cfg_lbl.set_markup(
-            f"<b>Database Storage:</b> <tt>{GLib.markup_escape_text(str(db_path))}</tt>\n"
-            f"<b>Platform Base:</b> {GLib.markup_escape_text(info.distro_name)} {GLib.markup_escape_text(info.distro_version)}\n"
-            f"<b>Architecture:</b> {GLib.markup_escape_text(info.arch)} ({GLib.markup_escape_text(platform.machine())})\n"
-            f"<b>Kernel:</b> {GLib.markup_escape_text(info.kernel)}\n"
-            f"<b>Schema Version:</b> v3 (Scope-Aware Updates Active)"
+        rollback_row = Adw.ActionRow(
+            title="Rollback Archive",
+            subtitle="Restore a previous ULUM .deb created automatically before upgrades.",
         )
-        cfg_lbl.set_xalign(0)
-        c_box.pack_start(cfg_lbl, False, False, 0)
-        cfg_card.add(c_box)
-        box.pack_start(cfg_card, False, False, 0)
+        self.btn_rollback = _make_button("Restore Previous Rollback", "edit-undo-symbolic")
+        self.btn_rollback.set_valign(Gtk.Align.CENTER)
+        self.btn_rollback.connect("clicked", lambda _b: self.on_rollback_clicked())
+        rollback_row.add_suffix(self.btn_rollback)
+        self_group.add(rollback_row)
+        page.add(self_group)
 
-        scroller.add(box)
-        self.notebook.append_page(scroller, self._create_tab_label("Settings", "emblem-system-symbolic"))
+        # Environment & Security Group
+        env_group = Adw.PreferencesGroup(title="Environment &amp; Security")
+        info = get_system_info()
+        for title, value in (
+            ("Privilege Model", "Unprivileged GUI + pkexec /usr/bin/ulum-helper"),
+            ("Database Storage", str(get_db_path())),
+            ("Schema Version", "v3 (Scope-Aware Updates Active)"),
+            ("Platform Base", f"{info.distro_name} {info.distro_version}"),
+            ("Architecture", f"{info.arch} ({platform.machine()})"),
+            ("Kernel", info.kernel),
+        ):
+            row = Adw.ActionRow(use_markup=False, title=title, subtitle=value)
+            env_group.add(row)
+        page.add(env_group)
 
-    def on_check_self_clicked(self):
+        self.view_stack.add_named(page, "settings")
+
+    def _on_adapter_toggled(self, switch_row: Adw.SwitchRow, _param: Any, key: str) -> None:
+        if self._suppress_adapter_saves:
+            return
+        active_adapters = [k for k, sw in self._adapter_switches.items() if sw.get_active()]
+        self.config.enabled_adapters = active_adapters
+        try:
+            save_config(self.config)
+            self.toast(f"{key} {'enabled' if switch_row.get_active() else 'disabled'}.")
+        except Exception as e:
+            show_error_dialog(self, "Config Save Error", str(e))
+
+    def on_check_self_clicked(self) -> None:
         def task():
             return SelfUpdater.check_latest_release(current_version=__version__, timeout=5)
 
         def done(rel, error):
             if error:
                 show_error_dialog(self, "Update Check Failed", str(error))
-            elif not rel or not rel.get("success"):
-                show_error_dialog(self, "Update Check Failed", (rel or {}).get("error", "Unable to check GitHub releases."))
+                return
+            if not rel or not rel.get("success"):
+                show_error_dialog(
+                    self,
+                    "Update Check Failed",
+                    (rel or {}).get("error", "Unable to check GitHub releases."),
+                )
+                return
+            if rel.get("update_available"):
+                self.latest_release_info = rel
+                latest_ver = str(rel["latest_version"])
+                notes = str(rel.get("release_notes", "N/A"))[:220]
+                self.lbl_upgrade_btn.set_text(f"Upgrade to v{latest_ver}")
+                self.btn_upgrade_self.set_sensitive(True)
+                self.self_status_row.set_title(
+                    f"Current: v{__version__} · Available: v{latest_ver}"
+                )
+                self.self_status_row.set_subtitle(notes)
+                show_confirm_dialog(
+                    self,
+                    "Update Available!",
+                    f"A newer release v{latest_ver} is available on GitHub.\n\nUpgrade now?",
+                    confirm_label=f"Upgrade to v{latest_ver}",
+                    suggested=True,
+                    on_confirm=self.on_upgrade_self_clicked,
+                )
             else:
-                if rel.get("update_available"):
-                    self.latest_release_info = rel
-                    self.lbl_upgrade_btn.set_text(f"Upgrade to v{rel['latest_version']}")
-                    self.btn_upgrade_self.set_sensitive(True)
-                    escaped_notes = GLib.markup_escape_text(str(rel.get("release_notes", "N/A")))
-                    escaped_ver = GLib.markup_escape_text(str(rel["latest_version"]))
-                    self.lbl_self_status.set_markup(
-                        f"<b>Current Version:</b> v{__version__}  |  <b>New Version:</b> <span color='green'>v{escaped_ver}</span>\n"
-                        f"<small>Release notes: {escaped_notes}</small>"
-                    )
-                    dlg = Gtk.MessageDialog(
-                        transient_for=self,
-                        flags=0,
-                        message_type=Gtk.MessageType.QUESTION,
-                        buttons=Gtk.ButtonsType.OK_CANCEL,
-                        text="Update Available!",
-                    )
-                    dlg.format_secondary_text(
-                        f"A newer release v{rel['latest_version']} is available on GitHub.\n\n"
-                        f"Do you want to upgrade now?"
-                    )
-                    res = dlg.run()
-                    dlg.destroy()
-                    if res == Gtk.ResponseType.OK:
-                        self.on_upgrade_self_clicked()
-                else:
-                    self.btn_upgrade_self.set_sensitive(False)
-                    self.lbl_upgrade_btn.set_text("Up to Date")
-                    show_info_dialog(self, "Up to Date", f"ULUM is currently running the latest version (v{__version__}).")
+                self.btn_upgrade_self.set_sensitive(False)
+                self.lbl_upgrade_btn.set_text("Up to Date")
+                self.toast(f"ULUM v{__version__} is up to date.")
 
         self.run_in_background(task, done)
 
-    def on_upgrade_self_clicked(self):
-        rel = getattr(self, "latest_release_info", None)
+    def on_upgrade_self_clicked(self) -> None:
+        rel = self.latest_release_info
         if not rel or not rel.get("download_url"):
-            show_error_dialog(self, "No Package Available", "Please click 'Check GitHub Releases' first to discover the download package.")
-            return
-
-        ver = rel.get("latest_version", "latest")
-        sha = rel.get("sha256", "N/A")
-        msg = f"Download and install ULUM v{ver}?\n\nCryptographic SHA256: {sha}\n\nThis will safely reinstall the latest package."
-
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text=f"Confirm Upgrade to v{ver}",
-        )
-        dlg.format_secondary_text(msg)
-        res = dlg.run()
-        dlg.destroy()
-        if res != Gtk.ResponseType.OK:
-            return
-
-        def task(on_line, cancel_event):
-            return SelfUpdater.apply_update(
-                download_url=rel["download_url"],
-                expected_sha256=rel.get("sha256"),
-                require_sha256=True,
-                on_line=on_line,
-                cancel_event=cancel_event,
+            show_error_dialog(
+                self,
+                "No Package Available",
+                "Click 'Check Releases' first to discover the download package.",
             )
+            return
 
-        def done(exec_res, error):
-            if error or (exec_res and not exec_res.success):
-                err = error or (exec_res.error_summary if exec_res else "Self-update failed")
-                show_error_dialog(self, "Upgrade Failed", str(err))
-            else:
-                escaped_ver = GLib.markup_escape_text(str(ver))
-                self.lbl_self_status.set_markup(
-                    f"<b>Current Version:</b> v{escaped_ver} <span color='green'>(Upgraded)</span>\n"
-                    f"<small>Please restart ULUM to run the upgraded executable.</small>"
+        ver = str(rel.get("latest_version", "latest"))
+        sha = str(rel.get("sha256", "N/A"))
+        msg = (
+            f"Download and install ULUM v{ver}?\n\n"
+            f"Cryptographic SHA256: {sha}\n\n"
+            f"The currently installed package will be archived via dpkg-repack first."
+        )
+
+        def execute_upgrade() -> None:
+            def task(on_line, cancel_event):
+                return SelfUpdater.apply_update(
+                    download_url=rel["download_url"],
+                    expected_sha256=rel.get("sha256"),
+                    require_sha256=True,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
                 )
-                self.btn_upgrade_self.set_sensitive(False)
-                show_info_dialog(
-                    self,
-                    "Upgrade Complete",
-                    f"Successfully upgraded ULUM to v{ver}!\n\nPlease restart the application to use the new version.",
-                )
 
-        self.run_operation_stream(f"Upgrading ULUM to v{ver}", task, done)
+            def done(exec_res, error):
+                if error or (exec_res and not exec_res.success):
+                    err = error or (exec_res.error_summary if exec_res else "Self-update failed")
+                    show_error_dialog(self, "Upgrade Failed", str(err))
+                else:
+                    self.self_status_row.set_title(f"Upgraded to v{ver}")
+                    self.self_status_row.set_subtitle(
+                        "Restart ULUM to run the upgraded application."
+                    )
+                    self.btn_upgrade_self.set_sensitive(False)
+                    show_info_dialog(
+                        self,
+                        "Upgrade Complete",
+                        f"Successfully upgraded ULUM to v{ver}!\n\nPlease restart the application.",
+                    )
 
-    def on_rollback_clicked(self):
+            self.run_operation_stream(f"Upgrading ULUM to v{ver}", task, done)
+
+        show_confirm_dialog(
+            self,
+            f"Confirm Upgrade to v{ver}",
+            msg,
+            confirm_label="Upgrade Now",
+            suggested=True,
+            on_confirm=execute_upgrade,
+        )
+
+    def on_rollback_clicked(self) -> None:
         artifacts = SelfUpdater.list_rollback_packages()
         if not artifacts:
             show_info_dialog(
@@ -1577,82 +1927,54 @@ class MainWindow(Gtk.Window):
             return
 
         latest_artifact = artifacts[0]
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.QUESTION,
-            buttons=Gtk.ButtonsType.OK_CANCEL,
-            text="Confirm Rollback",
-        )
-        dlg.format_secondary_text(
-            f"Roll back ULUM using the archived package:\n{latest_artifact.name}?"
-        )
-        res = dlg.run()
-        dlg.destroy()
-        if res != Gtk.ResponseType.OK:
-            return
 
-        def task(on_line, cancel_event):
-            return SelfUpdater.rollback_to_package(
-                latest_artifact,
-                on_line=on_line,
-                cancel_event=cancel_event,
-            )
-
-        def done(exec_res, error):
-            if error or (exec_res and not exec_res.success):
-                err = error or (exec_res.error_summary if exec_res else "Rollback failed")
-                show_error_dialog(self, "Rollback Failed", str(err))
-            else:
-                show_info_dialog(
-                    self,
-                    "Rollback Complete",
-                    f"Successfully restored {latest_artifact.name}.\n\nPlease restart ULUM to run the restored version.",
+        def execute_rollback() -> None:
+            def task(on_line, cancel_event):
+                return SelfUpdater.rollback_to_package(
+                    latest_artifact,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
                 )
 
-        self.run_operation_stream(f"Rolling Back to {latest_artifact.name}", task, done)
+            def done(exec_res, error):
+                if error or (exec_res and not exec_res.success):
+                    err = error or (exec_res.error_summary if exec_res else "Rollback failed")
+                    show_error_dialog(self, "Rollback Failed", str(err))
+                else:
+                    show_info_dialog(
+                        self,
+                        "Rollback Complete",
+                        f"Successfully restored {latest_artifact.name}.\n\nPlease restart ULUM.",
+                    )
+
+            self.run_operation_stream(
+                f"Rolling Back to {latest_artifact.name}", task, done
+            )
+
+        show_confirm_dialog(
+            self,
+            "Confirm Rollback",
+            f"Roll back ULUM using the archived package:\n{latest_artifact.name}?",
+            confirm_label="Restore Rollback",
+            destructive=True,
+            on_confirm=execute_rollback,
+        )
 
 
-class WebDashboardWindow(Gtk.Window):
-    """Legacy WebKit2 dashboard window preserved for API and server compatibility."""
-    def __init__(self, port: int, server):
-        super().__init__(title="Universal Linux Update Manager (ULUM)")
-        self.server = server
-        self.set_default_size(1120, 700)
-        self.set_position(Gtk.WindowPosition.CENTER)
+class UlumApplication(Adw.Application):
+    """Libadwaita application lifecycle wrapper."""
 
-        gi.require_version("WebKit2", "4.1")
-        from gi.repository import WebKit2
-        self.webview = WebKit2.WebView()
-        settings = self.webview.get_settings()
-        settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
-        self.webview.load_uri(f"http://127.0.0.1:{port}/")
-        self.add(self.webview)
-        self.connect("destroy", self._on_destroy)
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self._window: Optional[MainWindow] = None
 
-    def _on_destroy(self, widget):
-        if self.server:
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-        Gtk.main_quit()
+    def do_activate(self) -> None:
+        if self._window is None:
+            self._window = MainWindow(application=self)
+        self._window.present()
 
 
-def _setup_app_icon():
-    try:
-        icon_path = Path(__file__).resolve().parent.parent.parent.parent / "assets" / "ulum.svg"
-        if icon_path.exists():
-            Gtk.Window.set_default_icon_from_file(str(icon_path))
-        else:
-            Gtk.Window.set_default_icon_name("ulum")
-    except Exception:
-        try:
-            Gtk.Window.set_default_icon_name("ulum")
-        except Exception:
-            pass
-
-
-def run_gui():
-    """Launches the fast, native GTK desktop application directly without WebKit2."""
-    _setup_app_icon()
-    win = MainWindow()
-    win.show_all()
-    Gtk.main()
+def run_gui() -> None:
+    """Launches the native GTK4 + Libadwaita desktop application."""
+    app = UlumApplication()
+    app.run(None)

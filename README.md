@@ -5,12 +5,12 @@
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
-[![GUI](https://img.shields.io/badge/GUI-Native%20GTK%20Dashboard-purple.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
+[![GUI](https://img.shields.io/badge/GUI-GTK4%20%2B%20Libadwaita-purple.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![Built by](https://img.shields.io/badge/Built%20by-Abdurrahman-7c3aed.svg?style=flat-square&logo=github)](https://github.com/Akai-Abd)
 
 **An intelligent, multi-source package manager and safe uninstaller for Linux.**  
-Seamlessly orchestrate software updates and clean removals across **APT**, **Flatpak**, **Snap**, and **AppImage** from a unified CLI and modern glassmorphic desktop GUI.
+Seamlessly orchestrate software updates and clean removals across **APT**, **Flatpak**, **Snap**, and **AppImage** from a unified CLI and modern native **GTK4 + Libadwaita** desktop GUI.
 
 [Features](#-key-features) • [Quickstart](#-quickstart) • [CLI Reference](#-cli-reference) • [GUI Dashboard](#-desktop-gui) • [Safety Architecture](#-safety--residual-protection) • [Contributing](#-development)
 
@@ -34,7 +34,7 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 - **Scheduled Background Updates**: Native user-level systemd timer and desktop notifications (`ulum schedule --install`).
 - **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with dependency analysis and reverse-dependency protection.
 - **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, and `~/.cache` for orphaned folders and configuration files left behind after uninstalls, with built-in system directory protection.
-- **Native Desktop GUI**: Fast, responsive desktop dashboard built with native GTK widgets featuring 7 dedicated views, transparent Health Score breakdown (0-100), and instant startup without webview or browser engine overhead.
+- **Native GTK4 + Libadwaita Desktop GUI (Phase 3)**: Responsive `Adw.NavigationSplitView` shell with 7 sidebar views, `Adw.Breakpoint` mobile/narrow collapse, `Adw.PreferencesGroup`/`ActionRow`/`SwitchRow` cards, `Gtk.ColumnView` + `Gio.ListStore` package tables, async `Adw.AlertDialog` confirmations, `Adw.ToastOverlay` notifications, transparent Health Score breakdown (0-100), and zero WebKit2/HTTP server dependencies.
 - **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and hardened localhost API origin/`Host`/CSRF checks.
 - **Comprehensive 8-Point Health Diagnostics (`ulum doctor [--json]`)**: Full-system health audit inspecting OS distribution, package managers, repository health, `/boot` partition, SQLite schema integrity, stale lock resolution, inventory scan freshness, and release updates.
 - **Native Dependency Inspection**: Inspect package dependencies and installed reverse-dependencies before modifying the system.
@@ -68,7 +68,7 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 
 - Linux (Ubuntu 24.04+ or Linux Mint 22+)
 - Python 3.12 or newer
-- GTK3 (`gir1.2-gtk-3.0` for native desktop GUI)
+- GTK4 & Libadwaita (`gir1.2-gtk-4.0`, `gir1.2-adw-1` for native desktop GUI)
 
 ### 1. Installation
 
@@ -77,9 +77,9 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.5.0_all.deb
+sudo dpkg -i ulum_0.6.0_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.5.0_all.deb
+sudo dpkg -i dist/ulum_0.6.0_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -111,7 +111,7 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 ✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v3, 64.0 KB, Integrity: OK)
 ✓ 6. Package Manager Locks: No active or stale package manager locks detected
 ✓ 7. Inventory & Scan Freshness: Inventory scan completed 0.4 hours ago
-✓ 8. ULUM Version & Updates: v0.5.0 (Up to date)
+✓ 8. ULUM Version & Updates: v0.6.0 (Up to date)
 
 ✓ All diagnostic checks passed (System Healthy).
 ```
@@ -155,14 +155,15 @@ ulum gui
 ./run_gui.sh
 ```
 
-- **Home (Bento Dashboard)**: Modern theme-aware card interface featuring a Hero Health Score with native `Gtk.LevelBar` (0-100 with itemized deduction breakdowns), interactive urgency metric pills (`🛡️ Security`, `⚠️ Critical`, `✨ Feature`, `📦 Other`) providing 1-click filtered navigation to Updates, visual `/boot` partition storage gauge (`Gtk.ProgressBar`) with `< 100 MB` low-space warnings, repository health, and recent operations history.
-- **Live Updates Tab**: View pending updates across all sources with symbolic system icons, filter by urgency via dedicated dropdown or 1-click pills from Home, see total estimated download sizes (with amber warnings if > 1 GB), and update security-only, individually, or in bulk.
-- **Installed Software Tab**: Search, filter by source, inspect dependencies, trigger standard and complete uninstalls, and 1-click **Integrate AppImages** into your desktop menu.
-- **Leftovers & Cleanup Tab**: Browse residual directories with confidence ratings and 1-click **Clean Old Kernels** to free `/boot` space.
-- **Diagnostics Tab (System Doctor)**: Interactive live 8-point checklist view with 1-click **Fix 404 Repos**, **Restore Repo Backups**, and **Repair Stale Locks**.
-- **Operation History Tab**: Track past system operations (updates, removals, repo fixes, kernel cleans, integrations, self-updates), exit codes, and timestamps.
-- **Settings Tab**: View environment details, configure package managers, and use the **ULUM Application Updates** card to check GitHub releases, 1-click **Upgrade Application** directly in-app with cryptographic SHA256 verification, and manage rollback binaries.
-- **Visual Styling & Accessibility**: Zero external UI dependencies; applies lightweight CSS utilizing native system theme variables (`@theme_bg_color`, `@borders`) and FreeDesktop symbolic icons for instant startup and seamless dark/light desktop blending.
+- **Responsive Split-View Shell**: Built on `Adw.Application` + `Adw.ApplicationWindow` with `Adw.NavigationSplitView` (7 sidebar views with live update/leftover badges), automatic `Adw.Breakpoint` collapse (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay` feedback pills, and a collapsible bottom **Live Operation Drawer** (`Gtk.Revealer`).
+- **Home (Bento Dashboard)**: Hero Health Score (`Gtk.LevelBar` 0-100 with status chip and deduction breakdown), interactive urgency metric pills (`Security`, `Critical`, `Feature`, `Other`) that navigate directly to filtered Updates, `/boot` partition storage gauge (`Gtk.ProgressBar`) with `< 100 MB` low-space warnings, Quick Actions `Adw.PreferencesGroup`, repository health card, and recent operations list.
+- **Updates View**: `Gtk.ColumnView` backed by `Gio.ListStore` + `Gtk.CustomFilter` with dual **Source** and **Urgency** `Gtk.DropDown` filters, estimated download summaries, and non-blocking streaming updates (`Check Updates`, `Security Only`, `Update Selected`, `Update All`).
+- **Installed Software View**: Searchable, source-filtered `Gtk.ColumnView` with async `Adw.Dialog` dependency inspection, `Adw.AlertDialog` standard/complete removal confirmations, and 1-click **Integrate AppImages**.
+- **Leftovers & Cleanup View**: Residual candidates table with confidence badges and `Adw.AlertDialog`-confirmed **Clean Verified Leftovers** and **Clean Old Kernels**.
+- **Diagnostics View (System Doctor)**: Native `Adw.ActionRow` 8-point checklist with 1-click **Run Diagnostics**, **Fix 404 Repos**, **Restore Repo Backups**, and **Repair Stale Locks**.
+- **Operation History View**: Linked toggle filter bar (`All Operations`, `Updates Only`, `Removals Only`) over a `Gtk.ColumnView` audit table.
+- **Settings & About View**: `Adw.PreferencesPage` with live-persisted `Adw.SwitchRow` package source toggles (`config.toml`), **ULUM Application Updates** (GitHub release check, SHA256-verified in-app upgrade, and real `.deb` rollback restore), and environment/privilege summary.
+- **Clean Cutover**: Legacy GTK3 `WebDashboardWindow`, `gir1.2-webkit2-4.1`, and the unused local HTTP API server (`server.py` / `web/index.html`) have been removed.
 
 > [!NOTE]
 > When launched from the application launcher, `ulum gui`, or `ulum-gui`, ULUM runs unprivileged as your desktop user (full Wayland and desktop-theme compatibility). Privileged actions (APT, Snap, system Flatpak, kernel purges, self-update install/rollback) invoke PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary.
@@ -197,13 +198,12 @@ tests/unit/test_db.py .........
 tests/unit/test_doctor.py ............
 tests/unit/test_executor.py ............
 tests/unit/test_fs.py ....
-tests/unit/test_gui.py ..
+tests/unit/test_gui.py ...
 tests/unit/test_leftovers.py .....
 tests/unit/test_new_features.py ......................
 tests/unit/test_planner.py ...
 tests/unit/test_process_and_helper.py .....
 tests/unit/test_safety.py .....
-tests/unit/test_server.py .
 tests/unit/test_system_and_config.py ...
 
 ============================== 106 passed ==============================
@@ -219,4 +219,4 @@ Designed and built by **[Abdurrahman](https://github.com/Akai-Abd)**.
 
 ## 📄 License
 
-Distributed under the [MIT License](LICENSE). Built with Python, Typer, Rich, GTK3, and WebKit2.
+Distributed under the [MIT License](LICENSE). Built with Python, Typer, Rich, GTK4, and Libadwaita.

@@ -25,7 +25,7 @@ Section: admin
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Abdurrahman <levisdavid555@gmail.com>
-Depends: python3 (>= 3.12), python3-rich, python3-typer, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, policykit-1 | polkitd
+Depends: python3 (>= 3.12), python3-rich, python3-typer, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, policykit-1 | polkitd
 Description: Universal Linux Update Manager
  Unified update manager and safe removal orchestrator for APT, Flatpak, Snap, and AppImage.
 EOF
