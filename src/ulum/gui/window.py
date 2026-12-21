@@ -118,9 +118,14 @@ class MainWindow(Gtk.Window):
         # Apply CSS Provider for modern cards & widgets
         self._init_styles()
 
-        # Main Layout: Notebook with 7 Views (PRD §6.4)
+        # Main Layout: Notebook with 7 Views + collapsible Live Operation Drawer
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.notebook = Gtk.Notebook()
-        self.add(self.notebook)
+        root_box.pack_start(self.notebook, True, True, 0)
+        self._build_operation_drawer(root_box)
+        self.add(root_box)
+        self._active_cancel_event: Optional[threading.Event] = None
+        self._pulse_timer_id: Optional[int] = None
 
         self._build_home_tab()          # Tab 0: Home / Bento Dashboard
         self._build_updates_tab()       # Tab 1: Updates
@@ -130,12 +135,165 @@ class MainWindow(Gtk.Window):
         self._build_history_tab()       # Tab 5: History
         self._build_settings_tab()      # Tab 6: Settings & About
 
-        self.connect("destroy", Gtk.main_quit)
+        self._is_destroyed = False
+        self.connect("destroy", self._on_window_destroy)
 
-        # Initial population of views
-        self.reload_home_data()
+        # Initial population of views (render cached data immediately; run doctor async)
         self.reload_installed_data()
-        self.reload_updates_data()
+        self.reload_updates_data(run_home_diagnostics=False)
+        self._refresh_home_async()
+
+    def _build_operation_drawer(self, parent_box: Gtk.Box):
+        """Builds a non-blocking bottom drawer displaying live streaming progress, logs, and Cancel."""
+        self.op_revealer = Gtk.Revealer()
+        self.op_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.op_revealer.set_reveal_child(False)
+
+        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        drawer.set_border_width(10)
+        drawer.get_style_context().add_class("dashboard-card")
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.lbl_op_title = Gtk.Label()
+        self.lbl_op_title.set_markup("<b>Idle</b>")
+        self.lbl_op_title.set_xalign(0)
+        top_row.pack_start(self.lbl_op_title, True, True, 0)
+
+        self.btn_op_cancel = self._make_button("Cancel", "process-stop-symbolic", destructive=True)
+        self.btn_op_cancel.connect("clicked", lambda b: self._on_cancel_operation_clicked())
+        top_row.pack_start(self.btn_op_cancel, False, False, 0)
+
+        self.btn_op_close = self._make_button("Dismiss", "window-close-symbolic")
+        self.btn_op_close.connect("clicked", lambda b: self.op_revealer.set_reveal_child(False))
+        self.btn_op_close.set_sensitive(False)
+        top_row.pack_start(self.btn_op_close, False, False, 0)
+        drawer.pack_start(top_row, False, False, 0)
+
+        self.op_progress = Gtk.ProgressBar()
+        self.op_progress.set_show_text(True)
+        self.op_progress.set_text("Preparing...")
+        drawer.pack_start(self.op_progress, False, False, 0)
+
+        expander = Gtk.Expander(label="Live Output Log")
+        expander.set_expanded(False)
+        log_scroller = Gtk.ScrolledWindow()
+        log_scroller.set_min_content_height(130)
+        self.op_log_buffer = Gtk.TextBuffer()
+        log_view = Gtk.TextView(buffer=self.op_log_buffer)
+        log_view.set_editable(False)
+        log_view.set_monospace(True)
+        log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        log_scroller.add(log_view)
+        expander.add(log_scroller)
+        self.op_log_expander = expander
+        self.op_log_view = log_view
+        drawer.pack_start(expander, False, False, 0)
+
+        self.op_revealer.add(drawer)
+        parent_box.pack_start(self.op_revealer, False, False, 0)
+
+    def _on_cancel_operation_clicked(self):
+        if self._active_cancel_event is not None:
+            self._active_cancel_event.set()
+            self.btn_op_cancel.set_sensitive(False)
+            self.op_progress.set_text("Cancelling...")
+
+    def _append_op_log(self, line: str):
+        if getattr(self, "_is_destroyed", False):
+            return False
+        end_iter = self.op_log_buffer.get_end_iter()
+        self.op_log_buffer.insert(end_iter, line + "\n")
+        if hasattr(self, "op_log_view"):
+            self.op_log_view.scroll_to_iter(self.op_log_buffer.get_end_iter(), 0.0, False, 0.0, 1.0)
+        if line.strip():
+            short = line.strip()
+            self.op_progress.set_text(short[:90] + ("…" if len(short) > 90 else ""))
+        return False
+
+    def _pulse_op_bar(self):
+        if getattr(self, "_is_destroyed", False) or self._active_cancel_event is None:
+            self._pulse_timer_id = None
+            return False
+        self.op_progress.pulse()
+        return True
+
+    def run_operation_stream(self, title: str, task_func: Callable, on_complete: Optional[Callable] = None):
+        """Runs a long-running task with live log streaming and cancellation without locking tabs."""
+        if self._active_cancel_event is not None:
+            show_info_dialog(self, "Operation Running", "Another operation is already in progress. Wait or cancel it first.")
+            return
+
+        cancel_event = threading.Event()
+        self._active_cancel_event = cancel_event
+        self.op_log_buffer.set_text("")
+        self.lbl_op_title.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+        self.op_progress.set_text("Running...")
+        self.op_progress.set_fraction(0.0)
+        self.btn_op_cancel.set_sensitive(True)
+        self.btn_op_close.set_sensitive(False)
+        self.op_revealer.set_reveal_child(True)
+        self.spinner.start()
+
+        if self._pulse_timer_id is None:
+            self._pulse_timer_id = GLib.timeout_add(140, self._pulse_op_bar)
+
+        def on_line(line: str):
+            GLib.idle_add(self._append_op_log, line)
+
+        def finish(res, err):
+            self._active_cancel_event = None
+            if getattr(self, "_is_destroyed", False):
+                return False
+            self.spinner.stop()
+            self.btn_op_cancel.set_sensitive(False)
+            self.btn_op_close.set_sensitive(True)
+            if cancel_event.is_set():
+                self.op_progress.set_fraction(0.0)
+                self.op_progress.set_text("Cancelled")
+            elif err:
+                self.op_progress.set_fraction(0.0)
+                self.op_progress.set_text("Failed")
+            else:
+                self.op_progress.set_fraction(1.0)
+                self.op_progress.set_text("Finished")
+            if on_complete:
+                on_complete(res, err)
+            return False
+
+        def worker():
+            res = None
+            err = None
+            try:
+                res = task_func(on_line, cancel_event)
+            except Exception as e:
+                err = e
+            GLib.idle_add(finish, res, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_window_destroy(self, *args):
+        self._is_destroyed = True
+        if self._active_cancel_event is not None:
+            self._active_cancel_event.set()
+        Gtk.main_quit()
+
+    def _refresh_home_async(self):
+        """Runs local doctor checks off the GTK main thread without locking the window."""
+        def worker():
+            try:
+                rep = SystemDoctor.run_all_checks(check_online=False)
+            except Exception:
+                rep = None
+            GLib.idle_add(self._apply_home_report, rep)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_home_report(self, rep: Optional[DoctorReport]):
+        if getattr(self, "_is_destroyed", False):
+            return False
+        if rep is not None:
+            self.reload_home_data(doctor_rep=rep)
+        return False
 
     def _init_styles(self):
         """Applies a lightweight, theme-respecting CSS stylesheet for modern dashboard visuals."""
@@ -239,6 +397,8 @@ class MainWindow(Gtk.Window):
         self.set_sensitive(False)
 
         def finish_and_dispatch(res, err):
+            if getattr(self, "_is_destroyed", False):
+                return False
             self._task_finished()
             if on_complete:
                 on_complete(res, err)
@@ -572,7 +732,7 @@ class MainWindow(Gtk.Window):
             return True
         return model[tree_iter][2] == sel
 
-    def reload_updates_data(self):
+    def reload_updates_data(self, run_home_diagnostics: bool = True):
         self.upd_store.clear()
         updates = self.repo.get_updates()
         for u in updates:
@@ -585,7 +745,8 @@ class MainWindow(Gtk.Window):
             ])
         if hasattr(self, "upd_filter"):
             self.upd_filter.refilter()
-        self.reload_home_data()
+        if run_home_diagnostics:
+            self._refresh_home_async()
 
     def on_check_updates_clicked(self):
         def task():
@@ -603,11 +764,12 @@ class MainWindow(Gtk.Window):
         self.run_in_background(task, done)
 
     def _sync_after_update(self, results):
-        """Re-sync pending updates and installed versions after real package upgrades."""
-        if results and any(r[1].success for r in results):
+        """Re-sync pending updates and installed versions only for succeeded sources."""
+        succeeded_sources = [r[0] for r in (results or []) if r[1].success]
+        if succeeded_sources:
             try:
                 self.orchestrator.check_updates_detailed(refresh=False)
-                self.orchestrator.scan_all()
+                self.orchestrator.scan_all(sources=succeeded_sources)
             except Exception:
                 pass
         return results
@@ -623,9 +785,11 @@ class MainWindow(Gtk.Window):
             show_info_dialog(self, "No Security Updates", "No pending Security or Critical updates detected.")
             return
 
-        def task():
+        def task(on_line, cancel_event):
             return self._sync_after_update(
-                self.orchestrator.execute_updates(targets=sec_targets, dry_run=False)
+                self.orchestrator.execute_updates(
+                    targets=sec_targets, dry_run=False, on_line=on_line, cancel_event=cancel_event
+                )
             )
 
         def done(results, error):
@@ -645,7 +809,7 @@ class MainWindow(Gtk.Window):
                 self.reload_installed_data()
                 show_info_dialog(self, "Security Update Complete", f"Successfully processed {len(sec_targets)} security updates.")
 
-        self.run_in_background(task, done)
+        self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
     def on_update_selected_clicked(self):
         sel = self.upd_view.get_selection()
@@ -655,9 +819,11 @@ class MainWindow(Gtk.Window):
             return
         qualified_id = model[tree_iter][1]
 
-        def task():
+        def task(on_line, cancel_event):
             return self._sync_after_update(
-                self.orchestrator.execute_updates(targets=[qualified_id], dry_run=False)
+                self.orchestrator.execute_updates(
+                    targets=[qualified_id], dry_run=False, on_line=on_line, cancel_event=cancel_event
+                )
             )
 
         def done(results, error):
@@ -677,16 +843,16 @@ class MainWindow(Gtk.Window):
                 self.reload_installed_data()
                 show_info_dialog(self, "Update Complete", f"Successfully updated {qualified_id}.")
 
-        self.run_in_background(task, done)
+        self.run_operation_stream(f"Updating {qualified_id}", task, done)
 
     def on_update_all_clicked(self):
         if not len(self.upd_store):
             show_info_dialog(self, "No Updates", "No pending updates to install.")
             return
 
-        def task():
+        def task(on_line, cancel_event):
             return self._sync_after_update(
-                self.orchestrator.execute_updates(dry_run=False)
+                self.orchestrator.execute_updates(dry_run=False, on_line=on_line, cancel_event=cancel_event)
             )
 
         def done(results, error):
@@ -706,7 +872,7 @@ class MainWindow(Gtk.Window):
                 self.reload_installed_data()
                 show_info_dialog(self, "Bulk Update Complete", "All updates finished processing.")
 
-        self.run_in_background(task, done)
+        self.run_operation_stream("Updating All Software", task, done)
 
     # ─────────────────────────────────────────────────────────────
     # TAB 2: INSTALLED APPLICATIONS
@@ -986,29 +1152,10 @@ class MainWindow(Gtk.Window):
             return
 
         def task():
-            from ulum.utils.logging import logger
-            deleted = 0
-            failed = 0
-            for c in cands:
-                p = Path(c["path"])
-                valid, _ = SafetyValidator.validate_cleanup_path(p)
-                if not valid:
-                    continue
-                if not p.exists() and not p.is_symlink():
-                    self.repo.mark_candidate_removed(str(p))
-                    continue
-                try:
-                    if p.is_dir() and not p.is_symlink():
-                        shutil.rmtree(p)
-                    else:
-                        p.unlink()
-                    self.repo.mark_candidate_removed(str(p))
-                    deleted += 1
-                except Exception as e:
-                    logger.error("Failed removing leftover %s: %s", p, e)
-                    failed += 1
+            from ulum.utils.fs import remove_cleanup_candidates
+            deleted, errors = remove_cleanup_candidates(cands, self.repo)
             remaining = self.repo.get_cleanup_candidates()
-            return deleted, failed, remaining
+            return deleted, len(errors), remaining
 
         def done(result, error):
             if error:
@@ -1033,7 +1180,18 @@ class MainWindow(Gtk.Window):
         self.run_in_background(task, done)
 
     def on_clean_kernels_clicked(self):
-        plan = KernelCleaner.plan_cleanup()
+        def plan_task():
+            return KernelCleaner.plan_cleanup()
+
+        def on_plan_ready(plan, error):
+            if error:
+                show_error_dialog(self, "Kernel Plan Error", str(error))
+                return
+            self._confirm_and_clean_kernels(plan)
+
+        self.run_in_background(plan_task, on_plan_ready)
+
+    def _confirm_and_clean_kernels(self, plan):
         if not plan.get("is_safe", True) and plan.get("safety_error"):
             show_error_dialog(self, "Kernel Cleanup Blocked", plan["safety_error"])
             return
@@ -1066,8 +1224,8 @@ class MainWindow(Gtk.Window):
         if res != Gtk.ResponseType.OK:
             return
 
-        def task():
-            return KernelCleaner.execute_cleanup(plan, dry_run=False)
+        def task(on_line, cancel_event):
+            return KernelCleaner.execute_cleanup(plan, dry_run=False, on_line=on_line, cancel_event=cancel_event)
 
         def done(exec_res, error):
             if error or (exec_res and not exec_res.success):
@@ -1077,7 +1235,7 @@ class MainWindow(Gtk.Window):
                 self.reload_home_data()
                 show_info_dialog(self, "Kernel Cleanup Complete", f"Purged {len(pkgs)} packages freeing ~{space}.")
 
-        self.run_in_background(task, done)
+        self.run_operation_stream(f"Purging {len(pkgs)} Obsolete Kernel Packages", task, done)
 
     # ─────────────────────────────────────────────────────────────
     # TAB 4: DIAGNOSTICS (SYSTEM DOCTOR - PRD §12)
@@ -1304,7 +1462,7 @@ class MainWindow(Gtk.Window):
             f"<b>Platform Base:</b> {GLib.markup_escape_text(info.distro_name)} {GLib.markup_escape_text(info.distro_version)}\n"
             f"<b>Architecture:</b> {GLib.markup_escape_text(info.arch)} ({GLib.markup_escape_text(platform.machine())})\n"
             f"<b>Kernel:</b> {GLib.markup_escape_text(info.kernel)}\n"
-            f"<b>Schema Version:</b> v2 (v0.4.0 Migration Active)"
+            f"<b>Schema Version:</b> v3 (Scope-Aware Updates Active)"
         )
         cfg_lbl.set_xalign(0)
         c_box.pack_start(cfg_lbl, False, False, 0)
@@ -1379,11 +1537,13 @@ class MainWindow(Gtk.Window):
         if res != Gtk.ResponseType.OK:
             return
 
-        def task():
+        def task(on_line, cancel_event):
             return SelfUpdater.apply_update(
                 download_url=rel["download_url"],
                 expected_sha256=rel.get("sha256"),
                 require_sha256=True,
+                on_line=on_line,
+                cancel_event=cancel_event,
             )
 
         def done(exec_res, error):
@@ -1403,28 +1563,54 @@ class MainWindow(Gtk.Window):
                     f"Successfully upgraded ULUM to v{ver}!\n\nPlease restart the application to use the new version.",
                 )
 
-        self.run_in_background(task, done)
+        self.run_operation_stream(f"Upgrading ULUM to v{ver}", task, done)
 
     def on_rollback_clicked(self):
-        rollback_dir = get_data_dir() / "rollback"
-        artifacts = sorted(rollback_dir.glob("*.deb")) if rollback_dir.exists() else []
+        artifacts = SelfUpdater.list_rollback_packages()
         if not artifacts:
             show_info_dialog(
                 self,
                 "Rollback Unavailable",
                 "No archived .deb rollback package is available yet. "
-                "To downgrade manually, download the previous release .deb from GitHub and run 'sudo dpkg -i <package>.deb'.",
+                "Rollback packages are created automatically via dpkg-repack before self-updates.",
             )
             return
 
-        latest_artifact = artifacts[-1]
-        show_info_dialog(
-            self,
-            "Rollback Package Available",
-            f"Found archived rollback package:\n{latest_artifact}\n\n"
-            f"Automated GUI rollback is not yet implemented. Install it manually with:\n"
-            f"sudo dpkg -i \"{latest_artifact}\"",
+        latest_artifact = artifacts[0]
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text="Confirm Rollback",
         )
+        dlg.format_secondary_text(
+            f"Roll back ULUM using the archived package:\n{latest_artifact.name}?"
+        )
+        res = dlg.run()
+        dlg.destroy()
+        if res != Gtk.ResponseType.OK:
+            return
+
+        def task(on_line, cancel_event):
+            return SelfUpdater.rollback_to_package(
+                latest_artifact,
+                on_line=on_line,
+                cancel_event=cancel_event,
+            )
+
+        def done(exec_res, error):
+            if error or (exec_res and not exec_res.success):
+                err = error or (exec_res.error_summary if exec_res else "Rollback failed")
+                show_error_dialog(self, "Rollback Failed", str(err))
+            else:
+                show_info_dialog(
+                    self,
+                    "Rollback Complete",
+                    f"Successfully restored {latest_artifact.name}.\n\nPlease restart ULUM to run the restored version.",
+                )
+
+        self.run_operation_stream(f"Rolling Back to {latest_artifact.name}", task, done)
 
 
 class WebDashboardWindow(Gtk.Window):

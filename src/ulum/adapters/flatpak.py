@@ -1,5 +1,4 @@
 import os
-import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
@@ -14,9 +13,13 @@ from ulum.core.models import (
     SourceType,
     UpdateRecord,
 )
-from ulum.utils.process import command_exists, is_root, run_cmd
+from ulum.utils.fs import parse_byte_size
+from ulum.utils.process import command_exists, is_root, run_cmd, run_cmd_stream
 
 class FlatpakAdapter(BaseAdapter):
+    def __init__(self):
+        self._last_download_size: Optional[int] = None
+
     @property
     def name(self) -> str:
         return "flatpak"
@@ -30,8 +33,9 @@ class FlatpakAdapter(BaseAdapter):
             env["FLATPAK_USER_DIR"] = str(get_user_home() / ".local" / "share" / "flatpak")
         return env
 
-    def _run_user_flatpak(self, cmd: List[str], timeout: int = 300):
+    def _run_user_flatpak(self, cmd: List[str], timeout: int = 300, on_line=None, cancel_event=None):
         user_home = get_user_home()
+        use_stream = on_line is not None or cancel_event is not None
         if is_root() and user_home != Path.home():
             username: Optional[str] = None
             pk_uid = os.environ.get("PKEXEC_UID")
@@ -45,11 +49,13 @@ class FlatpakAdapter(BaseAdapter):
             except Exception:
                 username = sudo_user
             if username and command_exists("runuser"):
-                return run_cmd(
-                    ["runuser", "-u", username, "--"] + cmd,
-                    timeout=timeout,
-                    env={"HOME": str(user_home), "LC_ALL": "C.UTF-8"},
-                )
+                full = ["runuser", "-u", username, "--"] + cmd
+                env = {"HOME": str(user_home), "LC_ALL": "C.UTF-8"}
+                if use_stream:
+                    return run_cmd_stream(full, timeout=timeout, env=env, on_line=on_line, cancel_event=cancel_event)
+                return run_cmd(full, timeout=timeout, env=env)
+        if use_stream:
+            return run_cmd_stream(cmd, timeout=timeout, env=self._flatpak_env(), on_line=on_line, cancel_event=cancel_event)
         return run_cmd(cmd, timeout=timeout, env=self._flatpak_env())
 
     def _disambiguate_ref(self, target: str, installed: List[ApplicationRecord]) -> str:
@@ -111,10 +117,15 @@ class FlatpakAdapter(BaseAdapter):
             )
         return apps
 
-    def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
+    def check_updates(
+        self,
+        refresh: bool = False,
+        installed_apps: Optional[List[ApplicationRecord]] = None,
+    ) -> List[UpdateRecord]:
         if not self.is_available():
             return []
-        installed_apps = self.list_installed()
+        if installed_apps is None:
+            installed_apps = self.list_installed()
         has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
         has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
 
@@ -132,8 +143,15 @@ class FlatpakAdapter(BaseAdapter):
             scopes.append((ScopeType.USER, "--user"))
 
         updates: List[UpdateRecord] = []
+        total_dl_bytes = 0
         for scope, scope_flag in scopes:
-            remote_cmd = ["flatpak", "remote-ls", scope_flag, "--updates", "--columns=application:f,branch:f,version:f,commit:f"]
+            remote_cmd = [
+                "flatpak",
+                "remote-ls",
+                scope_flag,
+                "--updates",
+                "--columns=application:f,branch:f,version:f,commit:f,download-size:f",
+            ]
             if scope == ScopeType.USER:
                 res = self._run_user_flatpak(remote_cmd)
             else:
@@ -151,6 +169,9 @@ class FlatpakAdapter(BaseAdapter):
                 branch = parts[1].strip() if len(parts) > 1 else ""
                 raw_ver = parts[2].strip() if len(parts) > 2 else ""
                 commit = parts[3].strip() if len(parts) > 3 else ""
+                raw_size = parts[4].strip() if len(parts) > 4 else ""
+                dl_bytes = parse_byte_size(raw_size) if raw_size else 0
+                total_dl_bytes += dl_bytes
 
                 if raw_ver:
                     new_version = raw_ver
@@ -164,7 +185,14 @@ class FlatpakAdapter(BaseAdapter):
                 if not app and branch in ("", "stable"):
                     app = installed_map.get((scope, app_id))
                 if app:
-                    updates.append(UpdateRecord(application=app, available_version=new_version))
+                    updates.append(
+                        UpdateRecord(
+                            application=app,
+                            available_version=new_version,
+                            download_size_bytes=dl_bytes or None,
+                        )
+                    )
+        self._last_download_size = total_dl_bytes
         return updates
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
@@ -173,10 +201,26 @@ class FlatpakAdapter(BaseAdapter):
             cmd.extend(targets)
         return cmd
 
-    def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
+    def execute_update(
+        self,
+        targets: Optional[Sequence[str]] = None,
+        on_line=None,
+        cancel_event=None,
+    ) -> ExecutionResult:
         installed_apps = self.list_installed()
         has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
         has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
+        use_stream = on_line is not None or cancel_event is not None
+
+        def _exec_sys(cmd):
+            if use_stream:
+                return run_cmd_stream(cmd, timeout=1800, env=self._flatpak_env(), on_line=on_line, cancel_event=cancel_event)
+            return run_cmd(cmd, timeout=1800, env=self._flatpak_env())
+
+        def _exec_user(cmd):
+            if use_stream:
+                return self._run_user_flatpak(cmd, timeout=1800, on_line=on_line, cancel_event=cancel_event)
+            return self._run_user_flatpak(cmd, timeout=1800)
 
         results = []
         if targets:
@@ -192,38 +236,16 @@ class FlatpakAdapter(BaseAdapter):
                 if ScopeType.SYSTEM in matching_scopes or not matching_scopes:
                     sys_targets.append(ref)
             if sys_targets:
-                results.append(
-                    run_cmd(
-                        ["flatpak", "update", "-y", "--noninteractive", "--system"] + sys_targets,
-                        timeout=1800,
-                        env=self._flatpak_env(),
-                    )
-                )
-            if user_targets:
-                results.append(
-                    self._run_user_flatpak(
-                        ["flatpak", "update", "-y", "--noninteractive", "--user"] + user_targets,
-                        timeout=1800,
-                    )
-                )
+                results.append(_exec_sys(["flatpak", "update", "-y", "--noninteractive", "--system"] + sys_targets))
+            if user_targets and not (cancel_event is not None and cancel_event.is_set()):
+                results.append(_exec_user(["flatpak", "update", "-y", "--noninteractive", "--user"] + user_targets))
         elif is_root():
             if has_system:
-                results.append(
-                    run_cmd(
-                        ["flatpak", "update", "-y", "--noninteractive", "--system"],
-                        timeout=1800,
-                        env=self._flatpak_env(),
-                    )
-                )
-            if has_user:
-                results.append(
-                    self._run_user_flatpak(
-                        ["flatpak", "update", "-y", "--noninteractive", "--user"],
-                        timeout=1800,
-                    )
-                )
+                results.append(_exec_sys(["flatpak", "update", "-y", "--noninteractive", "--system"]))
+            if has_user and not (cancel_event is not None and cancel_event.is_set()):
+                results.append(_exec_user(["flatpak", "update", "-y", "--noninteractive", "--user"]))
         else:
-            results.append(run_cmd(self.build_update_command(), timeout=1800, env=self._flatpak_env()))
+            results.append(_exec_sys(self.build_update_command()))
 
         if not results:
             return ExecutionResult(success=True, exit_code=0)
@@ -323,8 +345,10 @@ class FlatpakAdapter(BaseAdapter):
             return self._run_user_flatpak(["flatpak", "info", "--user", ref]).returncode == 0
         return False
 
-    def get_download_size(self) -> int:
+    def get_download_size(self, use_cached: bool = False) -> int:
         """Estimates total download size in bytes for pending updates."""
+        if use_cached and self._last_download_size is not None:
+            return self._last_download_size
         if not self.is_available():
             return 0
         installed_apps = self.list_installed()
@@ -333,7 +357,6 @@ class FlatpakAdapter(BaseAdapter):
         scope_flags = (["--system"] if has_system else []) + (["--user"] if has_user else [])
 
         total_bytes = 0
-        multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
         for flag in scope_flags:
             dl_cmd = ["flatpak", "remote-ls", flag, "--updates", "--columns=download-size"]
             if flag == "--user":
@@ -344,13 +367,6 @@ class FlatpakAdapter(BaseAdapter):
             if ret != 0 or not getattr(res, "stdout", None):
                 continue
             for line in res.stdout.splitlines():
-                line = line.strip()
-                m = re.search(r"([\d.,]+)\s*([kKMGT]?B)", line, re.IGNORECASE)
-                if m:
-                    num_str = m.group(1).replace(",", "")
-                    unit = m.group(2).upper()
-                    try:
-                        total_bytes += int(float(num_str) * multipliers.get(unit, 1))
-                    except ValueError:
-                        pass
+                total_bytes += parse_byte_size(line.strip())
+        self._last_download_size = total_bytes
         return total_bytes

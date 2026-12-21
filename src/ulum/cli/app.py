@@ -41,13 +41,7 @@ def get_orchestrator() -> Orchestrator:
 
 @app.command("gui")
 def gui_cmd():
-    """Launch the graphical user interface as root."""
-    import os
-    import shutil
-    if os.geteuid() != 0 and shutil.which("pkexec"):
-        gui_bin = shutil.which("ulum-gui")
-        if gui_bin:
-            os.execvp("pkexec", ["pkexec", gui_bin])
+    """Launch the graphical user interface as the desktop user."""
     from ulum.gui.window import run_gui
     run_gui()
 
@@ -107,7 +101,7 @@ def check_cmd(
 
     print_updates_table(updates)
     if updates:
-        dl_summary = orc.get_update_download_summary()
+        dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
         if dl_summary["total_bytes"] > 0:
             console.print(f"  • [cyan]Estimated Download Size:[/cyan] [bold]{dl_summary['formatted_size']}[/bold]")
             if dl_summary["is_large_download"]:
@@ -135,7 +129,7 @@ def list_cmd(
             UpdateRecord(
                 application=ApplicationRecord(
                     source=SourceType(u["source"]),
-                    source_scope=ScopeType.SYSTEM,
+                    source_scope=ScopeType(u.get("source_scope") or "system"),
                     package_id=u["package_id"],
                     display_name=u.get("display_name") or u["package_id"],
                     installed_version=u["current_version"],
@@ -225,8 +219,9 @@ def update_cmd(
             console.print(f"[bold red]✗ {src.upper()} update failed (exit code {res.exit_code}):[/bold red] {res.error_summary or res.stderr}")
     if not dry_run and had_success:
         try:
+            succeeded_sources = [src for src, res in results if res.success]
             orc.check_updates_detailed(refresh=False)
-            orc.scan_all()
+            orc.scan_all(sources=succeeded_sources or None)
         except Exception as e:
             from ulum.utils.logging import logger
             logger.warning("Post-update inventory sync failed: %s", e)
@@ -345,24 +340,14 @@ def cleanup_cmd(
             console.print("[dim]Cleanup cancelled.[/dim]")
             return
 
-    for c in candidates:
-        p = Path(c["path"])
-        is_valid, reason = SafetyValidator.validate_cleanup_path(p)
-        if not is_valid:
-            console.print(f"[yellow]Skipped {p}:[/yellow] {reason}")
-            continue
-        if not p.exists() and not p.is_symlink():
-            orc.repo.mark_candidate_removed(str(p))
-            continue
-        try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p)
-            else:
-                p.unlink()
-            orc.repo.mark_candidate_removed(str(p))
-            console.print(f"[green]✓ Deleted:[/green] {p}")
-        except Exception as e:
-            console.print(f"[red]Failed to delete {p}:[/red] {e}")
+    from ulum.utils.fs import remove_cleanup_candidates
+    remove_cleanup_candidates(
+        candidates,
+        orc.repo,
+        on_deleted=lambda p: console.print(f"[green]✓ Deleted:[/green] {p}"),
+        on_skipped=lambda p, reason: console.print(f"[yellow]Skipped {p}:[/yellow] {reason}"),
+        on_error=lambda p, e: console.print(f"[red]Failed to delete {p}:[/red] {e}"),
+    )
 
 @app.command("dependencies")
 def dependencies_cmd(identifier: str = typer.Argument(..., help="Package ID to inspect (e.g. apt:vlc)")):
@@ -589,9 +574,25 @@ def integrate_cmd(
 @app.command("self-update")
 def self_update_cmd(
     check: bool = typer.Option(False, "--check", "-c", help="Only check for updates without installing"),
+    rollback: bool = typer.Option(False, "--rollback", help="Roll back to the most recent archived .deb package"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation when installing update"),
 ):
-    """Check for new ULUM releases on GitHub and apply updates."""
+    """Check for new ULUM releases on GitHub, apply updates, or roll back."""
+    if rollback:
+        archives = SelfUpdater.list_rollback_packages()
+        if not archives:
+            console.print("[yellow]No archived rollback .deb packages found.[/yellow]")
+            raise typer.Exit(code=1)
+        target_deb = archives[0]
+        if not yes and not Confirm.ask(f"Roll back ULUM using {target_deb.name}?"):
+            console.print("[dim]Rollback cancelled.[/dim]")
+            return
+        res_rb = SelfUpdater.rollback_to_package(target_deb)
+        if res_rb.success:
+            console.print(f"[bold green]✓ Rolled back ULUM using {target_deb.name}.[/bold green]")
+            return
+        console.print(f"[bold red]✗ Rollback failed:[/bold red] {res_rb.error_summary or res_rb.stderr}")
+        raise typer.Exit(code=res_rb.exit_code or 1)
     with console.status("[bold cyan]Checking GitHub for ULUM updates...[/bold cyan]"):
         res = SelfUpdater.check_latest_release()
 

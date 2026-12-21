@@ -3,18 +3,9 @@ from typing import List
 from ulum.adapters.base import BaseAdapter
 from ulum.core.models import ApplicationRecord, CleanupCandidate, RemovalPlan
 from ulum.removal.safety import SafetyValidator
+from ulum.utils.fs import get_dir_size
 
-def get_dir_size(path: Path) -> int:
-    total = 0
-    try:
-        if path.is_file() and not path.is_symlink():
-            return path.stat(follow_symlinks=False).st_size
-        for entry in path.rglob("*"):
-            if entry.is_file() and not entry.is_symlink():
-                total += entry.stat(follow_symlinks=False).st_size
-    except Exception:
-        pass
-    return total
+__all__ = ["RemovalPlanner", "get_dir_size"]
 
 class RemovalPlanner:
     def __init__(self, adapter: BaseAdapter):

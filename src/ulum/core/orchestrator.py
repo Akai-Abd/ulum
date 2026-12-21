@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import inspect
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from ulum.adapters.apt import AptAdapter
@@ -43,6 +44,7 @@ class Orchestrator:
             "snap": SnapAdapter(),
             "appimage": AppImageAdapter(),
         }
+        self._last_download_summary: Optional[Dict[str, Any]] = None
 
     def get_available_adapters(self) -> Dict[str, BaseAdapter]:
         return {
@@ -78,8 +80,13 @@ class Orchestrator:
         ]
         return await asyncio.gather(*tasks)
 
-    def scan_all(self, timeout: float = 30.0) -> Dict[str, int]:
+    def scan_all(self, timeout: float = 30.0, sources: Optional[List[str]] = None) -> Dict[str, int]:
         active = self.get_available_adapters()
+        if sources is not None:
+            wanted = set(sources)
+            active = {name: adp for name, adp in active.items() if name in wanted}
+        if not active:
+            return {}
         results = _run_async(self._scan_all_parallel(active, timeout=timeout))
         counts: Dict[str, int] = {}
         for name, apps, elapsed, err in results:
@@ -88,17 +95,26 @@ class Orchestrator:
                 counts[name] = len(apps)
             else:
                 logger.error("Scan error for '%s': %s", name, err)
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self.repo.set_setting("last_scan_at", now_iso)
+        if sources is None:
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self.repo.set_setting("last_scan_at", now_iso)
         return counts
 
     async def _check_source_async(
-        self, name: str, adapter: BaseAdapter, refresh: bool, timeout: float
+        self,
+        name: str,
+        adapter: BaseAdapter,
+        refresh: bool,
+        timeout: float,
+        cached_apps: Optional[Any] = None,
     ) -> Tuple[str, List[UpdateRecord], float, Optional[str]]:
         start_time = time.perf_counter()
         try:
+            kwargs: Dict[str, Any] = {"refresh": refresh}
+            if cached_apps and "installed_apps" in inspect.signature(adapter.check_updates).parameters:
+                kwargs["installed_apps"] = cached_apps
             upds = await asyncio.wait_for(
-                asyncio.to_thread(adapter.check_updates, refresh=refresh),
+                asyncio.to_thread(adapter.check_updates, **kwargs),
                 timeout=timeout,
             )
             elapsed = time.perf_counter() - start_time
@@ -117,10 +133,20 @@ class Orchestrator:
             return (name, [], elapsed, str(e))
 
     async def _check_all_parallel(
-        self, active_adapters: Dict[str, BaseAdapter], refresh: bool, timeout: float
+        self,
+        active_adapters: Dict[str, BaseAdapter],
+        refresh: bool,
+        timeout: float,
+        cached_by_source: Optional[Dict[str, Any]] = None,
     ):
         tasks = [
-            self._check_source_async(name, adapter, refresh=refresh, timeout=timeout)
+            self._check_source_async(
+                name,
+                adapter,
+                refresh=refresh,
+                timeout=timeout,
+                cached_apps=(cached_by_source or {}).get(name),
+            )
             for name, adapter in active_adapters.items()
         ]
         return await asyncio.gather(*tasks)
@@ -150,12 +176,14 @@ class Orchestrator:
                 if age < CACHE_TTL_SECONDS:
                     cached_data = self.repo.get_updates()
                     cached_updates: List[UpdateRecord] = []
-                    app_map = {(a.source.value, a.package_id): a for a in self.repo.get_applications()}
+                    app_map = {(a.source.value, a.source_scope.value, a.package_id): a for a in self.repo.get_applications()}
                     for row in cached_data:
                         src_enum = SourceType(row["source"]) if row["source"] in [s.value for s in SourceType] else SourceType.APT
-                        app = app_map.get((row["source"], row["package_id"])) or ApplicationRecord(
+                        raw_scope = row.get("source_scope") or "system"
+                        scope_enum = ScopeType(raw_scope) if raw_scope in [s.value for s in ScopeType] else ScopeType.SYSTEM
+                        app = app_map.get((row["source"], scope_enum.value, row["package_id"])) or ApplicationRecord(
                             source=src_enum,
-                            source_scope=ScopeType.SYSTEM,
+                            source_scope=scope_enum,
                             package_id=row["package_id"],
                             display_name=row.get("display_name") or row["package_id"],
                             installed_version=row["current_version"],
@@ -179,8 +207,28 @@ class Orchestrator:
             except Exception as e:
                 logger.debug("Failed reading cached updates: %s", e)
 
+        # Pre-load cached DB applications per source to avoid redundant full inventory scans
+        cached_by_source: Dict[str, Any] = {}
+        for src_name in active_adapters:
+            try:
+                apps_for_src = self.repo.get_applications(source=src_name)
+                if apps_for_src:
+                    if src_name == "flatpak":
+                        cached_by_source[src_name] = apps_for_src
+                    elif src_name in ("apt", "snap"):
+                        cached_by_source[src_name] = {a.package_id: a for a in apps_for_src}
+            except Exception as e:
+                logger.debug("Could not load cached apps for '%s': %s", src_name, e)
+
         # Run concurrent parallel checks across all active adapters
-        results = _run_async(self._check_all_parallel(active_adapters, refresh=refresh, timeout=timeout))
+        results = _run_async(
+            self._check_all_parallel(
+                active_adapters,
+                refresh=refresh,
+                timeout=timeout,
+                cached_by_source=cached_by_source,
+            )
+        )
 
         all_updates: List[UpdateRecord] = []
         source_status: Dict[str, dict] = {}
@@ -211,9 +259,14 @@ class Orchestrator:
                     self.repo.delete_updates_by_source(name)
             self.repo.save_updates(all_updates, clear_previous=False)
 
+        dl_summary = self._compute_download_summary(active_adapters, use_cached=True)
+        if source is None and all_succeeded:
+            self._last_download_summary = dl_summary
+
         return {
             "updates": all_updates,
             "source_status": source_status,
+            "download_summary": dl_summary,
             "is_cached": False,
             "cache_age_seconds": 0.0,
         }
@@ -223,15 +276,20 @@ class Orchestrator:
     ) -> List[UpdateRecord]:
         return self.check_updates_detailed(refresh=refresh, source=source, timeout=timeout)["updates"]
 
-    def get_update_download_summary(self) -> Dict[str, Any]:
-        """Calculates total estimated download size and flags metered connection cautions."""
+    def _compute_download_summary(
+        self, adapters: Dict[str, BaseAdapter], use_cached: bool = False
+    ) -> Dict[str, Any]:
         from ulum.cli.display import format_bytes
         total_bytes = 0
         breakdown: Dict[str, Dict[str, Any]] = {}
-        for name, adapter in self.get_available_adapters().items():
+        for name, adapter in adapters.items():
             if hasattr(adapter, "get_download_size"):
                 try:
-                    sz = adapter.get_download_size()
+                    sig = inspect.signature(adapter.get_download_size)
+                    if "use_cached" in sig.parameters:
+                        sz = adapter.get_download_size(use_cached=use_cached)
+                    else:
+                        sz = adapter.get_download_size()
                 except Exception:
                     sz = 0
                 total_bytes += sz
@@ -252,13 +310,29 @@ class Orchestrator:
             "breakdown": breakdown,
         }
 
+    def get_update_download_summary(self, use_cached: bool = False) -> Dict[str, Any]:
+        """Calculates total estimated download size and flags metered connection cautions."""
+        if use_cached and self._last_download_summary is not None:
+            return self._last_download_summary
+        return self._compute_download_summary(self.get_available_adapters(), use_cached=use_cached)
+
     def execute_updates(
         self,
         targets: Optional[List[str]] = None,
         source: Optional[str] = None,
         security_only: bool = False,
         dry_run: bool = False,
+        on_line=None,
+        cancel_event=None,
     ) -> List[Tuple[str, ExecutionResult]]:
+        def _invoke_execute(adapter: BaseAdapter, pkgs):
+            sig = inspect.signature(adapter.execute_update)
+            kwargs: Dict[str, Any] = {}
+            if "on_line" in sig.parameters and on_line is not None:
+                kwargs["on_line"] = on_line
+            if "cancel_event" in sig.parameters and cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
+            return adapter.execute_update(pkgs, **kwargs)
         results: List[Tuple[str, ExecutionResult]] = []
         active_adapters = self.get_available_adapters()
 
@@ -321,7 +395,9 @@ class Orchestrator:
                         cmd = adapter.build_update_command(pkgs)
                         res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                     else:
-                        res = adapter.execute_update(pkgs)
+                        if on_line:
+                            on_line(f"[{src.upper()}] Updating {', '.join(pkgs)}...")
+                        res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if res.success and not dry_run:
                         for pkg in pkgs:
@@ -385,7 +461,9 @@ class Orchestrator:
                         cmd = adapter.build_update_command(pkgs)
                         res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                     else:
-                        res = adapter.execute_update(pkgs)
+                        if on_line:
+                            on_line(f"[{src.upper()}] Running bulk update...")
+                        res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if res.success and not dry_run:
                         if pkgs is not None:

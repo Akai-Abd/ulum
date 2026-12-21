@@ -6,15 +6,14 @@
   <vendor>Universal Linux Update Manager</vendor>
   <vendor_url>https://github.com/Akai-Abd/ulum</vendor_url>
   <icon_name>ulum</icon_name>
-  <action id="org.ulum.pkexec.gui">
-    <description>Run Universal Linux Update Manager as Administrator</description>
-    <message>Authentication is required to run Universal Linux Update Manager as Administrator</message>
+  <action id="org.ulum.pkexec.helper">
+    <description>Perform Privileged Package Maintenance for ULUM</description>
+    <message>Authentication is required to apply system updates or package changes via ULUM</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/ulum-gui</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/ulum-helper</annotate>
   </action>
 </policyconfig>

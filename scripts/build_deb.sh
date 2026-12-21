@@ -41,22 +41,18 @@ exec /usr/bin/python3 -m ulum.main "$@"
 EOF
 chmod +x "$PKG_DIR/usr/bin/ulum"
 
+cat << 'EOF' > "$PKG_DIR/usr/bin/ulum-helper"
+#!/usr/bin/env bash
+exec /usr/bin/python3 -m ulum.utils.helper "$@"
+EOF
+chmod 0755 "$PKG_DIR/usr/bin/ulum-helper"
+
 cat << 'EOF' > "$PKG_DIR/usr/bin/ulum-gui"
 #!/usr/bin/env bash
-export WEBKIT_DISABLE_DMABUF_RENDERER=1
-export WEBKIT_DISABLE_COMPOSITING_MODE=1
-
-# Run as root via pkexec if invoked as non-root
-if [ "$(id -u)" -ne 0 ]; then
-    command -v xhost >/dev/null 2>&1 && xhost +SI:localuser:root >/dev/null 2>&1
-    if command -v pkexec >/dev/null 2>&1; then
-        exec pkexec /usr/bin/ulum-gui "$@"
-    fi
-fi
-
+# Launch GUI as the desktop user; privileged actions invoke pkexec /usr/bin/ulum-helper
 exec /usr/bin/python3 -c "from ulum.gui.window import run_gui; run_gui()" "$@"
 EOF
-chmod +x "$PKG_DIR/usr/bin/ulum-gui"
+chmod 0755 "$PKG_DIR/usr/bin/ulum-gui"
 
 # Desktop launcher, polkit policy and icon
 cp "$DIR/assets/ulum.desktop" "$PKG_DIR/usr/share/applications/ulum.desktop"

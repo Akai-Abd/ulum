@@ -28,53 +28,72 @@ class LeftoverScanner:
         candidates: List[CleanupCandidate] = []
         home = get_user_home()
 
+        # Helper to batch-fetch live installed IDs once per adapter (fail-safe on error)
+        def _fetch_live_ids(adapter_name: str) -> Optional[Set[str]]:
+            adp = self.adapters.get(adapter_name) if self.adapters else None
+            if not adp or not adp.is_available():
+                return set()
+            try:
+                live_ids: Set[str] = set()
+                for app in adp.list_installed():
+                    pkg_lower = app.package_id.lower()
+                    live_ids.add(pkg_lower)
+                    if "//" in pkg_lower:
+                        live_ids.add(pkg_lower.split("//", 1)[0])
+                return live_ids
+            except Exception as e:
+                logger.warning("Skipping %s leftover scan because live verification failed: %s", adapter_name, e)
+                return None
+
         # 1. Check ~/.var/app (Flatpak data)
         flatpak_data = home / ".var" / "app"
         if flatpak_data.exists():
-            flatpak_adp = self.adapters.get("flatpak") if self.adapters else None
             try:
-                flatpak_entries = list(flatpak_data.iterdir())
+                flatpak_entries = [e for e in flatpak_data.iterdir() if e.is_dir() and e.name.lower() not in installed_pkg_ids]
             except (OSError, PermissionError):
                 flatpak_entries = []
-            for entry in flatpak_entries:
-                if entry.is_dir() and entry.name.lower() not in installed_pkg_ids:
-                    if flatpak_adp and flatpak_adp.is_available() and flatpak_adp.verify_state(entry.name):
-                        continue
-                    is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
-                    if is_valid:
-                        candidates.append(
-                            CleanupCandidate(
-                                path=entry,
-                                candidate_type="flatpak_data",
-                                evidence=f"Flatpak application ID '{entry.name}' is no longer installed",
-                                confidence=ConfidenceLevel.VERIFIED,
-                                estimated_size_bytes=get_dir_size(entry),
+            if flatpak_entries:
+                live_flatpaks = _fetch_live_ids("flatpak")
+                if live_flatpaks is not None:
+                    for entry in flatpak_entries:
+                        if entry.name.lower() in live_flatpaks:
+                            continue
+                        is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
+                        if is_valid:
+                            candidates.append(
+                                CleanupCandidate(
+                                    path=entry,
+                                    candidate_type="flatpak_data",
+                                    evidence=f"Flatpak application ID '{entry.name}' is no longer installed",
+                                    confidence=ConfidenceLevel.VERIFIED,
+                                    estimated_size_bytes=get_dir_size(entry),
+                                )
                             )
-                        )
 
         # 2. Check ~/snap (Snap user data)
         snap_data = home / "snap"
         if snap_data.exists():
-            snap_adp = self.adapters.get("snap") if self.adapters else None
             try:
-                snap_entries = list(snap_data.iterdir())
+                snap_entries = [e for e in snap_data.iterdir() if e.is_dir() and e.name.lower() not in installed_pkg_ids]
             except (OSError, PermissionError):
                 snap_entries = []
-            for entry in snap_entries:
-                if entry.is_dir() and entry.name.lower() not in installed_pkg_ids:
-                    if snap_adp and snap_adp.is_available() and snap_adp.verify_state(entry.name):
-                        continue
-                    is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
-                    if is_valid:
-                        candidates.append(
-                            CleanupCandidate(
-                                path=entry,
-                                candidate_type="snap_data",
-                                evidence=f"Snap package '{entry.name}' is no longer installed",
-                                confidence=ConfidenceLevel.VERIFIED,
-                                estimated_size_bytes=get_dir_size(entry),
+            if snap_entries:
+                live_snaps = _fetch_live_ids("snap")
+                if live_snaps is not None:
+                    for entry in snap_entries:
+                        if entry.name.lower() in live_snaps:
+                            continue
+                        is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
+                        if is_valid:
+                            candidates.append(
+                                CleanupCandidate(
+                                    path=entry,
+                                    candidate_type="snap_data",
+                                    evidence=f"Snap package '{entry.name}' is no longer installed",
+                                    confidence=ConfidenceLevel.VERIFIED,
+                                    estimated_size_bytes=get_dir_size(entry),
+                                )
                             )
-                        )
 
         # 3. Check ~/.config and ~/.cache
         GENERIC_SYSTEM_DIRS = {

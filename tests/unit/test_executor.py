@@ -351,3 +351,43 @@ def test_orchestrator_unknown_source_returns_failure_and_removal_records_op(temp
     assert ops[0]["target_id"] == "apt:curl"
 
 
+def test_orchestrator_download_summary_cache_and_selective_scan(temp_db, monkeypatch):
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.core.models import UpdateRecord
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt", "flatpak"]))
+
+    apt_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    fp_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.test.App", "Test", "1.0")
+
+    size_calls = []
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["flatpak"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["apt"], "check_updates", lambda refresh=False: [UpdateRecord(apt_app, "1.1")])
+    monkeypatch.setattr(orc.adapters["flatpak"], "check_updates", lambda refresh=False: [UpdateRecord(fp_app, "1.1")])
+    monkeypatch.setattr(orc.adapters["apt"], "get_download_size", lambda use_cached=False: size_calls.append(("apt", use_cached)) or 1024)
+    monkeypatch.setattr(orc.adapters["flatpak"], "get_download_size", lambda use_cached=False: size_calls.append(("flatpak", use_cached)) or 2048)
+
+    detailed = orc.check_updates_detailed(refresh=True)
+    assert detailed["download_summary"]["total_bytes"] == 3072
+    assert size_calls == [("apt", True), ("flatpak", True)]
+
+    # Calling get_update_download_summary(use_cached=True) must not re-query adapters
+    size_calls.clear()
+    cached_summary = orc.get_update_download_summary(use_cached=True)
+    assert cached_summary["total_bytes"] == 3072
+    assert size_calls == []
+
+    # scan_all(sources=["flatpak"]) must only scan flatpak and not overwrite global last_scan_at
+    scanned = []
+    monkeypatch.setattr(orc.adapters["apt"], "list_installed", lambda: scanned.append("apt") or [apt_app])
+    monkeypatch.setattr(orc.adapters["flatpak"], "list_installed", lambda: scanned.append("flatpak") or [fp_app])
+    counts = orc.scan_all(sources=["flatpak"])
+    assert scanned == ["flatpak"]
+    assert counts == {"flatpak": 1}
+    assert repo.get_setting("last_scan_at") is None
+
+
+

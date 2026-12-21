@@ -1,7 +1,7 @@
 import sqlite3
 from ulum.utils.logging import logger
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 def _get_user_version(conn: sqlite3.Connection) -> int:
     cursor = conn.execute("PRAGMA user_version")
@@ -192,4 +192,43 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                 CREATE INDEX IF NOT EXISTS idx_op_history_type_started ON operation_history(operation_type, started_at);
             """)
             _set_user_version(conn, 2)
+            current_version = 2
             logger.info("Database migrated to schema version 2 (v0.4.0)")
+
+        if current_version < 3:
+            # Migration to version 3: make updates table scope-aware (UNIQUE(source, source_scope, package_id))
+            table_info = conn.execute("PRAGMA table_info(updates)").fetchall()
+            columns = [row[1] if isinstance(row, (list, tuple)) else row["name"] for row in table_info]
+            if "source_scope" not in columns:
+                conn.executescript("""
+                    CREATE TABLE updates_v3 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL,
+                        source_scope TEXT NOT NULL DEFAULT 'system',
+                        package_id TEXT NOT NULL,
+                        current_version TEXT NOT NULL,
+                        available_version TEXT NOT NULL,
+                        detected_at TEXT NOT NULL,
+                        details TEXT,
+                        urgency TEXT NOT NULL DEFAULT 'Unknown',
+                        UNIQUE(source, source_scope, package_id)
+                    );
+                    INSERT OR IGNORE INTO updates_v3 (
+                        id, source, source_scope, package_id,
+                        current_version, available_version, detected_at, details, urgency
+                    )
+                    SELECT
+                        id, source, 'system', package_id,
+                        current_version, available_version, detected_at, details, urgency
+                    FROM updates;
+                    DROP TABLE updates;
+                    ALTER TABLE updates_v3 RENAME TO updates;
+                    CREATE INDEX IF NOT EXISTS idx_updates_urgency ON updates(urgency, detected_at);
+                    CREATE INDEX IF NOT EXISTS idx_updates_source_scope ON updates(source, source_scope, package_id);
+                """)
+            else:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_updates_source_scope ON updates(source, source_scope, package_id)"
+                )
+            _set_user_version(conn, 3)
+            logger.info("Database migrated to schema version 3 (scope-aware updates)")

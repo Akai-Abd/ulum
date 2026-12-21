@@ -371,3 +371,101 @@ def test_flatpak_user_scope_check_and_remove_use_run_user(tmp_path, monkeypatch)
     assert res.success is True
     assert any(c[:3] == ["runuser", "-u", "alice"] and "uninstall" in c and "--user" in c for c in calls)
 
+
+def test_apt_single_pass_skips_dpkg_when_clean_and_caches_size(monkeypatch):
+    adapter = AptAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.apt as apt_module
+
+    calls = []
+    def mock_run_cmd_clean(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["apt-get", "-s", "dist-upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "0 upgraded, 0 newly installed, 0 to remove.\nNeed to get 0 B of archives.\n", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(apt_module, "run_cmd", mock_run_cmd_clean)
+    assert adapter.check_updates(refresh=False) == []
+    assert not any(c[:2] == ["dpkg-query", "-W"] for c in calls)
+    assert adapter.get_download_size(use_cached=True) == 0
+
+    calls.clear()
+    def mock_run_cmd_upd(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:3] == ["apt-get", "-s", "dist-upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "Inst curl [8.0] (8.1 amd64)\nNeed to get 12.5 MB of archives.\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(apt_module, "run_cmd", mock_run_cmd_upd)
+    cached_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0")
+    upds = adapter.check_updates(refresh=False, installed_apps={"curl": cached_app})
+    assert len(upds) == 1
+    assert upds[0].application is cached_app
+    assert not any(c[:2] == ["dpkg-query", "-W"] for c in calls)
+    calls.clear()
+    assert adapter.get_download_size(use_cached=True) == int(12.5 * 1024**2)
+    assert calls == []
+
+
+def test_flatpak_single_pass_download_size_and_cached_apps(monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.flatpak as flatpak_module
+
+    calls = []
+    def mock_run_cmd(cmd, **kwargs):
+        calls.append(cmd)
+        if "remote-ls" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "org.mozilla.firefox\tstable\t134.0\tabcdef123456\t85.0 MB\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(flatpak_module, "run_cmd", mock_run_cmd)
+    ff_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.mozilla.firefox", "Firefox", "133.0")
+    upds = adapter.check_updates(refresh=False, installed_apps=[ff_app])
+    assert len(upds) == 1
+    assert upds[0].download_size_bytes == 85 * 1024**2
+    assert not any(c[:2] == ["flatpak", "list"] for c in calls)
+    calls.clear()
+    assert adapter.get_download_size(use_cached=True) == 85 * 1024**2
+    assert calls == []
+
+
+def test_snap_check_updates_skips_list_when_clean_or_cached(monkeypatch):
+    adapter = SnapAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.snap as snap_module
+
+    calls = []
+    def mock_run_cmd_clean(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "Name  Version  Rev  Tracking  Publisher  Notes\n", "")
+
+    monkeypatch.setattr(snap_module, "run_cmd", mock_run_cmd_clean)
+    assert adapter.check_updates(refresh=False) == []
+    assert not any(c[:2] == ["snap", "list"] for c in calls)
+
+    calls.clear()
+    def mock_run_cmd_upd(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "Name  Version  Rev  Size  Publisher  Notes\nvlc  3.0.21  999  50MB  videolan  -\n", "")
+
+    monkeypatch.setattr(snap_module, "run_cmd", mock_run_cmd_upd)
+    vlc_app = ApplicationRecord(SourceType.SNAP, ScopeType.SYSTEM, "vlc", "vlc", "3.0.20")
+    upds = adapter.check_updates(refresh=False, installed_apps={"vlc": vlc_app})
+    assert len(upds) == 1
+    assert upds[0].application is vlc_app
+    assert not any(c[:2] == ["snap", "list"] for c in calls)
+
+

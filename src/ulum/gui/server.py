@@ -373,33 +373,13 @@ class UlumApiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/cleanup":
-            import shutil
+            from ulum.utils.fs import remove_cleanup_candidates
             target_path = payload.get("path")
             if target_path:
                 cands = [c for c in self.repo.get_cleanup_candidates() if c["path"] == target_path]
             else:
                 cands = self.repo.get_cleanup_candidates(confidence="verified")
-            deleted = 0
-            errors = []
-            for c in cands:
-                p = Path(c["path"])
-                valid, reason = SafetyValidator.validate_cleanup_path(p)
-                if not valid:
-                    logger.warning("Skipped cleanup path %s: %s", p, reason)
-                    continue
-                if not p.exists() and not p.is_symlink():
-                    self.repo.mark_candidate_removed(str(p))
-                    continue
-                try:
-                    if p.is_dir() and not p.is_symlink():
-                        shutil.rmtree(p)
-                    else:
-                        p.unlink()
-                    self.repo.mark_candidate_removed(str(p))
-                    deleted += 1
-                except Exception as e:
-                    logger.error("Failed to delete %s: %s", p, e)
-                    errors.append(f"{p}: {e}")
+            deleted, errors = remove_cleanup_candidates(cands, self.repo)
             self.send_json({"success": len(errors) == 0, "deleted": deleted, "errors": errors})
             return
 

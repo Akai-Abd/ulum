@@ -8,12 +8,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from ulum import __version__
 from ulum.core.config import get_user_home
 from ulum.core.models import ExecutionResult
 from ulum.utils.logging import logger
-from ulum.utils.process import run_cmd
+from ulum.utils.process import run_cmd, run_cmd_stream
+
+MAX_ROLLBACK_ARCHIVES = 3
 
 GITHUB_REPO = "Akai-Abd/ulum"
 API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -111,11 +113,123 @@ class SelfUpdater:
             }
 
     @classmethod
+    def get_rollback_dir(cls) -> Path:
+        return get_user_home() / ".local" / "share" / "ulum" / "rollback"
+
+    @classmethod
+    def list_rollback_packages(cls, rollback_dir: Optional[Path] = None) -> List[Path]:
+        target_dir = rollback_dir or cls.get_rollback_dir()
+        if not target_dir.exists():
+            return []
+        debs = [p for p in target_dir.glob("ulum_*.deb") if p.is_file() and not p.is_symlink()]
+        return sorted(debs, key=lambda p: p.stat().st_mtime, reverse=True)
+
+    @classmethod
+    def archive_current_package(
+        cls,
+        rollback_dir: Optional[Path] = None,
+        current_version: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Archive the currently installed ULUM .deb via dpkg-repack for verified rollback."""
+        if not shutil.which("dpkg-repack"):
+            logger.info("dpkg-repack not installed; skipping rollback archive.")
+            return None
+
+        status_res = run_cmd(["dpkg-query", "-W", "-f=${Status}", "ulum"])
+        if status_res.returncode != 0 or "install ok installed" not in (status_res.stdout or ""):
+            return None
+
+        target_dir = rollback_dir or cls.get_rollback_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        ver = current_version or __version__
+        dest = target_dir / f"ulum_{ver}_all.deb"
+
+        tmp_dir = tempfile.mkdtemp(prefix="ulum_repack_")
+        try:
+            # Run dpkg-repack with cwd=tmp_dir so output .deb lands cleanly inside tmp_dir
+            import subprocess
+            repack_proc = subprocess.run(
+                ["dpkg-repack", "ulum"],
+                cwd=tmp_dir,
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+            if repack_proc.returncode != 0:
+                logger.warning("dpkg-repack failed (exit %d): %s", repack_proc.returncode, (repack_proc.stderr or "").strip())
+                return None
+
+            produced = sorted(Path(tmp_dir).glob("*.deb"))
+            if not produced:
+                return None
+            shutil.move(str(produced[0]), str(dest))
+            logger.info("Archived rollback package: %s", dest)
+
+            # Prune old rollback archives keeping the newest MAX_ROLLBACK_ARCHIVES
+            for old_deb in cls.list_rollback_packages(target_dir)[MAX_ROLLBACK_ARCHIVES:]:
+                old_deb.unlink(missing_ok=True)
+            return dest
+        except Exception as e:
+            logger.warning("Failed archiving current ULUM package for rollback: %s", e)
+            return None
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @classmethod
+    def rollback_to_package(
+        cls,
+        deb_path: Path,
+        rollback_dir: Optional[Path] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[Any] = None,
+    ) -> ExecutionResult:
+        """Safely downgrade/reinstall ULUM from an archived rollback .deb inside rollback_dir."""
+        base_dir = (rollback_dir or cls.get_rollback_dir()).resolve()
+        candidate = Path(deb_path)
+        if candidate.is_symlink():
+            return ExecutionResult(
+                success=False,
+                exit_code=1,
+                stderr="Refusing to install a symlinked rollback package.",
+                error_summary="Invalid rollback package",
+            )
+        resolved = candidate.resolve()
+        if base_dir not in resolved.parents or not resolved.is_file() or not resolved.name.endswith(".deb"):
+            return ExecutionResult(
+                success=False,
+                exit_code=1,
+                stderr=f"Rollback package must be a valid .deb inside {base_dir}.",
+                error_summary="Invalid rollback package path",
+            )
+
+        cmd = ["apt-get", "install", "--reinstall", "--allow-downgrades", "-y", str(resolved)]
+        env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+        if on_line or cancel_event:
+            res = run_cmd_stream(cmd, require_root=True, timeout=600, env=env, on_line=on_line, cancel_event=cancel_event)
+        else:
+            res = run_cmd(cmd, require_root=True, timeout=600, env=env)
+
+        err_msg = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get rollback failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
+        return ExecutionResult(
+            success=(res.returncode == 0),
+            exit_code=res.returncode,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error_summary=err_msg,
+        )
+
+    @classmethod
     def apply_update(
         cls,
         download_url: str,
         expected_sha256: Optional[str] = None,
         require_sha256: bool = True,
+        on_line: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> ExecutionResult:
         """Downloads the new .deb release, verifies SHA256, and installs it safely."""
         parsed_url = urllib.parse.urlparse(download_url or "")
@@ -185,16 +299,26 @@ class SelfUpdater:
                     )
                 logger.info("SHA256 checksum verified successfully: %s", actual_sha)
 
-            # Prepare rollback artifact directory
-            rollback_dir = get_user_home() / ".local" / "share" / "ulum" / "rollback"
+            # Archive current installed .deb for real rollback when dpkg-repack is available
+            rollback_dir = cls.get_rollback_dir()
             rollback_dir.mkdir(parents=True, exist_ok=True)
+            archived_deb = cls.archive_current_package(rollback_dir=rollback_dir)
+            if archived_deb and on_line:
+                on_line(f"Archived rollback package: {archived_deb.name}")
 
             logger.info("Installing new package: %s", target_deb)
-            res = run_cmd(
-                ["apt-get", "install", "--reinstall", "-y", str(target_deb)],
-                require_root=True,
-                env={"DEBIAN_FRONTEND": "noninteractive"},
-            )
+            install_cmd = ["apt-get", "install", "--reinstall", "-y", str(target_deb)]
+            install_env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+            if on_line or cancel_event:
+                res = run_cmd_stream(
+                    install_cmd,
+                    require_root=True,
+                    env=install_env,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
+                )
+            else:
+                res = run_cmd(install_cmd, require_root=True, env=install_env)
 
             if res.returncode == 0:
                 smoke = run_cmd(["ulum", "version"])

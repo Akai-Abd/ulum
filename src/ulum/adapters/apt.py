@@ -13,7 +13,8 @@ from ulum.core.models import (
     SourceType,
     UpdateRecord,
 )
-from ulum.utils.process import command_exists, run_cmd
+from ulum.utils.fs import parse_byte_size
+from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
 def parse_apt_upgradable_line(line: str) -> Optional[dict]:
     """Parse a single line from 'apt list --upgradable' for version and security origin pocket."""
@@ -56,6 +57,9 @@ def parse_apt_upgradable_line(line: str) -> Optional[dict]:
         return None
 
 class AptAdapter(BaseAdapter):
+    def __init__(self):
+        self._last_download_size: Optional[int] = None
+
     @property
     def name(self) -> str:
         return "apt"
@@ -90,7 +94,11 @@ class AptAdapter(BaseAdapter):
                 )
         return apps
 
-    def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
+    def check_updates(
+        self,
+        refresh: bool = False,
+        installed_apps: Optional[Dict[str, ApplicationRecord]] = None,
+    ) -> List[UpdateRecord]:
         if not self.is_available():
             return []
         c_env = {"LC_ALL": "C.UTF-8"}
@@ -118,30 +126,43 @@ class AptAdapter(BaseAdapter):
         if res.returncode != 0:
             raise RuntimeError((res.stderr or "").strip() or f"apt-get -s dist-upgrade failed (exit {res.returncode})")
 
-        installed_map = {app.package_id: app for app in self.list_installed()}
-        updates: List[UpdateRecord] = []
+        # Capture download size from the same simulation output to avoid running apt-get -s twice
+        size_match = re.search(r"Need to get\s+[\d.,]+\s*[kKMGT]?B", res.stdout, re.IGNORECASE)
+        self._last_download_size = parse_byte_size(size_match.group(0)) if size_match else 0
 
         # Inst package [current_version] (new_version arch)
         pattern = re.compile(r"^Inst\s+([^\s]+)(?:\s+\[([^\]]+)\])?\s+\((?:([^,\s]+))")
+        matches = []
         for line in res.stdout.splitlines():
-            line = line.strip()
-            m = pattern.match(line)
+            m = pattern.match(line.strip())
             if m:
-                pkg_id = m.group(1)
-                cur_ver = m.group(2) or (installed_map[pkg_id].installed_version if pkg_id in installed_map else "unknown")
-                new_ver = m.group(3) or "unknown"
-                urgency = security_map.get(pkg_id) or security_map.get(pkg_id.split(":", 1)[0], "Unknown")
-                app = installed_map.get(
-                    pkg_id,
-                    ApplicationRecord(
-                        source=SourceType.APT,
-                        source_scope=ScopeType.SYSTEM,
-                        package_id=pkg_id,
-                        display_name=pkg_id,
-                        installed_version=cur_ver,
-                    ),
-                )
-                updates.append(UpdateRecord(application=app, available_version=new_ver, urgency=urgency))
+                matches.append(m)
+
+        if not matches:
+            return []
+
+        if installed_apps is not None:
+            installed_map = installed_apps
+        else:
+            installed_map = {app.package_id: app for app in self.list_installed()}
+
+        updates: List[UpdateRecord] = []
+        for m in matches:
+            pkg_id = m.group(1)
+            cur_ver = m.group(2) or (installed_map[pkg_id].installed_version if pkg_id in installed_map else "unknown")
+            new_ver = m.group(3) or "unknown"
+            urgency = security_map.get(pkg_id) or security_map.get(pkg_id.split(":", 1)[0], "Unknown")
+            app = installed_map.get(
+                pkg_id,
+                ApplicationRecord(
+                    source=SourceType.APT,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id=pkg_id,
+                    display_name=pkg_id,
+                    installed_version=cur_ver,
+                ),
+            )
+            updates.append(UpdateRecord(application=app, available_version=new_ver, urgency=urgency))
         return updates
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
@@ -151,23 +172,38 @@ class AptAdapter(BaseAdapter):
             return ["apt-get", "install", "-y"] + dpkg_opts + list(targets)
         return ["apt-get", "dist-upgrade", "-y"] + dpkg_opts
 
-    def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
+    def execute_update(
+        self,
+        targets: Optional[Sequence[str]] = None,
+        on_line=None,
+        cancel_event=None,
+    ) -> ExecutionResult:
+        use_stream = on_line is not None or cancel_event is not None
         if targets is None:
-            ref_res = run_cmd(
-                ["apt-get", "update"],
-                require_root=True,
-                env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
-            )
+            ref_env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+            if use_stream:
+                if on_line:
+                    on_line("[APT] Refreshing package lists (apt-get update)...")
+                ref_res = run_cmd_stream(
+                    ["apt-get", "update"],
+                    require_root=True,
+                    env=ref_env,
+                    on_line=on_line,
+                    cancel_event=cancel_event,
+                )
+            else:
+                ref_res = run_cmd(["apt-get", "update"], require_root=True, env=ref_env)
+            if cancel_event is not None and cancel_event.is_set():
+                return ExecutionResult(success=False, exit_code=130, stdout=ref_res.stdout, stderr="Operation cancelled by user.", error_summary="Operation cancelled by user.")
             if ref_res.returncode != 0:
                 from ulum.utils.logging import logger
                 logger.warning("Pre-upgrade apt-get update exited %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
         cmd = self.build_update_command(targets)
-        res = run_cmd(
-            cmd,
-            require_root=True,
-            timeout=1800,
-            env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
-        )
+        env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+        if use_stream:
+            res = run_cmd_stream(cmd, require_root=True, timeout=1800, env=env, on_line=on_line, cancel_event=cancel_event)
+        else:
+            res = run_cmd(cmd, require_root=True, timeout=1800, env=env)
         err_summary = (
             (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get failed (exit {res.returncode})"
             if res.returncode != 0
@@ -278,21 +314,17 @@ class AptAdapter(BaseAdapter):
         res = run_cmd(["dpkg-query", "-W", "-f=${Status}", package_id])
         return res.returncode == 0 and "install ok installed" in res.stdout
 
-    def get_download_size(self) -> int:
+    def get_download_size(self, use_cached: bool = False) -> int:
         """Estimates total download size in bytes for pending upgrades."""
+        if use_cached and self._last_download_size is not None:
+            return self._last_download_size
         if not self.is_available():
             return 0
         res = run_cmd(["apt-get", "-s", "dist-upgrade"], env={"LC_ALL": "C.UTF-8"})
         ret = getattr(res, "returncode", getattr(res, "exit_code", 0))
         if ret != 0 or not getattr(res, "stdout", None):
             return 0
-        m = re.search(r"Need to get\s+([\d.,]+)\s*([kKMGT]?B)", res.stdout, re.IGNORECASE)
-        if not m:
-            return 0
-        num_str = m.group(1).replace(",", "")
-        unit = m.group(2).upper()
-        multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-        try:
-            return int(float(num_str) * multipliers.get(unit, 1))
-        except ValueError:
-            return 0
+        m = re.search(r"Need to get\s+[\d.,]+\s*[kKMGT]?B", res.stdout, re.IGNORECASE)
+        size = parse_byte_size(m.group(0)) if m else 0
+        self._last_download_size = size
+        return size

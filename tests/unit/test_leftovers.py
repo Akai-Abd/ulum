@@ -99,3 +99,36 @@ def test_leftover_scanner_respects_flatpak_branch_suffix(temp_db, tmp_path, monk
 
     scanner = LeftoverScanner(repo)
     assert scanner.scan_leftovers() == []
+
+
+def test_leftover_scanner_batches_adapter_lookup_and_fails_safe(temp_db, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    repo, _ = temp_db
+    fake_home = tmp_path / "home"
+    var_app = fake_home / ".var" / "app"
+    var_app.mkdir(parents=True)
+    (var_app / "org.installed.Live").mkdir()
+    (var_app / "org.gone.One").mkdir()
+    (var_app / "org.gone.Two").mkdir()
+
+    # Inventory only has an unrelated APT app so Flatpak check runs
+    apt_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0")
+    repo.save_applications([apt_app])
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    live_fp = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.installed.Live//stable", "Live", "1.0")
+    mock_fp = MagicMock()
+    mock_fp.is_available.return_value = True
+    mock_fp.list_installed.return_value = [live_fp]
+
+    scanner = LeftoverScanner(repo, adapters={"flatpak": mock_fp})
+    cands = scanner.scan_leftovers()
+    assert mock_fp.list_installed.call_count == 1
+    assert mock_fp.verify_state.call_count == 0
+    assert {c.path.name for c in cands} == {"org.gone.One", "org.gone.Two"}
+
+    # Fail-safe: if list_installed() raises, do NOT flag ~/.var/app/* as leftovers
+    mock_fp.list_installed.side_effect = RuntimeError("dbus unavailable")
+    assert scanner.scan_leftovers() == []
+

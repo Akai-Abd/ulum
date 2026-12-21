@@ -279,9 +279,9 @@ class SystemDoctor:
         if integrity != "ok":
             status = "fail"
             msg = f"Integrity check failed: {integrity}"
-        elif schema_version < 2:
+        elif schema_version < 3:
             status = "warn"
-            msg = f"{target} (Schema v{schema_version} - Migration to v2 pending, {size_kb:.1f} KB)"
+            msg = f"{target} (Schema v{schema_version} - Migration to v3 pending, {size_kb:.1f} KB)"
         else:
             status = "ok"
             msg = f"{target} (Schema v{schema_version}, {size_kb:.1f} KB, Integrity: OK)"

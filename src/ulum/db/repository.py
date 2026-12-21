@@ -133,6 +133,7 @@ class Repository:
                     rows = [
                         (
                             upd.application.source.value,
+                            upd.application.source_scope.value,
                             upd.application.package_id,
                             upd.application.installed_version,
                             upd.available_version,
@@ -145,9 +146,9 @@ class Repository:
                     self.conn.executemany(
                         """
                         INSERT INTO updates (
-                            source, package_id, current_version, available_version, detected_at, details, urgency
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(source, package_id) DO UPDATE SET
+                            source, source_scope, package_id, current_version, available_version, detected_at, details, urgency
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source, source_scope, package_id) DO UPDATE SET
                             current_version = excluded.current_version,
                             available_version = excluded.available_version,
                             detected_at = excluded.detected_at,
@@ -157,29 +158,41 @@ class Repository:
                         rows,
                     )
 
-    def get_updates(self, source: Optional[str] = None) -> List[dict]:
+    def get_updates(self, source: Optional[str] = None, scope: Optional[str] = None) -> List[dict]:
         query = """
-            SELECT u.id, u.source, u.package_id, a.display_name, u.current_version, u.available_version, u.detected_at, u.details, u.urgency
+            SELECT u.id, u.source, u.source_scope, u.package_id, a.display_name, u.current_version, u.available_version, u.detected_at, u.details, u.urgency
             FROM updates u
-            LEFT JOIN applications a ON u.source = a.source AND u.package_id = a.package_id
+            LEFT JOIN applications a ON u.source = a.source AND u.source_scope = a.source_scope AND u.package_id = a.package_id
         """
+        clauses = []
         params = []
         if source:
-            query += " WHERE u.source = ?"
+            clauses.append("u.source = ?")
             params.append(source)
-        query += " GROUP BY u.id ORDER BY u.source, u.package_id ASC"
+        if scope:
+            clauses.append("u.source_scope = ?")
+            params.append(scope)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " GROUP BY u.id ORDER BY u.source, u.source_scope, u.package_id ASC"
 
         with self._lock:
             cursor = self.conn.execute(query, params)
             return [dict(row) for row in cursor.fetchall()]
 
-    def delete_update(self, source: str, package_id: str) -> None:
+    def delete_update(self, source: str, package_id: str, scope: Optional[str] = None) -> None:
         with self._lock:
             with self.conn:
-                self.conn.execute(
-                    "DELETE FROM updates WHERE source = ? AND package_id = ?",
-                    (source, package_id),
-                )
+                if scope:
+                    self.conn.execute(
+                        "DELETE FROM updates WHERE source = ? AND source_scope = ? AND package_id = ?",
+                        (source, scope, package_id),
+                    )
+                else:
+                    self.conn.execute(
+                        "DELETE FROM updates WHERE source = ? AND package_id = ?",
+                        (source, package_id),
+                    )
 
     def delete_updates_by_source(self, source: str) -> None:
         with self._lock:

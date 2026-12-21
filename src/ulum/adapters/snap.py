@@ -12,7 +12,7 @@ from ulum.core.models import (
     SourceType,
     UpdateRecord,
 )
-from ulum.utils.process import command_exists, run_cmd
+from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
 class SnapAdapter(BaseAdapter):
     @property
@@ -50,19 +50,23 @@ class SnapAdapter(BaseAdapter):
                 )
         return apps
 
-    def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
+    def check_updates(
+        self,
+        refresh: bool = False,
+        installed_apps: Optional[Dict[str, ApplicationRecord]] = None,
+    ) -> List[UpdateRecord]:
         if not self.is_available():
             return []
         res = run_cmd(["snap", "refresh", "--list"], env={"LC_ALL": "C.UTF-8"})
         if res.returncode != 0:
             raise RuntimeError((res.stderr or "").strip() or f"snap refresh --list failed (exit {res.returncode})")
 
-        installed = {app.package_id: app for app in self.list_installed()}
-        updates: List[UpdateRecord] = []
         lines = res.stdout.splitlines()
         if len(lines) <= 1:
             return []
 
+        installed = installed_apps if installed_apps is not None else {app.package_id: app for app in self.list_installed()}
+        updates: List[UpdateRecord] = []
         for line in lines[1:]:
             parts = line.split()
             if len(parts) >= 2:
@@ -77,9 +81,18 @@ class SnapAdapter(BaseAdapter):
             cmd.extend(targets)
         return cmd
 
-    def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
+    def execute_update(
+        self,
+        targets: Optional[Sequence[str]] = None,
+        on_line=None,
+        cancel_event=None,
+    ) -> ExecutionResult:
         cmd = self.build_update_command(targets)
-        res = run_cmd(cmd, require_root=True, timeout=1800, env={"LC_ALL": "C.UTF-8"})
+        env = {"LC_ALL": "C.UTF-8"}
+        if on_line is not None or cancel_event is not None:
+            res = run_cmd_stream(cmd, require_root=True, timeout=1800, env=env, on_line=on_line, cancel_event=cancel_event)
+        else:
+            res = run_cmd(cmd, require_root=True, timeout=1800, env=env)
         err_summary = (
             (res.stderr or "").strip() or (res.stdout or "").strip() or f"snap refresh failed (exit {res.returncode})"
             if res.returncode != 0

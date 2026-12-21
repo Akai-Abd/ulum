@@ -225,13 +225,14 @@ def test_migration_v1_to_v2(tmp_path):
     # Run migrations
     run_migrations(conn)
 
-    # Verify user_version is 2
+    # Verify user_version is 3
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    assert v == 2
+    assert v == 3
 
-    # Verify urgency column was added
+    # Verify urgency and source_scope columns were added
     cols_after = [r[1] for r in conn.execute("PRAGMA table_info(updates)").fetchall()]
     assert "urgency" in cols_after
+    assert "source_scope" in cols_after
 
     # Verify new tables exist
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
@@ -243,4 +244,71 @@ def test_migration_v1_to_v2(tmp_path):
     assert "self_updates" in tables
 
     conn.close()
+
+
+def test_updates_dual_scope_and_v2_to_v3_migration(tmp_path):
+    import sqlite3
+    from ulum.db.migrations import run_migrations
+    from ulum.db.repository import Repository
+
+    db_path = tmp_path / "test_v2.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE applications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            source_scope TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            installed_version TEXT NOT NULL,
+            install_location TEXT,
+            update_supported INTEGER NOT NULL DEFAULT 1,
+            remove_supported INTEGER NOT NULL DEFAULT 1,
+            last_scanned_at TEXT NOT NULL,
+            UNIQUE(source, source_scope, package_id)
+        );
+        CREATE TABLE updates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            current_version TEXT NOT NULL,
+            available_version TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            details TEXT,
+            urgency TEXT NOT NULL DEFAULT 'Unknown',
+            UNIQUE(source, package_id)
+        );
+        INSERT INTO updates (source, package_id, current_version, available_version, detected_at, urgency)
+        VALUES ('flatpak', 'com.spotify.Client', '1.0', '1.1', '2026-12-01T00:00:00+00:00', 'Unknown');
+        PRAGMA user_version = 2;
+    """)
+    run_migrations(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+
+    repo = Repository(conn)
+    # Existing v2 row preserved with default scope 'system'
+    existing = repo.get_updates()
+    assert len(existing) == 1
+    assert existing[0]["source_scope"] == "system"
+
+    # Co-install same package in user scope without colliding
+    fp_user = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "com.spotify.Client", "Spotify", "1.0")
+    fp_sys = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "com.spotify.Client", "Spotify", "1.0")
+    repo.save_applications([fp_user, fp_sys])
+    repo.save_updates([UpdateRecord(fp_user, "1.2")], clear_previous=False)
+
+    both = repo.get_updates(source="flatpak")
+    assert len(both) == 2
+    assert {(r["source_scope"], r["available_version"]) for r in both} == {
+        ("system", "1.1"),
+        ("user", "1.2"),
+    }
+
+    assert len(repo.get_updates(source="flatpak", scope="user")) == 1
+    repo.delete_update("flatpak", "com.spotify.Client", scope="user")
+    remaining = repo.get_updates(source="flatpak")
+    assert len(remaining) == 1 and remaining[0]["source_scope"] == "system"
+    conn.close()
+
 

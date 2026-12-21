@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Set
 from ulum.cli.display import format_bytes
 from ulum.core.models import ExecutionResult
 from ulum.utils.logging import logger
-from ulum.utils.process import command_exists, run_cmd
+from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
 
 class KernelCleaner:
@@ -224,7 +224,13 @@ class KernelCleaner:
         return result
 
     @classmethod
-    def execute_cleanup(cls, plan: Dict[str, Any], dry_run: bool = False) -> ExecutionResult:
+    def execute_cleanup(
+        cls,
+        plan: Dict[str, Any],
+        dry_run: bool = False,
+        on_line=None,
+        cancel_event=None,
+    ) -> ExecutionResult:
         """Executes purge of unneeded kernel packages."""
         if not plan.get("is_safe", True) and not dry_run:
             return ExecutionResult(
@@ -265,7 +271,11 @@ class KernelCleaner:
 
         cmd = ["apt-get", "purge", "-y"] + pkgs
         logger.info("Purging %d obsolete kernel packages...", len(pkgs))
-        res = run_cmd(cmd, require_root=True, env={"DEBIAN_FRONTEND": "noninteractive"})
+        env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+        if on_line is not None or cancel_event is not None:
+            res = run_cmd_stream(cmd, require_root=True, env=env, on_line=on_line, cancel_event=cancel_event)
+        else:
+            res = run_cmd(cmd, require_root=True, env=env)
 
         err_summary = None
         if res.returncode != 0:

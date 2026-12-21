@@ -1,0 +1,246 @@
+"""Narrow allow-listed privileged helper invoked via pkexec (/usr/bin/ulum-helper).
+
+Only fixed package-management, kernel-purge, lock-repair, and verified self-update
+actions are accepted. No arbitrary shell or flag injection is permitted.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+_KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]+[\w.+-]*$")
+_PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
+_DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+_ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+
+
+def _validate_pkg_tokens(tokens: Sequence[str], require_non_empty: bool = False) -> Tuple[bool, str]:
+    if require_non_empty and not tokens:
+        return False, "At least one package argument is required."
+    for tok in tokens:
+        if not tok or tok.startswith("-") or not _PKG_ID_RE.match(tok):
+            return False, f"Invalid package argument: {tok!r}"
+    return True, ""
+
+
+def _validate_deb_file(path_str: str) -> Tuple[bool, str]:
+    if not path_str or not path_str.endswith(".deb"):
+        return False, "Rollback/update file must be a .deb package."
+    p = Path(path_str)
+    if p.is_symlink():
+        return False, "Refusing to install a symlinked .deb file."
+    if not p.is_file():
+        return False, f"Package file not found: {path_str}"
+    if p.stat().st_size < 1000:
+        return False, "Package file is unexpectedly small or corrupt."
+    return True, ""
+
+
+def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], dict, str]:
+    """Validate helper argv and map to the exact native command + environment.
+
+    Returns (cmd_list, extra_env, error_message). On rejection, cmd_list is None.
+    """
+    if not argv:
+        return None, {}, "Missing helper action."
+
+    action = argv[0]
+    rest = list(argv[1:])
+
+    if action == "apt-update":
+        if rest:
+            return None, {}, "apt-update accepts no extra arguments."
+        return ["apt-get", "update"], dict(_ENV_SAFE), ""
+
+    if action == "apt-upgrade":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
+        if not ok:
+            return None, {}, err
+        if rest:
+            return ["apt-get", "install", "-y"] + _DPKG_FORCE_OPTS + rest, dict(_ENV_SAFE), ""
+        return ["apt-get", "dist-upgrade", "-y"] + _DPKG_FORCE_OPTS, dict(_ENV_SAFE), ""
+
+    if action in ("apt-remove", "apt-purge"):
+        if len(rest) != 1:
+            return None, {}, f"{action} expects exactly one package ID."
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        verb = "purge" if action == "apt-purge" else "remove"
+        return ["apt-get", verb, "-y", rest[0]], dict(_ENV_SAFE), ""
+
+    if action == "apt-fix-broken":
+        if rest:
+            return None, {}, "apt-fix-broken accepts no extra arguments."
+        return ["apt-get", "install", "-f", "-y"], dict(_ENV_SAFE), ""
+
+    if action == "dpkg-configure":
+        if rest:
+            return None, {}, "dpkg-configure accepts no extra arguments."
+        return ["dpkg", "--configure", "-a"], dict(_ENV_SAFE), ""
+
+    if action == "snap-refresh":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
+        if not ok:
+            return None, {}, err
+        return ["snap", "refresh"] + rest, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "snap-remove":
+        purge = False
+        if rest and rest[0] == "--purge":
+            purge = True
+            rest = rest[1:]
+        if len(rest) != 1:
+            return None, {}, "snap-remove expects [--purge] <snap-name>."
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        cmd = ["snap", "remove"] + (["--purge"] if purge else []) + [rest[0]]
+        return cmd, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "flatpak-system-update":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
+        if not ok:
+            return None, {}, err
+        return ["flatpak", "update", "-y", "--noninteractive", "--system"] + rest, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "flatpak-system-uninstall":
+        delete_data = False
+        if rest and rest[0] == "--delete-data":
+            delete_data = True
+            rest = rest[1:]
+        if len(rest) != 1:
+            return None, {}, "flatpak-system-uninstall expects [--delete-data] <app-ref>."
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        cmd = ["flatpak", "uninstall", "-y", "--system"] + (["--delete-data"] if delete_data else []) + [rest[0]]
+        return cmd, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "kernel-purge":
+        if not rest:
+            return None, {}, "kernel-purge requires at least one kernel package."
+        for pkg in rest:
+            if not _KERNEL_PKG_RE.match(pkg):
+                return None, {}, f"Refusing non-kernel package in kernel-purge: {pkg!r}"
+        return ["apt-get", "purge", "-y"] + rest, dict(_ENV_SAFE), ""
+
+    if action == "deb-install":
+        allow_downgrades = False
+        if rest and rest[0] == "--allow-downgrades":
+            allow_downgrades = True
+            rest = rest[1:]
+        if len(rest) != 1:
+            return None, {}, "deb-install expects [--allow-downgrades] <path.deb>."
+        ok, err = _validate_deb_file(rest[0])
+        if not ok:
+            return None, {}, err
+        cmd = ["apt-get", "install", "--reinstall", "-y"]
+        if allow_downgrades:
+            cmd.append("--allow-downgrades")
+        cmd.append(rest[0])
+        return cmd, dict(_ENV_SAFE), ""
+
+    return None, {}, f"Unsupported helper action: {action!r}"
+
+
+def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
+    """Translate a known native root command into narrow ulum-helper arguments when possible."""
+    if not cmd:
+        return None
+    prog = Path(cmd[0]).name
+    args = list(cmd[1:])
+
+    if prog == "apt-get":
+        if args == ["update"]:
+            return ["apt-update"]
+        if args[:2] == ["install", "-f"]:
+            return ["apt-fix-broken"]
+        if args and args[0] == "dist-upgrade":
+            pkgs = [a for a in args[1:] if a != "-y" and not a.startswith("-o") and not a.startswith("Dpkg::")]
+            if not pkgs:
+                return ["apt-upgrade"]
+        if args and args[0] == "install":
+            # Filter known safe options
+            allow_down = "--allow-downgrades" in args
+            reinstall = "--reinstall" in args
+            filtered: List[str] = []
+            skip_next = False
+            for a in args[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a == "-o":
+                    skip_next = True
+                    continue
+                if a in ("-y", "--reinstall", "--allow-downgrades"):
+                    continue
+                filtered.append(a)
+            if len(filtered) == 1 and filtered[0].endswith(".deb") and reinstall:
+                return (["deb-install", "--allow-downgrades", filtered[0]] if allow_down else ["deb-install", filtered[0]])
+            if filtered and all(_PKG_ID_RE.match(p) and not p.startswith("-") for p in filtered):
+                return ["apt-upgrade"] + filtered
+        if args[:2] == ["remove", "-y"] and len(args) == 3:
+            return ["apt-remove", args[2]]
+        if args[:2] == ["purge", "-y"]:
+            pkgs = args[2:]
+            if pkgs and all(_KERNEL_PKG_RE.match(p) for p in pkgs):
+                return ["kernel-purge"] + pkgs
+            if len(pkgs) == 1:
+                return ["apt-purge", pkgs[0]]
+
+    if prog == "dpkg" and args == ["--configure", "-a"]:
+        return ["dpkg-configure"]
+
+    if prog == "snap":
+        if args and args[0] == "refresh":
+            pkgs = args[1:]
+            if all(_PKG_ID_RE.match(p) and not p.startswith("-") for p in pkgs):
+                return ["snap-refresh"] + pkgs
+        if args and args[0] == "remove":
+            rest = args[1:]
+            if len(rest) == 2 and rest[0] == "--purge":
+                return ["snap-remove", "--purge", rest[1]]
+            if len(rest) == 1 and not rest[0].startswith("-"):
+                return ["snap-remove", rest[0]]
+
+    if prog == "flatpak" and "--system" in args:
+        if args[:1] == ["update"]:
+            refs = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system")]
+            if all(_PKG_ID_RE.match(r) and not r.startswith("-") for r in refs):
+                return ["flatpak-system-update"] + refs
+        if args[:1] == ["uninstall"]:
+            delete_data = "--delete-data" in args
+            refs = [a for a in args[1:] if a not in ("-y", "--system", "--delete-data")]
+            if len(refs) == 1 and _PKG_ID_RE.match(refs[0]) and not refs[0].startswith("-"):
+                return (
+                    ["flatpak-system-uninstall", "--delete-data", refs[0]]
+                    if delete_data
+                    else ["flatpak-system-uninstall", refs[0]]
+                )
+
+    return None
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    cmd, extra_env, err = resolve_helper_command(raw_args)
+    if cmd is None:
+        sys.stderr.write(f"ulum-helper rejected request: {err}\n")
+        return 2
+
+    if not shutil.which(cmd[0]):
+        sys.stderr.write(f"ulum-helper error: binary not found: {cmd[0]}\n")
+        return 127
+
+    full_env = os.environ.copy()
+    full_env.update(extra_env)
+    proc = subprocess.run(cmd, env=full_env)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
