@@ -1,11 +1,14 @@
-"""Tests for ULUM v0.9.0 Phase 1 foundations (Task 1)."""
+"""Tests for ULUM v0.9.0 Phase 1 foundations (Tasks 1–2)."""
 import logging
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from ulum.adapters.apt import AptAdapter
 from ulum.doctor.health import SystemDoctor
+from ulum.utils.helper import map_command_to_helper_args, resolve_helper_command
 from ulum.utils.logging import setup_logger
 
 
@@ -79,3 +82,73 @@ def test_doctor_check_repositories_runs_live_with_pkexec():
         res = SystemDoctor.check_repositories(live_network=True)
     mock_chk.assert_called_once()
     assert res.name == "repositories"
+
+
+def test_helper_allows_apt_mark_auto_and_rejects_bad_tokens():
+    cmd, _env, err = resolve_helper_command(["apt-mark-auto", "libssl3", "libc6:i386"])
+    assert err == "" and cmd == ["apt-mark", "auto", "libssl3", "libc6:i386"]
+    assert map_command_to_helper_args(["apt-mark", "auto", "libssl3"]) == ["apt-mark-auto", "libssl3"]
+    bad_cmd, _env, bad_err = resolve_helper_command(["apt-mark-auto", "--force"])
+    assert bad_cmd is None and bad_err
+    empty_cmd, _env, empty_err = resolve_helper_command(["apt-mark-auto"])
+    assert empty_cmd is None and empty_err
+    assert map_command_to_helper_args(["apt-mark", "auto"]) is None
+    assert map_command_to_helper_args(["apt-mark", "auto", "--force"]) is None
+
+
+def test_apt_execute_update_restores_auto_marks_only_for_previously_auto_packages():
+    calls = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libssl3\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run):
+        res = AptAdapter().execute_update(targets=["libssl3", "curl"])
+    assert res.success is True
+    assert ["apt-mark", "auto", "libssl3"] in calls
+    assert not any(c[:2] == ["apt-mark", "auto"] and "curl" in c for c in calls)
+
+
+def test_apt_execute_update_does_not_mask_upgrade_failure_with_auto_restore():
+    calls = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libssl3\n", stderr="")
+        if cmd[:2] == ["apt-get", "install"]:
+            return subprocess.CompletedProcess(cmd, 100, stdout="", stderr="broken deps")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run):
+        res = AptAdapter().execute_update(targets=["libssl3"])
+    assert res.success is False and res.exit_code == 100
+    assert not any(c[:2] == ["apt-mark", "auto"] for c in calls)
+
+
+def test_apt_get_auto_installed_packages_handles_arch_and_failures():
+    with patch(
+        "ulum.adapters.apt.run_cmd",
+        return_value=subprocess.CompletedProcess(["apt-mark", "showauto"], 0, stdout="libssl3\nlibc6:i386\nlibfoo:amd64\n", stderr=""),
+    ):
+        matched = AptAdapter().get_auto_installed_packages(["libssl3:amd64", "libc6:i386", "libc6:amd64", "libfoo", "curl"])
+    assert matched == ["libssl3:amd64", "libc6:i386", "libfoo"]
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=FileNotFoundError("apt-mark")):
+        assert AptAdapter().get_auto_installed_packages(["libssl3"]) == []
+
+
+def test_apt_execute_update_does_not_fail_if_auto_restore_fails():
+    def fake_run(cmd, **_kw):
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libssl3\n", stderr="")
+        if cmd[:2] == ["apt-mark", "auto"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="apt-mark error")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run):
+        res = AptAdapter().execute_update(targets=["libssl3"])
+    assert res.success is True and res.exit_code == 0

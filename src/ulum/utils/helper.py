@@ -493,6 +493,12 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, "apt-autoclean accepts no extra arguments."
         return ["apt-get", "autoclean"], dict(_ENV_SAFE), ""
 
+    if action == "apt-mark-auto":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        return ["apt-mark", "auto"] + rest, {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "rm-stale-lock":
         if len(rest) != 1 or rest[0] not in _ALLOWED_LOCK_FILES:
             return None, {}, f"Refusing unsupported lock path: {rest!r}"
@@ -650,6 +656,12 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
 
     if prog == "dpkg" and args == ["--configure", "-a"]:
         return ["dpkg-configure"]
+
+    if prog == "apt-mark" and args[:1] == ["auto"]:
+        pkgs = args[1:]
+        ok, _ = _validate_pkg_tokens(pkgs, require_non_empty=True)
+        if ok:
+            return ["apt-mark-auto"] + pkgs
 
     if prog == "rm" and len(args) == 2 and args[0] == "-f" and args[1] in _ALLOWED_LOCK_FILES:
         return ["rm-stale-lock", args[1]]

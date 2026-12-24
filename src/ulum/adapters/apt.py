@@ -182,6 +182,35 @@ class AptAdapter(BaseAdapter):
             return ["apt-get", "install", "-y"] + dpkg_opts + list(targets)
         return ["apt-get", "dist-upgrade", "-y"] + dpkg_opts
 
+    def get_auto_installed_packages(self, targets: Sequence[str]) -> List[str]:
+        """Return target package names that are currently marked auto-installed."""
+        if not targets:
+            return []
+        try:
+            res = run_cmd(["apt-mark", "showauto"], env={"LC_ALL": "C.UTF-8"}, timeout=15)
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("apt-mark showauto failed: %s", exc)
+            return []
+        if getattr(res, "returncode", 1) != 0:
+            return []
+        auto_set = {line.strip() for line in (res.stdout or "").splitlines() if line.strip()}
+        if not auto_set:
+            return []
+        auto_base_set = {pkg.split(":", 1)[0] for pkg in auto_set}
+        matched: List[str] = []
+        for target in targets:
+            if not target or target in matched:
+                continue
+            if ":" in target:
+                base = target.split(":", 1)[0]
+                is_auto = target in auto_set or base in auto_set
+            else:
+                is_auto = target in auto_set or target in auto_base_set
+            if is_auto:
+                matched.append(target)
+        return matched
+
     def execute_update(
         self,
         targets: Optional[Sequence[str]] = None,
@@ -219,12 +248,28 @@ class AptAdapter(BaseAdapter):
                     stderr=ref_res.stderr or err_msg,
                     error_summary=err_msg,
                 )
+        auto_pkgs = self.get_auto_installed_packages(targets) if targets else []
         cmd = self.build_update_command(targets)
         env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
         if use_stream:
             res = run_cmd_stream(cmd, require_root=True, timeout=1800, env=env, on_line=on_line, cancel_event=cancel_event)
         else:
             res = run_cmd(cmd, require_root=True, timeout=1800, env=env)
+        if res.returncode == 0 and auto_pkgs:
+            try:
+                auto_res = run_cmd(["apt-mark", "auto", *auto_pkgs], require_root=True, env={"LC_ALL": "C.UTF-8"})
+                if getattr(auto_res, "returncode", 1) != 0:
+                    from ulum.utils.logging import logger
+                    detail = (getattr(auto_res, "stderr", "") or "").strip() or (getattr(auto_res, "stdout", "") or "").strip()
+                    logger.warning(
+                        "Failed restoring apt-mark auto for %s (exit %s): %s",
+                        ", ".join(auto_pkgs),
+                        getattr(auto_res, "returncode", "unknown"),
+                        detail,
+                    )
+            except Exception as exc:
+                from ulum.utils.logging import logger
+                logger.warning("Failed restoring apt-mark auto for %s: %s", ", ".join(auto_pkgs), exc)
         err_summary = (
             (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get failed (exit {res.returncode})"
             if res.returncode != 0
