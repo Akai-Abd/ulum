@@ -495,6 +495,13 @@ def update_cmd(
         else:
             had_failure = True
             console.print(f"[bold red]✗ {src.upper()} update failed (exit code {res.exit_code}):[/bold red] {res.error_summary or res.stderr}")
+    if not dry_run:
+        diff = getattr(orc, "_last_health_diff", None)
+        if isinstance(diff, dict) and diff.get("has_regression"):
+            units = ", ".join(str(u) for u in (diff.get("new_failed_units") or []))
+            console.print(
+                f"[bold yellow]⚠ Health Check Warning:[/bold yellow] New failed systemd unit(s) detected after update: {units}"
+            )
     if not dry_run and had_success:
         try:
             succeeded_sources = [src for src, res in results if res.success]
@@ -776,6 +783,30 @@ def history_cmd(limit: int = typer.Option(20, "--limit", "-l", help="Number of r
     orc = get_orchestrator()
     hist = orc.repo.get_update_history(limit=limit)
     print_history_table(hist, kind="update")
+
+@app.command("revert")
+def revert_cmd(
+    history_id: int = typer.Argument(..., help="Update history record ID to revert"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview revert command without executing"),
+    yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation prompt"),
+):
+    """Revert a previous Snap or Flatpak update by history ID."""
+    if not yes and not dry_run:
+        if not typer.confirm(f"Revert update history record #{history_id}?"):
+            console.print("[dim]Revert cancelled by user.[/dim]")
+            raise typer.Exit(0)
+
+    orc = get_orchestrator()
+    res = orc.revert_update(history_id, dry_run=dry_run)
+    if res.stdout:
+        console.print(res.stdout)
+    if not res.success:
+        msg = res.error_summary or res.stderr or "Revert failed."
+        if res.exit_code == 0:
+            console.print(f"[bold yellow]{msg}[/bold yellow]")
+            raise typer.Exit(code=0)
+        console.print(f"[bold red]✗ Revert failed:[/bold red] {msg}")
+        raise typer.Exit(code=res.exit_code or 1)
 
 @app.command("removal-history")
 def removal_history_cmd(limit: int = typer.Option(20, "--limit", "-l", help="Number of records to display")):

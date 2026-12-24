@@ -111,6 +111,8 @@ class HistoryItem(GObject.Object):
         date: str,
         error_summary: str = "",
         exit_code: int = 0,
+        version_transition: str = "-",
+        can_revert: bool = False,
     ) -> None:
         super().__init__()
         self.row_id = row_id
@@ -120,3 +122,5 @@ class HistoryItem(GObject.Object):
         self.date = date
         self.error_summary = error_summary
         self.exit_code = exit_code
+        self.version_transition = version_transition
+        self.can_revert = can_revert

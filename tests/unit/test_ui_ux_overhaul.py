@@ -639,7 +639,7 @@ def test_compact_two_line_column_counts_and_headers():
         assert left_titles == ["", "Path & Evidence", "Type", "Confidence", "Size"]
 
         hist_titles = _column_titles(win.hist_view)
-        assert hist_titles == ["ID", "Operation / Source", "Target / Package", "Status", "Date"]
+        assert hist_titles == ["ID", "Operation / Source", "Target / Package", "Versions", "Status", "Date"]
     finally:
         win.destroy()
 

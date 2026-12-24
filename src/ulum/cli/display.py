@@ -146,26 +146,45 @@ def print_leftovers_table(candidates: List[CleanupCandidate]) -> None:
     console.print(table)
     console.print(f"[dim]Total leftover candidates: {len(candidates)}[/dim]\n")
 
+def format_version_transition(previous_version: str | None, new_version: str | None) -> str:
+    prev = (previous_version or "").strip()
+    new = (new_version or "").strip()
+    if prev and new:
+        return f"{prev} → {new}"
+    if prev:
+        return prev
+    if new:
+        return new
+    return "-"
+
+
 def print_history_table(history: List[dict], kind: str = "update") -> None:
     if not history:
         console.print(f"[dim]No {kind} history recorded yet.[/dim]\n")
         return
 
+    include_versions = kind == "update"
     table = Table(title=f"{kind.capitalize()} History", border_style="blue")
     table.add_column("ID", justify="right", style="dim")
     table.add_column("Source", style="magenta")
     table.add_column("Package ID", style="cyan")
+    if include_versions:
+        table.add_column("Versions", style="yellow")
     table.add_column("Status", style="bold")
     table.add_column("Date", style="dim")
 
     for row in history:
         status_color = "green" if row.get("status") == "success" else "red"
         status_str = f"[{status_color}]{row.get('status')}[/{status_color}]"
-        table.add_row(
+        cells = [
             str(row.get("id")),
             row.get("source", ""),
             row.get("package_id", ""),
-            status_str,
-            str(row.get("started_at", ""))[:19],
-        )
+        ]
+        if include_versions:
+            cells.append(
+                format_version_transition(row.get("previous_version"), row.get("new_version"))
+            )
+        cells.extend([status_str, str(row.get("started_at", ""))[:19]])
+        table.add_row(*cells)
     console.print(table)

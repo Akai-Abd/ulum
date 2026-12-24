@@ -711,3 +711,308 @@ def test_orchestrator_apt_cache_matching_strict_version_epoch_and_file_type(tmp_
     assert str(epoch_deb) in res_ffmpeg.stdout
     assert res_fp_nl.success is False and res_fp_nl.exit_code == 1
     orc.adapters["flatpak"].revert_to_commit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Task 10: CLI `ulum revert`, versioned history table, GUI revert & health alert
+# ---------------------------------------------------------------------------
+
+
+def test_cli_revert_command_invokes_orchestrator_with_yes_and_dry_run():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc:
+        mock_orc.return_value.revert_update.return_value = ExecutionResult(True, 0, "Reverted snap firefox")
+        res = runner.invoke(app, ["revert", "7", "--yes"])
+    assert res.exit_code == 0
+    mock_orc.return_value.revert_update.assert_called_once_with(7, dry_run=False)
+    assert "Reverted" in res.stdout
+
+    with (
+        patch("ulum.cli.app.get_orchestrator") as mock_orc,
+        patch("ulum.cli.app.typer.confirm") as mock_confirm,
+    ):
+        mock_orc.return_value.revert_update.return_value = ExecutionResult(
+            True, 0, "Dry-run command: snap revert firefox"
+        )
+        res_dry = runner.invoke(app, ["revert", "8", "--dry-run"])
+    assert res_dry.exit_code == 0
+    mock_confirm.assert_not_called()
+    mock_orc.return_value.revert_update.assert_called_once_with(8, dry_run=True)
+    assert "snap revert firefox" in res_dry.stdout
+
+
+def test_cli_revert_command_confirm_decline_apt_guidance_and_failure():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+
+    # Declined confirmation exits 0 without invoking orchestrator
+    with (
+        patch("ulum.cli.app.get_orchestrator") as mock_orc,
+        patch("ulum.cli.app.typer.confirm", return_value=False) as mock_confirm,
+    ):
+        res_cancel = runner.invoke(app, ["revert", "9"])
+    assert res_cancel.exit_code == 0
+    mock_confirm.assert_called_once()
+    mock_orc.assert_not_called()
+
+    # APT manual guidance exits 0 cleanly and prints advisory
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc:
+        mock_orc.return_value.revert_update.return_value = ExecutionResult(
+            False,
+            0,
+            stdout="Manual command: sudo apt-get install curl=8.5.0-1",
+            error_summary="Manual APT downgrade required",
+        )
+        res_apt = runner.invoke(app, ["revert", "10", "--yes"])
+    assert res_apt.exit_code == 0
+    assert "sudo apt-get install curl=8.5.0-1" in res_apt.stdout
+    assert "Manual APT downgrade required" in res_apt.stdout
+
+    # Real error exits non-zero
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc:
+        mock_orc.return_value.revert_update.return_value = ExecutionResult(
+            False,
+            1,
+            stderr="no previous revision",
+            error_summary="no previous revision",
+        )
+        res_fail = runner.invoke(app, ["revert", "11", "--yes"])
+    assert res_fail.exit_code == 1
+    assert "no previous revision" in res_fail.stdout
+
+
+def test_cli_update_prints_health_diff_warning_on_regression():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    with (
+        patch("ulum.cli.app.get_orchestrator") as mock_orc,
+        patch("ulum.cli.app._evaluate_preflight_safe", return_value={"warnings": [], "has_critical_warning": False}),
+        patch("ulum.cli.app.get_reboot_status", return_value={"required": False, "packages": []}),
+    ):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 0,
+            "formatted_size": "0.0 B",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.execute_updates.return_value = [("snap", ExecutionResult(True, 0, "ok"))]
+        orc._last_health_diff = {
+            "new_failed_units": ["nginx.service", "foo.timer"],
+            "resolved_units": [],
+            "kernel_changed": False,
+            "has_regression": True,
+        }
+        res = runner.invoke(app, ["update", "snap:firefox", "--yes"])
+    assert res.exit_code == 0
+    assert "nginx.service" in res.stdout
+    assert "foo.timer" in res.stdout
+
+
+def test_print_history_table_shows_id_and_version_transition(capsys):
+    from ulum.cli.display import print_history_table
+
+    print_history_table(
+        [
+            {
+                "id": 3,
+                "source": "apt",
+                "package_id": "curl",
+                "previous_version": "8.5",
+                "new_version": "8.6",
+                "status": "success",
+                "started_at": "2026-12-25T01:00:00",
+            },
+            {
+                "id": 4,
+                "source": "snap",
+                "package_id": "firefox",
+                "previous_version": None,
+                "new_version": "",
+                "status": "success",
+                "started_at": "2026-12-25T01:05:00",
+            },
+        ],
+        kind="update",
+    )
+    out = capsys.readouterr().out
+    assert "ID" in out
+    assert "Versions" in out
+    assert "8.5 → 8.6" in out
+    assert "3" in out and "4" in out
+    assert "-" in out
+
+    print_history_table(
+        [
+            {
+                "id": 5,
+                "source": "apt",
+                "package_id": "nano",
+                "status": "success",
+                "started_at": "2026-12-25T01:10:00",
+            }
+        ],
+        kind="removal",
+    )
+    rem_out = capsys.readouterr().out
+    assert "Versions" not in rem_out
+
+
+def test_gui_history_version_transition_can_revert_and_health_diff_alert(tmp_path):
+    import json
+    import pytest
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.models import HistoryItem
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    # HistoryItem defaults
+    default_item = HistoryItem("1", "snap", "firefox", "success", "2026-12-25")
+    assert default_item.version_transition == "-"
+    assert default_item.can_revert is False
+
+    conn = init_db(tmp_path / "gui_hist.db")
+    repo = Repository(conn)
+    valid_sha = "a" * 64
+    snap_ok_id = repo.record_update_history(
+        "snap", "firefox", "132", "133", "success", 0, "2026-12-25T01:00:00Z", "2026-12-25T01:01:00Z"
+    )
+    fp_ok_id = repo.record_update_history(
+        "flatpak",
+        "org.mozilla.firefox",
+        "1.0",
+        "1.1",
+        "success",
+        0,
+        "2026-12-25T01:02:00Z",
+        "2026-12-25T01:03:00Z",
+        metadata_json=json.dumps({"prev_commit": valid_sha, "source_scope": "user"}),
+    )
+    fp_bad_sha_id = repo.record_update_history(
+        "flatpak",
+        "org.test.BadSha",
+        "1.0",
+        "1.1",
+        "success",
+        0,
+        "2026-12-25T01:04:00Z",
+        "2026-12-25T01:05:00Z",
+        metadata_json=json.dumps({"prev_commit": "short"}),
+    )
+    apt_id = repo.record_update_history(
+        "apt", "curl", "8.5", "8.6", "success", 0, "2026-12-25T01:06:00Z", "2026-12-25T01:07:00Z"
+    )
+    bulk_id = repo.record_update_history(
+        "snap", "<bulk>", "1", "2", "success", 0, "2026-12-25T01:08:00Z", "2026-12-25T01:09:00Z"
+    )
+    failed_id = repo.record_update_history(
+        "snap", "vlc", "3.0", "3.1", "failed", 1, "2026-12-25T01:10:00Z", "2026-12-25T01:11:00Z"
+    )
+
+    try:
+        with (
+            patch.object(MainWindow, "_refresh_home_async"),
+            patch.object(MainWindow, "_auto_check_updates_async"),
+        ):
+            win = MainWindow()
+        try:
+            win.repo = repo
+            win.orchestrator.repo = repo
+            win.btn_hist_upd.set_active(True)
+            win.reload_history_data()
+
+            by_id = {}
+            for i in range(win.hist_store.get_n_items()):
+                it = win.hist_store.get_item(i)
+                by_id[int(it.row_id)] = it
+
+            assert by_id[snap_ok_id].can_revert is True
+            assert by_id[snap_ok_id].version_transition == "132 → 133"
+            assert by_id[fp_ok_id].can_revert is True
+            assert by_id[fp_ok_id].version_transition == "1.0 → 1.1"
+            assert by_id[fp_bad_sha_id].can_revert is False
+            assert by_id[apt_id].can_revert is False
+            assert by_id[bulk_id].can_revert is False
+            assert by_id[failed_id].can_revert is False
+
+            # Verify button sensitivity tracks selected item
+            snap_pos = None
+            for pos in range(win.hist_sort_model.get_n_items()):
+                it = win.hist_sort_model.get_item(pos)
+                win.hist_selection.set_selected(pos)
+                win._sync_history_revert_button()
+                assert win.btn_hist_revert.get_sensitive() is it.can_revert
+                if int(it.row_id) == snap_ok_id:
+                    snap_pos = pos
+
+            # Verify revert click opens confirmation dialog and dispatches revert_update on confirm
+            from ulum.core.models import ExecutionResult
+            assert snap_pos is not None
+            win.hist_selection.set_selected(snap_pos)
+            win._sync_history_revert_button()
+            with (
+                patch("ulum.gui.window.show_confirm_dialog") as mock_confirm,
+                patch.object(win, "run_in_background", side_effect=lambda task, done: done(task(), None)),
+                patch.object(win.orchestrator, "revert_update", return_value=ExecutionResult(True, 0, "reverted")) as mock_rev,
+            ):
+                win._on_history_revert_clicked()
+                mock_confirm.assert_called_once()
+                on_confirm = mock_confirm.call_args.kwargs["on_confirm"]
+                on_confirm()
+            mock_rev.assert_called_once_with(snap_ok_id, dry_run=False)
+
+            # Verify non-update tab disables revert button
+            win.btn_hist_all.set_active(True)
+            win.reload_history_data()
+            assert win.btn_hist_revert.get_sensitive() is False
+
+            # Verify health-diff alert surfaces new failed units
+            win.orchestrator._last_health_diff = {
+                "new_failed_units": ["docker.service", "caddy.service"],
+                "resolved_units": [],
+                "kernel_changed": False,
+                "has_regression": True,
+            }
+            with patch("ulum.gui.window.show_info_dialog") as mock_info:
+                win._maybe_show_health_diff_alert()
+            mock_info.assert_called_once()
+            _, heading, body = mock_info.call_args.args
+            assert "Health" in heading
+            assert "docker.service" in body and "caddy.service" in body
+
+            # No regression -> no dialog
+            win.orchestrator._last_health_diff = {
+                "new_failed_units": [],
+                "resolved_units": [],
+                "kernel_changed": False,
+                "has_regression": False,
+            }
+            with patch("ulum.gui.window.show_info_dialog") as mock_info:
+                assert win._maybe_show_health_diff_alert() is None
+            mock_info.assert_not_called()
+        finally:
+            win.destroy()
+    except Exception as e:
+        if "display" in str(e).lower():
+            pytest.skip(f"GTK4 display not available: {e}")
+        raise

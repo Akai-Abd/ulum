@@ -1,4 +1,5 @@
 """Native GTK 4.14 + Libadwaita 1.5 desktop GUI for ULUM (Phase 3)."""
+import json
 import os
 import re
 import threading
@@ -38,7 +39,7 @@ from ulum import __version__
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.flatpak import is_flatpak_runtime
 from ulum.adapters.snap import is_snap_base
-from ulum.cli.display import format_bytes
+from ulum.cli.display import format_bytes, format_version_transition
 from ulum.core.config import load_config, save_config
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator, should_prompt_update_confirmation
@@ -60,6 +61,7 @@ from ulum.gui.dialogs import (
 from ulum.gui.drawer import OperationDrawer
 from ulum.gui.health import calculate_health_score
 from ulum.gui.models import HistoryItem, InstalledAppItem, LeftoverItem, UpdateItem
+from ulum.utils.helper import _COMMIT_SHA_RE
 from ulum.gui.shortcuts import build_shortcuts_window, register_app_accelerators
 from ulum.gui.views import (
     build_doctor_view,
@@ -84,6 +86,7 @@ from ulum.gui.widgets import (
     _make_status_column,
     _make_text_column,
     _make_urgency_column,
+    _safe_int,
 )
 from ulum.removal.kernels import KernelCleaner
 from ulum.removal.leftovers import LeftoverScanner
@@ -1721,6 +1724,8 @@ class MainWindow(Adw.ApplicationWindow):
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
                     show_info_dialog(self, "Security Updates Complete", msg)
+                if not self._is_cancelled_result(results):
+                    self._maybe_show_health_diff_alert()
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
@@ -1807,6 +1812,8 @@ class MainWindow(Adw.ApplicationWindow):
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
                     show_info_dialog(self, "Update Complete", msg)
+                if not self._is_cancelled_result(results):
+                    self._maybe_show_health_diff_alert()
 
             label = (
                 f"Updating {target_ids[0]}"
@@ -1889,6 +1896,8 @@ class MainWindow(Adw.ApplicationWindow):
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
                     show_info_dialog(self, "Updates Complete", msg)
+                if not self._is_cancelled_result(results):
+                    self._maybe_show_health_diff_alert()
 
             self.run_operation_stream("Updating All Software", task, done)
 
@@ -2696,6 +2705,99 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_history_view(self) -> None:
         build_history_view(self)
 
+    @staticmethod
+    def _is_update_row_revertible(row: Dict[str, Any]) -> bool:
+        if str(row.get("status") or "") != "success":
+            return False
+        pkg = str(row.get("package_id") or "")
+        if not pkg or pkg == "<bulk>":
+            return False
+        source = str(row.get("source") or "")
+        if source == "snap":
+            return True
+        if source == "flatpak":
+            raw_meta = row.get("metadata_json")
+            if not raw_meta:
+                return False
+            try:
+                meta = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(meta, dict):
+                return False
+            prev_commit = meta.get("prev_commit")
+            return isinstance(prev_commit, str) and bool(_COMMIT_SHA_RE.fullmatch(prev_commit))
+        return False
+
+    def _maybe_show_health_diff_alert(self) -> Optional[Adw.AlertDialog]:
+        diff = getattr(self.orchestrator, "_last_health_diff", None)
+        if not (isinstance(diff, dict) and diff.get("has_regression")):
+            return None
+        units = [str(u) for u in (diff.get("new_failed_units") or [])]
+        units_txt = "\n".join(f"• {u}" for u in units) if units else "• Unknown unit"
+        msg = (
+            "Systemd reported new failed unit(s) after updating:\n\n"
+            f"{units_txt}\n\n"
+            "Check History to revert supported Snap/Flatpak updates if needed."
+        )
+        self.toast("New failed systemd unit(s) detected after update.")
+        return show_info_dialog(self, "Post-Update Health Warning", msg)
+
+    def _sync_history_revert_button(self) -> None:
+        if not hasattr(self, "btn_hist_revert"):
+            return
+        if not (hasattr(self, "btn_hist_upd") and self.btn_hist_upd.get_active()):
+            self.btn_hist_revert.set_sensitive(False)
+            return
+        item = self.hist_selection.get_selected_item() if hasattr(self, "hist_selection") else None
+        self.btn_hist_revert.set_sensitive(
+            bool(item is not None and getattr(item, "can_revert", False))
+        )
+
+    def _on_history_revert_clicked(self, _btn: Any = None) -> None:
+        if not (hasattr(self, "btn_hist_upd") and self.btn_hist_upd.get_active()):
+            return
+        item = self.hist_selection.get_selected_item() if hasattr(self, "hist_selection") else None
+        if item is None or not getattr(item, "can_revert", False):
+            return
+        history_id = _safe_int(item.row_id)
+        if history_id <= 0:
+            return
+
+        def on_confirm() -> None:
+            def task():
+                return self.orchestrator.revert_update(history_id, dry_run=False)
+
+            def done(res, error):
+                self.reload_history_data()
+                if error:
+                    show_error_dialog(self, "Revert Failed", str(error))
+                elif res is None:
+                    show_error_dialog(
+                        self, "Revert Failed", "No result returned from revert operation."
+                    )
+                elif res.success:
+                    self.toast(f"Reverted {item.kind}:{item.target} (history #{history_id}).")
+                elif res.exit_code == 0 and res.stdout:
+                    show_info_dialog(self, "Manual Downgrade Required", res.stdout)
+                else:
+                    err_msg = res.error_summary or res.stderr or "Revert failed."
+                    show_error_dialog(self, "Revert Failed", err_msg)
+
+            self.run_in_background(task, done)
+
+        show_confirm_dialog(
+            self,
+            title=f"Revert {item.kind}:{item.target}?",
+            message=(
+                f"This will revert update history record #{history_id} "
+                f"({item.version_transition})."
+            ),
+            confirm_label="Revert",
+            destructive=True,
+            on_confirm=on_confirm,
+        )
+
     def _hist_filter_func(self, item: HistoryItem) -> bool:
         query = (self.hist_search.get_text() or "").strip().lower() if hasattr(self, "hist_search") else ""
         if not query:
@@ -2705,6 +2807,7 @@ class MainWindow(Adw.ApplicationWindow):
                 str(item.row_id or ""),
                 str(item.kind or ""),
                 str(item.target or ""),
+                str(getattr(item, "version_transition", "") or ""),
                 str(item.status or ""),
                 str(item.date or ""),
                 str(getattr(item, "error_summary", "") or ""),
@@ -2721,6 +2824,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.hist_stack.set_visible_child_name("filtered_empty")
         else:
             self.hist_stack.set_visible_child_name("empty")
+        self._sync_history_revert_button()
 
     def _on_history_row_activated(self, _view: Gtk.ColumnView, position: int) -> None:
         item = self.hist_sort_model.get_item(position)
@@ -2769,6 +2873,10 @@ class MainWindow(Adw.ApplicationWindow):
                         date=str(row["started_at"])[:19],
                         error_summary=str(row.get("error_summary") or ""),
                         exit_code=int(row.get("exit_code") or 0),
+                        version_transition=format_version_transition(
+                            row.get("previous_version"), row.get("new_version")
+                        ),
+                        can_revert=self._is_update_row_revertible(row),
                     )
                 )
         else:

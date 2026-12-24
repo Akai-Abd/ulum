@@ -58,6 +58,13 @@ def build_history_view(win: "MainWindow") -> None:
     )
     win.hist_filter_bar.append(win.hist_search)
 
+    win.btn_hist_revert = _make_button("Revert Selected", "edit-undo-symbolic")
+    win.btn_hist_revert.set_sensitive(False)
+    win.btn_hist_revert.set_tooltip_text("Revert the selected Snap or Flatpak update")
+    win.btn_hist_revert.update_property([Gtk.AccessibleProperty.LABEL], ["Revert selected update"])
+    win.btn_hist_revert.connect("clicked", win._on_history_revert_clicked)
+    win.hist_filter_bar.append(win.btn_hist_revert)
+
     win.btn_hist_refresh = _make_button("Refresh", "view-refresh-symbolic")
     win.btn_hist_refresh.set_tooltip_text("Refresh history")
     win.btn_hist_refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh history"])
@@ -70,6 +77,7 @@ def build_history_view(win: "MainWindow") -> None:
     win.hist_filter_model = Gtk.FilterListModel.new(win.hist_store, win.hist_filter)
     win.hist_sort_model = Gtk.SortListModel.new(win.hist_filter_model, None)
     win.hist_selection = Gtk.SingleSelection.new(win.hist_sort_model)
+    win.hist_selection.connect("selection-changed", lambda *_a: win._sync_history_revert_button())
 
     win.hist_view = Gtk.ColumnView.new(win.hist_selection)
     win.hist_view.set_show_column_separators(False)
@@ -98,6 +106,14 @@ def build_history_view(win: "MainWindow") -> None:
             expand=True,
             monospace=True,
             sorter=_make_sorter(lambda it: it.target),
+        )
+    )
+    win.hist_view.append_column(
+        _make_text_column(
+            "Versions",
+            "version_transition",
+            monospace=True,
+            sorter=_make_sorter(lambda it: it.version_transition),
         )
     )
     win.hist_view.append_column(
