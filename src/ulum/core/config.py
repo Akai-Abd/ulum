@@ -1,9 +1,27 @@
 import json
+import logging
 import os
+import tempfile
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List
+from typing import List, Set
+
+logger = logging.getLogger("ulum")
+_CORRUPT_CONFIG_PATHS: Set[Path] = set()
+_CORRUPT_PATHS_LOCK = threading.Lock()
+
+
+class ConfigCorruptError(RuntimeError):
+    """Raised when refusing to overwrite a corrupt configuration file."""
+
+
+def _resolve_config_key(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
 
 
 def get_user_home() -> Path:
@@ -59,7 +77,10 @@ def normalize_qualified_id(identifier: str) -> str:
 
 def load_config(config_path: Path | None = None) -> UlumConfig:
     path = config_path or (get_config_dir() / "config.toml")
+    key = _resolve_config_key(path)
     if not path.exists():
+        with _CORRUPT_PATHS_LOCK:
+            _CORRUPT_CONFIG_PATHS.discard(key)
         return UlumConfig()
 
     try:
@@ -67,7 +88,7 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             data = tomllib.load(f)
         raw_channel = str(data.get("update_channel", "stable")).strip().lower()
         channel = raw_channel if raw_channel in ("stable", "nightly") else "stable"
-        return UlumConfig(
+        cfg = UlumConfig(
             enabled_adapters=data.get("enabled_adapters", ["apt", "flatpak", "snap", "appimage"]),
             excluded_packages=data.get("excluded_packages", []),
             ignored_leftovers=data.get("ignored_leftovers", []),
@@ -75,11 +96,53 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             log_level=str(data.get("log_level", "INFO")).upper(),
             update_channel=channel,
         )
-    except Exception:
+        with _CORRUPT_PATHS_LOCK:
+            _CORRUPT_CONFIG_PATHS.discard(key)
+        return cfg
+    except (tomllib.TOMLDecodeError, ValueError, TypeError, AttributeError) as e:
+        logger.warning(
+            "Failed to parse config file '%s': %s. Using defaults and refusing to overwrite until fixed or removed.",
+            path,
+            e,
+        )
+        with _CORRUPT_PATHS_LOCK:
+            _CORRUPT_CONFIG_PATHS.add(key)
+        return UlumConfig()
+    except OSError as e:
+        logger.warning("Failed to read config file '%s': %s. Using defaults.", path, e)
         return UlumConfig()
 
 def save_config(config: UlumConfig, config_path: Path | None = None) -> None:
     path = config_path or (get_config_dir() / "config.toml")
+    key = _resolve_config_key(path)
+    if path.exists():
+        with _CORRUPT_PATHS_LOCK:
+            is_known_corrupt = key in _CORRUPT_CONFIG_PATHS
+        if is_known_corrupt:
+            raise ConfigCorruptError(
+                f"Refusing to overwrite corrupt config file '{path}'. Fix or remove it before saving."
+            )
+        try:
+            with open(path, "rb") as f:
+                tomllib.load(f)
+        except FileNotFoundError:
+            with _CORRUPT_PATHS_LOCK:
+                _CORRUPT_CONFIG_PATHS.discard(key)
+        except tomllib.TOMLDecodeError as e:
+            logger.warning(
+                "Refusing to overwrite corrupt config file '%s': %s",
+                path,
+                e,
+            )
+            with _CORRUPT_PATHS_LOCK:
+                _CORRUPT_CONFIG_PATHS.add(key)
+            raise ConfigCorruptError(
+                f"Refusing to overwrite corrupt config file '{path}'. Fix or remove it before saving."
+            ) from e
+    else:
+        with _CORRUPT_PATHS_LOCK:
+            _CORRUPT_CONFIG_PATHS.discard(key)
+
     path.parent.mkdir(parents=True, exist_ok=True)
     adapters_str = ", ".join(json.dumps(str(a)) for a in config.enabled_adapters)
     excluded_str = ", ".join(json.dumps(str(p)) for p in config.excluded_packages)
@@ -93,9 +156,27 @@ require_confirmation = {str(config.require_confirmation).lower()}
 log_level = {json.dumps(str(config.log_level))}
 update_channel = {json.dumps(safe_channel)}
 """
-    tmp_path = path.with_suffix(".tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        with _CORRUPT_PATHS_LOCK:
+            _CORRUPT_CONFIG_PATHS.discard(key)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass

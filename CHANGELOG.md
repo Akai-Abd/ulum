@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.8.1] - 2026-12-25
 
 ### ✨ Added
 
@@ -28,7 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Contrast, Dialog Layout & Stale Schema Copy (`src/ulum/gui/dialogs.py`, `src/ulum/gui/window.py`)**: Improved status pill contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, placed the orphan autoremove checkbox as an `Adw.ActionRow` prefix widget, and updated stale schema copy.
 - **Selection Sensitivity, Checkbox Accessibility, Home Deductions & History Empty State (`src/ulum/gui/window.py`)**: Fixed bulk selection button sensitivity, added per-row accessible labels on checkbox cells (cleared on unbind), improved Home deduction handling, and fixed the History empty state and status color mapping.
 - **Home Check Busy Guard, Incomplete State & Toast Markup Safety (`src/ulum/gui/window.py`)**: Synced busy sensitivity on `btn_home_check`, switched the Updates empty state to **Check Incomplete** when source failure banner is revealed, and set `set_use_markup(False)` on `Adw.Toast`.
-- Expanded test suite to **211 passed** (`PYTHONPATH=src xvfb-run -a pytest -v`, adding 46 GTK4 UI/UX overhaul tests in `tests/unit/test_ui_ux_overhaul.py`).
+- **SQLite Concurrency, Backups, Lock & History Pruning (`src/ulum/db/database.py`, `src/ulum/db/migrations.py`, `src/ulum/db/repository.py`, `src/ulum/utils/oplock.py`)**: Added `PRAGMA busy_timeout = 5000`, atomic pre-migration SQLite backups (`<db>.bak-v<old>`, preserving existing non-empty backups), `Repository.prune_history(max_rows=1000)`, and cross-process `OperationLock` (`fcntl.flock`) (both ship as standalone primitives; wiring into CLI/GUI/orchestrator callers is follow-up work).
+- **Rotating Logs (`src/ulum/utils/logging.py`)**: Added `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3), skipping user-home log writes when running elevated via `PKEXEC_UID`/`SUDO_USER`.
+- **Cache Invalidation, Distro Families, Empty-Scan Guard & APT Refresh Errors (`src/ulum/core/system.py`, `src/ulum/core/orchestrator.py`, `src/ulum/adapters/apt.py`)**: Switched `SUPPORTED_DISTROS` to family matching (`"22*"`, `"24.04*"`), invalidated update caches when `/var/lib/dpkg/status` `mtime` is newer than `last_check_at`, preserved existing inventory rows on unexpected empty adapter scans, and returned failed `ExecutionResult` on non-zero bulk `apt-get update` refreshes.
+- **Debian Packaging & CI Hardening (`scripts/build_deb.sh`, `assets/ulum.desktop`, `.github/workflows/{ci,release}.yml`)**: Added `pkexec` and `psmisc` (provides `fuser` for `rm-stale-lock`) package dependencies, executable `postinst`/`prerm` scripts, generated Debian `changelog.gz` and `copyright`, normalized permissions for `lintian` compliance, fixed `assets/ulum.desktop` to `Categories=System;PackageManager;`, pinned GitHub Actions to commit SHAs, added PR CI (`.github/workflows/ci.yml`), and gated CI/release workflows on `pytest`, `desktop-file-validate`, `lintian --fail-on error`, and a real `.deb` + `/usr/bin/ulum-helper` rejection smoke test.
+- Expanded test suite to **252 passed** (`xvfb-run -a pytest -v`, including 46 GTK4 UI/UX overhaul tests in `tests/unit/test_ui_ux_overhaul.py`, 41 security/data-safety/packaging regression tests in `tests/unit/test_v081_security_and_safety.py`, 10 tests in `tests/unit/test_v080_features.py`, and 8 tests in `tests/unit/test_gui.py`).
+
+### 🔒 Security
+
+- **Polkit Helper & Privilege Boundary Hardening (`src/ulum/utils/helper.py`, `src/ulum/utils/process.py`, `scripts/build_deb.sh`)**: Executed `/usr/bin/ulum-helper` with `python3 -I`; hardened `repo-copy` (owner UID, approved source locations blocking non-`/tmp` `TMPDIR` root bypasses and allowing only `/tmp` when running as root, size cap, APT `.list`/DEB822 field & URI scheme validation); hardened `deb-install` (ancestor symlink/world-writable checks, staging, size cap); hardened `apt-upgrade` with `_APT_UPGRADE_PKG_RE` to block removal suffixes (`curl-`) and pocket switches (`curl/experimental`); re-checked lock liveness via `fuser` in `rm-stale-lock`; and made `_build_pkexec_cmd()` fail closed when `ulum-helper` is installed unless `ULUM_ALLOW_DIRECT_PKEXEC=1` is set for local development.
+- **Self-Update Redirect Pinning & SHA256 Hardening (`src/ulum/utils/self_update.py`)**: Added hop-by-hop HTTPS redirect host pinning (`api.github.com` for API requests, `ALLOWED_DOWNLOAD_HOSTS` for `.deb` downloads), required an explicit `SHA256`/`SHA-256` label when parsing release notes, and re-verified downloaded `.deb` digests via `_sha256_file()` (`O_NOFOLLOW | O_NONBLOCK`, regular-file check) after rollback archiving before privileged install.
+- **Fail-Closed Path Safety, Leftover Protection & Corrupt Config Preservation (`safety.py`, `fs.py`, `executor.py`, `leftovers.py`, `config.py`)**: Made `SafetyValidator.validate_cleanup_path()` fail closed on exceptions; switched `RemovalExecutor` to `safe_remove_path()` (top-level `O_NOFOLLOW` + `(st_dev, st_ino)` check before `shutil.rmtree()`); expanded case-insensitive `GENERIC_SYSTEM_DIRS` (e.g. `git`, `Code`, `ssh`, `gnupg`, `BraveSoftware`, `JetBrains`, `docker`, `npm`, `cargo`, `rustup`) and added `.desktop` `StartupWMClass`/`Exec` checks; and added `ConfigCorruptError` + `NamedTemporaryFile` atomic writes to prevent silently overwriting corrupt `config.toml` files.
 
 ---
 

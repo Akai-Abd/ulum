@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 from ulum.db.repository import Repository
@@ -66,6 +67,29 @@ def get_dir_size(path: Path) -> int:
     return total
 
 
+def _open_dir_nofollow(path: Path) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    return os.open(path, flags)
+
+
+def safe_remove_path(path: Path) -> None:
+    """Remove a file, symlink, or directory without following symlinks on the target."""
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        fd = _open_dir_nofollow(path)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(f"Directory '{path}' changed during removal validation.")
+            shutil.rmtree(path)
+        finally:
+            os.close(fd)
+    else:
+        path.unlink()
+
+
 def remove_cleanup_candidates(
     candidates: Sequence[dict],
     repo: Repository,
@@ -91,10 +115,7 @@ def remove_cleanup_candidates(
             continue
 
         try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p)
-            else:
-                p.unlink()
+            safe_remove_path(p)
             repo.mark_candidate_removed(str(p))
             deleted += 1
             if on_deleted:

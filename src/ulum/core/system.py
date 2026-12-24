@@ -6,9 +6,14 @@ from ulum.core.models import SystemInfo
 from ulum.utils.process import command_exists
 
 SUPPORTED_DISTROS = {
-    "linuxmint": ["22", "22.1", "22.2", "22.3"],
-    "ubuntu": ["24.04", "24.04.1", "24.04.2", "24.04.3"],
+    "linuxmint": ["22*"],
+    "ubuntu": ["24.04*"],
 }
+
+
+def _matches_version_family(version: str, family: str) -> bool:
+    prefix = family.rstrip("*")
+    return version == prefix or version.startswith(f"{prefix}.")
 
 def parse_os_release(path: Path = Path("/etc/os-release")) -> Dict[str, str]:
     data: Dict[str, str] = {}
@@ -32,7 +37,7 @@ def get_system_info(os_release_path: Path = Path("/etc/os-release")) -> SystemIn
     distro_version = info.get("VERSION_ID", platform.release())
 
     supported_versions = SUPPORTED_DISTROS.get(distro_id, [])
-    is_supported = any(distro_version.startswith(v) for v in supported_versions)
+    is_supported = any(_matches_version_family(distro_version, v) for v in supported_versions)
 
     return SystemInfo(
         distro_id=distro_id,

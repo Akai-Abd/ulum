@@ -151,7 +151,10 @@ def test_self_updater_mock():
     mock_resp.read.return_value = mock_release_json
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch("urllib.request.urlopen", return_value=mock_resp):
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = mock_resp
+
+    with patch("urllib.request.build_opener", return_value=mock_opener):
         res = SelfUpdater.check_latest_release()
         assert res["success"] is True
         assert res["update_available"] is True
@@ -281,7 +284,10 @@ def test_self_updater_sha256_verification(tmp_path: Path, monkeypatch):
     mock_resp.read.side_effect = [fake_content, b""]
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch("urllib.request.urlopen", return_value=mock_resp):
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = mock_resp
+
+    with patch("urllib.request.build_opener", return_value=mock_opener):
         res2 = SelfUpdater.apply_update(
             "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
             expected_sha256="wronghash00000000000000000000000000000000000000000000000000000000",
@@ -383,7 +389,9 @@ def test_self_updater_prefers_labeled_sha256():
     mock_resp.status = 200
     mock_resp.read.return_value = mock_release_json
     mock_resp.__enter__.return_value = mock_resp
-    with patch("urllib.request.urlopen", return_value=mock_resp):
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = mock_resp
+    with patch("urllib.request.build_opener", return_value=mock_opener):
         res = SelfUpdater.check_latest_release()
         assert res["sha256"] == real_hash
 

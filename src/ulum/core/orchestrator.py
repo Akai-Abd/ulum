@@ -1,7 +1,9 @@
 import asyncio
 import datetime
 import inspect
+import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from ulum.adapters.apt import AptAdapter
 from ulum.adapters.appimage import AppImageAdapter
@@ -22,6 +24,19 @@ from ulum.db.repository import Repository
 from ulum.removal.executor import RemovalExecutor
 from ulum.removal.planner import RemovalPlanner
 from ulum.utils.logging import logger
+
+_DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
+
+
+def _normalize_utc(dt: datetime.datetime) -> datetime.datetime:
+    return dt.replace(tzinfo=datetime.timezone.utc) if dt.tzinfo is None else dt
+
+
+def _is_dpkg_status_newer(last_dt: datetime.datetime) -> bool:
+    try:
+        return os.stat(str(_DPKG_STATUS_PATH)).st_mtime > _normalize_utc(last_dt).timestamp()
+    except OSError:
+        return False
 
 def _run_async(coro):
     try:
@@ -91,6 +106,17 @@ class Orchestrator:
         counts: Dict[str, int] = {}
         for name, apps, elapsed, err in results:
             if err is None:
+                if not apps:
+                    existing_count = len(self.repo.get_applications(source=name))
+                    if existing_count > 0:
+                        logger.warning(
+                            "Adapter '%s' returned 0 installed packages while DB holds %d; "
+                            "preserving existing inventory.",
+                            name,
+                            existing_count,
+                        )
+                        counts[name] = existing_count
+                        continue
                 self.repo.save_applications(apps, prune_source=name)
                 counts[name] = len(apps)
             else:
@@ -171,9 +197,9 @@ class Orchestrator:
 
         if not refresh and not source and last_check_str:
             try:
-                last_dt = datetime.datetime.fromisoformat(last_check_str)
+                last_dt = _normalize_utc(datetime.datetime.fromisoformat(last_check_str))
                 age = (now - last_dt).total_seconds()
-                if age < CACHE_TTL_SECONDS:
+                if age < CACHE_TTL_SECONDS and not _is_dpkg_status_newer(last_dt):
                     cached_data = self.repo.get_updates()
                     cached_updates: List[UpdateRecord] = []
                     app_map = {(a.source.value, a.source_scope.value, a.package_id): a for a in self.repo.get_applications()}
@@ -395,9 +421,9 @@ class Orchestrator:
         if not last_check_str:
             return False
         try:
-            last_dt = datetime.datetime.fromisoformat(last_check_str)
+            last_dt = _normalize_utc(datetime.datetime.fromisoformat(last_check_str))
             age = (datetime.datetime.now(datetime.timezone.utc) - last_dt).total_seconds()
-            return age >= ttl_seconds
+            return age >= ttl_seconds or _is_dpkg_status_newer(last_dt)
         except Exception:
             return True
 

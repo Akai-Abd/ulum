@@ -3,18 +3,68 @@
 Only fixed package-management, kernel-purge, lock-repair, and verified self-update
 actions are accepted. No arbitrary shell or flag injection is permitted.
 """
+import errno
 import os
+import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import FrozenSet, List, Optional, Sequence, Tuple
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]+[\w.+-]*$")
 _PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
+_APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
 _SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
+_APT_LIST_LINE_RE = re.compile(
+    r"^(?:deb|deb-src)(?:\s+\[[^\]]+\])?\s+"
+    r"(?:https?|ftp|file|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|copy|cdrom):\S+"
+    r"\s+\S+(?:\s+\S+)*$"
+)
+_APT_URI_SCHEME_RE = re.compile(
+    r"^(?:https?|ftp|file|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|copy|cdrom):\S+$"
+)
+_DEB822_FIELD_RE = re.compile(r"^([A-Za-z][A-Za-z-]*):\s*(.*)$")
+_DEB822_ALLOWED_KEYS = frozenset({
+    "types",
+    "uris",
+    "suites",
+    "components",
+    "signed-by",
+    "enabled",
+    "architectures",
+    "trusted",
+    "by-hash",
+    "languages",
+    "targets",
+    "x-repolib-name",
+    "snapshot",
+    "pdiffs",
+    "check-valid-until",
+    "check-date",
+    "allow-insecure",
+    "allow-weak",
+    "allow-downgrade-to-insecure",
+    "date-max-future",
+    "inrelease-path",
+})
+_DEB822_MULTILINE_KEYS = frozenset({
+    "types",
+    "uris",
+    "suites",
+    "components",
+    "signed-by",
+    "architectures",
+    "languages",
+    "targets",
+})
+_FUSER_PID_RE = re.compile(r"^(\d+)[cefrumF]*$")
+_MAX_APT_SOURCE_BYTES = 1024 * 1024
+_MAX_DEB_BYTES = 100 * 1024 * 1024
 _DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 _ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
 _ALLOWED_LOCK_FILES = frozenset({
@@ -34,7 +84,7 @@ def _is_allowed_apt_source_target(path_str: str) -> bool:
     p = Path(path_str)
     if not p.is_absolute() or ".." in p.parts:
         return False
-    if p.exists() and p.is_symlink():
+    if p.is_symlink():
         return False
     base_name = _BACKUP_SUFFIX_RE.sub("", p.name)
     if p.parent == Path("/etc/apt"):
@@ -44,14 +94,194 @@ def _is_allowed_apt_source_target(path_str: str) -> bool:
     return False
 
 
-def _validate_repo_copy(src_str: str, dst_str: str) -> Tuple[bool, str]:
+def _get_allowed_owner_uids() -> Tuple[Optional[FrozenSet[int]], str]:
+    pkexec_uid = os.environ.get("PKEXEC_UID")
+    if pkexec_uid is not None:
+        if not pkexec_uid or not pkexec_uid.isdigit():
+            return None, f"Invalid PKEXEC_UID environment value: {pkexec_uid!r}"
+        return frozenset({0, int(pkexec_uid)}), ""
+    if os.geteuid() == 0:
+        return frozenset({0}), ""
+    return frozenset({0, os.geteuid()}), ""
+
+
+def _get_user_backup_dir() -> Optional[Path]:
+    pkexec_uid = os.environ.get("PKEXEC_UID")
+    try:
+        if pkexec_uid is not None:
+            if not pkexec_uid or not pkexec_uid.isdigit():
+                return None
+            return Path(pwd.getpwuid(int(pkexec_uid)).pw_dir) / ".local" / "share" / "ulum" / "backups"
+        return Path.home() / ".local" / "share" / "ulum" / "backups"
+    except Exception:
+        return None
+
+
+def _get_allowed_temp_roots() -> FrozenSet[Path]:
+    candidates = [Path("/tmp")]
+    if os.geteuid() != 0:
+        candidates.append(Path(tempfile.gettempdir()))
+    safe_roots = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=True)
+            if resolved == Path("/"):
+                continue
+            st = os.stat(resolved)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if (st.st_mode & stat.S_IWOTH) and not (st.st_mode & stat.S_ISVTX):
+                continue
+            if os.geteuid() == 0 and st.st_uid != 0:
+                continue
+            safe_roots.add(resolved)
+        except OSError:
+            continue
+    return frozenset(safe_roots)
+
+
+def _is_allowed_repo_copy_src_location(src: Path) -> bool:
+    try:
+        resolved = src.resolve(strict=True)
+    except OSError:
+        return False
+
+    if _is_allowed_apt_source_target(str(src)):
+        if resolved.parent in (Path("/etc/apt").resolve(), _APT_SOURCES_DIR.resolve()):
+            return True
+
+    if any(root in resolved.parents for root in _get_allowed_temp_roots()):
+        return True
+
+    backup_dir = _get_user_backup_dir()
+    if backup_dir is not None:
+        try:
+            if resolved.parent == backup_dir.resolve() and _BACKUP_SUFFIX_RE.search(resolved.name):
+                return True
+        except OSError:
+            return False
+
+    return False
+
+
+def _validate_deb822_field_value(key: str, value: str, line_no: int) -> Tuple[bool, str]:
+    if key == "uris":
+        for uri in value.split():
+            if not _APT_URI_SCHEME_RE.match(uri):
+                return False, f"Invalid URI on line {line_no}: {uri!r}"
+    elif key == "types":
+        for entry_type in value.split():
+            if entry_type not in ("deb", "deb-src"):
+                return False, f"Invalid DEB822 type on line {line_no}: {entry_type!r}"
+    elif key == "enabled":
+        if value.lower() not in ("yes", "no"):
+            return False, f"Invalid Enabled value on line {line_no}: {value!r}"
+    return True, ""
+
+
+def _validate_apt_source_content(content: str, dst_name: str) -> Tuple[bool, str]:
+    if "\x00" in content:
+        return False, "APT source content contains NUL bytes."
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in content):
+        return False, "APT source content contains invalid control characters."
+
+    base_name = _BACKUP_SUFFIX_RE.sub("", dst_name)
+    if base_name.endswith(".sources"):
+        current_key: Optional[str] = None
+        for line_no, raw_line in enumerate(content.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                current_key = None
+                continue
+            if stripped.startswith("#"):
+                continue
+            if raw_line[0] in (" ", "\t"):
+                if current_key not in _DEB822_MULTILINE_KEYS:
+                    return False, f"Unexpected continuation line {line_no} in DEB822 source."
+                if stripped != ".":
+                    ok, err = _validate_deb822_field_value(current_key, stripped, line_no)
+                    if not ok:
+                        return False, err
+                continue
+
+            match = _DEB822_FIELD_RE.match(raw_line)
+            if not match:
+                return False, f"Invalid DEB822 field syntax on line {line_no}."
+            key = match.group(1).lower()
+            value = match.group(2).strip()
+            if key not in _DEB822_ALLOWED_KEYS:
+                return False, f"Disallowed DEB822 field {key!r} on line {line_no}."
+            current_key = key
+            if value:
+                ok, err = _validate_deb822_field_value(key, value, line_no)
+                if not ok:
+                    return False, err
+        return True, ""
+
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _APT_LIST_LINE_RE.match(stripped):
+            return False, f"Invalid APT source entry on line {line_no}."
+    return True, ""
+
+
+def _read_validated_repo_copy_bytes(src_str: str, dst_str: str) -> Tuple[Optional[bytes], str]:
     if not _is_allowed_apt_source_target(dst_str):
-        return False, f"Refusing non-APT destination path in repo-copy: {dst_str!r}"
+        return None, f"Refusing non-APT destination path in repo-copy: {dst_str!r}"
     if not src_str or "\x00" in src_str:
-        return False, f"Invalid source path in repo-copy: {src_str!r}"
+        return None, f"Invalid source path in repo-copy: {src_str!r}"
     src = Path(src_str)
-    if not src.is_absolute() or ".." in src.parts or src.is_symlink() or not src.is_file():
-        return False, f"Source must be an existing non-symlink file: {src_str!r}"
+    if not src.is_absolute() or ".." in src.parts or src.is_symlink():
+        return None, f"Source must be an existing non-symlink file: {src_str!r}"
+    if not _is_allowed_repo_copy_src_location(src):
+        return None, f"Source path is outside allowed APT/staging directories: {src_str!r}"
+
+    allowed_uids, uid_err = _get_allowed_owner_uids()
+    if allowed_uids is None:
+        return None, uid_err
+
+    try:
+        fd = os.open(src_str, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return None, f"Failed to open source file safely: {exc}"
+
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, f"Source must be a regular file: {src_str!r}"
+            if st.st_uid not in allowed_uids:
+                return None, f"Source file owner uid {st.st_uid} is not permitted for repo-copy."
+            if st.st_size > _MAX_APT_SOURCE_BYTES:
+                return None, "Source file exceeds maximum allowed APT source size."
+            raw = fh.read(_MAX_APT_SOURCE_BYTES + 1)
+    except OSError as exc:
+        return None, f"Failed reading source file: {exc}"
+
+    if len(raw) > _MAX_APT_SOURCE_BYTES:
+        return None, "Source file exceeds maximum allowed APT source size."
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "Source file must be valid UTF-8 text."
+
+    ok, err = _validate_apt_source_content(text, Path(dst_str).name)
+    if not ok:
+        return None, err
+    return raw, ""
+
+
+def _validate_repo_copy(src_str: str, dst_str: str) -> Tuple[bool, str]:
+    raw, err = _read_validated_repo_copy_bytes(src_str, dst_str)
+    return (raw is not None), err
+
+
+def _validate_apt_upgrade_tokens(tokens: Sequence[str]) -> Tuple[bool, str]:
+    for tok in tokens:
+        if not tok or tok.startswith("-") or not _APT_UPGRADE_PKG_RE.match(tok):
+            return False, f"Invalid apt-upgrade package argument: {tok!r}"
     return True, ""
 
 
@@ -64,16 +294,154 @@ def _validate_pkg_tokens(tokens: Sequence[str], require_non_empty: bool = False)
     return True, ""
 
 
-def _validate_deb_file(path_str: str) -> Tuple[bool, str]:
-    if not path_str or not path_str.endswith(".deb"):
-        return False, "Rollback/update file must be a .deb package."
+def _validate_deb_ancestors(p: Path) -> Tuple[bool, str]:
+    for idx, ancestor in enumerate(p.parents):
+        try:
+            anc_stat = os.lstat(ancestor)
+        except OSError as exc:
+            return False, f"Cannot inspect package directory {ancestor}: {exc}"
+        if not stat.S_ISDIR(anc_stat.st_mode):
+            return False, f"Package path ancestor must not be a symlink or non-directory: {ancestor}"
+        if anc_stat.st_mode & stat.S_IWOTH:
+            if idx == 0 or not (anc_stat.st_mode & stat.S_ISVTX):
+                return False, f"Refusing to install .deb under world-writable directory: {ancestor}"
+    return True, ""
+
+
+def _parse_deb_install_args(rest: Sequence[str]) -> Tuple[bool, Optional[str], str]:
+    allow_downgrades = False
+    args = list(rest)
+    if args and args[0] == "--allow-downgrades":
+        allow_downgrades = True
+        args = args[1:]
+    if len(args) != 1:
+        return False, None, "deb-install expects [--allow-downgrades] <path.deb>."
+    return allow_downgrades, args[0], ""
+
+
+def _stage_and_validate_deb(path_str: str) -> Tuple[Optional[str], Optional[Path], str]:
+    if not path_str or "\x00" in path_str or not path_str.endswith(".deb"):
+        return None, None, "Rollback/update file must be a .deb package."
     p = Path(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        return None, None, "Package path must be absolute without traversal segments."
     if p.is_symlink():
-        return False, "Refusing to install a symlinked .deb file."
-    if not p.is_file():
-        return False, f"Package file not found: {path_str}"
-    if p.stat().st_size < 1000:
-        return False, "Package file is unexpectedly small or corrupt."
+        return None, None, "Refusing to install a symlinked .deb file."
+
+    ok, err = _validate_deb_ancestors(p)
+    if not ok:
+        return None, None, err
+
+    allowed_uids, uid_err = _get_allowed_owner_uids()
+    if allowed_uids is None:
+        return None, None, uid_err
+
+    try:
+        fd = os.open(path_str, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return None, None, f"Failed to open package file safely: {exc}"
+
+    stage_dir: Optional[Path] = None
+    try:
+        with os.fdopen(fd, "rb") as src_fh:
+            st = os.fstat(src_fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, None, "Package file must be a regular non-symlink file."
+            if st.st_uid not in allowed_uids:
+                return None, None, f"Refusing .deb owned by untrusted uid {st.st_uid}."
+            if st.st_size < 1000:
+                return None, None, "Package file is unexpectedly small or corrupt."
+            if st.st_size > _MAX_DEB_BYTES:
+                return None, None, "Package file exceeds maximum allowed size (100 MB)."
+
+            stage_dir = Path(tempfile.mkdtemp(prefix="ulum_deb_", dir="/tmp" if os.geteuid() == 0 else None))
+            staged_path = stage_dir / p.name
+            dst_fd = os.open(
+                str(staged_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+            total = 0
+            with os.fdopen(dst_fd, "wb") as dst_fh:
+                while True:
+                    chunk = src_fh.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_DEB_BYTES:
+                        raise ValueError("Package file exceeds maximum allowed size (100 MB).")
+                    dst_fh.write(chunk)
+            if total < 1000:
+                raise ValueError("Package file is unexpectedly small or corrupt.")
+
+        res = subprocess.run(
+            ["dpkg-deb", "-f", str(staged_path), "Package"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"LC_ALL": "C.UTF-8"},
+        )
+        if res.returncode != 0:
+            raise ValueError(f"Failed to inspect .deb metadata (exit {res.returncode}).")
+        pkg_name = res.stdout.strip()
+        if pkg_name != "ulum":
+            raise ValueError(f"Refusing .deb package {pkg_name!r}: only 'ulum' is permitted.")
+        return str(staged_path), stage_dir, ""
+    except Exception as exc:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        return None, None, str(exc)
+
+
+def _validate_deb_file(path_str: str) -> Tuple[bool, str]:
+    staged_path, stage_dir, err = _stage_and_validate_deb(path_str)
+    if stage_dir is not None:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    return (staged_path is not None), err
+
+
+def _check_lock_not_active(lock_path: str) -> Tuple[bool, str]:
+    if os.path.islink(lock_path):
+        return False, f"Refusing symlinked lock path: {lock_path!r}"
+    if not os.path.exists(lock_path):
+        return True, ""
+    if not shutil.which("fuser"):
+        return False, f"Cannot verify lock liveness for {lock_path}: 'fuser' is not available."
+
+    try:
+        res = subprocess.run(
+            ["fuser", lock_path],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"LC_ALL": "C.UTF-8"},
+        )
+    except Exception as exc:
+        return False, f"Failed to verify lock liveness for {lock_path}: {exc}"
+
+    if res.returncode not in (0, 1):
+        return False, f"fuser failed (exit {res.returncode}) while checking lock: {lock_path}"
+
+    tokens = res.stdout.strip().split()
+    if res.returncode == 0 and not tokens:
+        return False, f"fuser exited 0 with no PIDs while checking lock: {lock_path}"
+
+    for token in tokens:
+        match = _FUSER_PID_RE.match(token)
+        if not match:
+            return False, f"Unexpected fuser output while checking lock {lock_path}: {token!r}"
+        pid = int(match.group(1))
+        try:
+            os.kill(pid, 0)
+            return False, f"Refusing to remove active lock {lock_path}: held by live PID {pid}."
+        except PermissionError:
+            return False, f"Refusing to remove lock {lock_path}: PID {pid} is alive (permission denied)."
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                continue
+            return False, f"Refusing to remove lock {lock_path}: failed checking PID {pid} ({exc})."
     return True, ""
 
 
@@ -94,7 +462,7 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         return ["apt-get", "update"], dict(_ENV_SAFE), ""
 
     if action == "apt-upgrade":
-        ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
+        ok, err = _validate_apt_upgrade_tokens(rest)
         if not ok:
             return None, {}, err
         if rest:
@@ -128,6 +496,9 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
     if action == "rm-stale-lock":
         if len(rest) != 1 or rest[0] not in _ALLOWED_LOCK_FILES:
             return None, {}, f"Refusing unsupported lock path: {rest!r}"
+        ok, err = _check_lock_not_active(rest[0])
+        if not ok:
+            return None, {}, err
         return ["rm", "-f", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "repo-copy":
@@ -213,19 +584,16 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         return None, {}, f"Unsupported snapshot tool: {tool!r}"
 
     if action == "deb-install":
-        allow_downgrades = False
-        if rest and rest[0] == "--allow-downgrades":
-            allow_downgrades = True
-            rest = rest[1:]
-        if len(rest) != 1:
-            return None, {}, "deb-install expects [--allow-downgrades] <path.deb>."
-        ok, err = _validate_deb_file(rest[0])
+        allow_downgrades, deb_path, err = _parse_deb_install_args(rest)
+        if deb_path is None:
+            return None, {}, err
+        ok, err = _validate_deb_file(deb_path)
         if not ok:
             return None, {}, err
         cmd = ["apt-get", "install", "--reinstall", "-y"]
         if allow_downgrades:
             cmd.append("--allow-downgrades")
-        cmd.append(rest[0])
+        cmd.append(deb_path)
         return cmd, dict(_ENV_SAFE), ""
 
     return None, {}, f"Unsupported helper action: {action!r}"
@@ -269,7 +637,7 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 filtered.append(a)
             if len(filtered) == 1 and filtered[0].endswith(".deb") and reinstall:
                 return (["deb-install", "--allow-downgrades", filtered[0]] if allow_down else ["deb-install", filtered[0]])
-            if filtered and all(_PKG_ID_RE.match(p) and not p.startswith("-") for p in filtered):
+            if filtered and all(_APT_UPGRADE_PKG_RE.match(p) and not p.startswith("-") for p in filtered):
                 return ["apt-upgrade"] + filtered
         if args[:2] == ["remove", "-y"] and len(args) == 3:
             return ["apt-remove", args[2]]
@@ -330,8 +698,73 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
     return None
 
 
+def _exec_repo_copy(rest: Sequence[str]) -> int:
+    if len(rest) != 2:
+        sys.stderr.write("ulum-helper rejected request: repo-copy expects <src-file> <apt-source-dst>.\n")
+        return 2
+    raw, err = _read_validated_repo_copy_bytes(rest[0], rest[1])
+    if raw is None:
+        sys.stderr.write(f"ulum-helper rejected request: {err}\n")
+        return 2
+
+    dst_path = Path(rest[1])
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dst_path.parent, prefix=".ulum-repo-", delete=False) as tf:
+            tmp_name = tf.name
+            tf.write(raw)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_name, 0o644)
+        if os.path.islink(dst_path):
+            sys.stderr.write(f"ulum-helper rejected request: refusing symlink destination {rest[1]!r}\n")
+            return 2
+        os.replace(tmp_name, dst_path)
+        tmp_name = None
+        return 0
+    except OSError as exc:
+        sys.stderr.write(f"ulum-helper error writing APT source {rest[1]!r}: {exc}\n")
+        return 1
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _exec_deb_install(rest: Sequence[str]) -> int:
+    allow_downgrades, deb_path, err = _parse_deb_install_args(rest)
+    if deb_path is None:
+        sys.stderr.write(f"ulum-helper rejected request: {err}\n")
+        return 2
+    staged_deb, stage_dir, err = _stage_and_validate_deb(deb_path)
+    if staged_deb is None or stage_dir is None:
+        sys.stderr.write(f"ulum-helper rejected request: {err}\n")
+        return 2
+    try:
+        if not shutil.which("apt-get"):
+            sys.stderr.write("ulum-helper error: binary not found: apt-get\n")
+            return 127
+        cmd = ["apt-get", "install", "--reinstall", "-y"]
+        if allow_downgrades:
+            cmd.append("--allow-downgrades")
+        cmd.append(staged_deb)
+        full_env = os.environ.copy()
+        full_env.update(_ENV_SAFE)
+        proc = subprocess.run(cmd, env=full_env)
+        return proc.returncode
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "repo-copy":
+        return _exec_repo_copy(raw_args[1:])
+    if raw_args and raw_args[0] == "deb-install":
+        return _exec_deb_install(raw_args[1:])
+
     cmd, extra_env, err = resolve_helper_command(raw_args)
     if cmd is None:
         sys.stderr.write(f"ulum-helper rejected request: {err}\n")

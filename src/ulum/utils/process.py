@@ -17,6 +17,31 @@ def command_exists(binary: str) -> bool:
 def is_root() -> bool:
     return os.geteuid() == 0
 
+def _build_pkexec_cmd(full_cmd: List[str], env_prefix: List[str]) -> List[str]:
+    if HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK):
+        from ulum.utils.helper import map_command_to_helper_args
+        helper_args = map_command_to_helper_args(full_cmd)
+        if helper_args is not None:
+            return ["pkexec", str(HELPER_BIN_PATH)] + helper_args
+        if os.environ.get("ULUM_ALLOW_DIRECT_PKEXEC") != "1":
+            raise PermissionError(
+                f"Refusing direct pkexec fallback for unmapped privileged command: {full_cmd[0]!r}. "
+                "Set ULUM_ALLOW_DIRECT_PKEXEC=1 only for local development."
+            )
+        logger.warning(
+            "ULUM_ALLOW_DIRECT_PKEXEC=1 set; falling back to direct pkexec for unmapped command: %s",
+            full_cmd[0],
+        )
+    else:
+        logger.warning(
+            "ulum-helper not installed at %s; falling back to direct pkexec for: %s",
+            HELPER_BIN_PATH,
+            full_cmd[0],
+        )
+    prog = shutil.which(full_cmd[0]) or full_cmd[0]
+    return ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
+
+
 def _prepare_cmd_and_env(
     cmd: Sequence[str],
     require_root: bool = False,
@@ -44,36 +69,11 @@ def _prepare_cmd_and_env(
         env_prefix = ["env"] + [f"{k}={v}" for k, v in env.items()] if env else []
 
         if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
-            # Prefer the narrow allow-listed ulum-helper when installed on the system
-            if HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK):
-                from ulum.utils.helper import map_command_to_helper_args
-                helper_args = map_command_to_helper_args(full_cmd)
-                if helper_args is not None:
-                    full_cmd = ["pkexec", str(HELPER_BIN_PATH)] + helper_args
-                else:
-                    logger.warning("Falling back to direct pkexec for unmapped command: %s", full_cmd[0])
-                    prog = shutil.which(full_cmd[0]) or full_cmd[0]
-                    full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
-            else:
-                logger.warning("ulum-helper not installed at %s; falling back to direct pkexec for: %s", HELPER_BIN_PATH, full_cmd[0])
-                prog = shutil.which(full_cmd[0]) or full_cmd[0]
-                full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
+            full_cmd = _build_pkexec_cmd(full_cmd, env_prefix)
         elif command_exists("sudo"):
             full_cmd = ["sudo"] + env_prefix + full_cmd
         elif command_exists("pkexec"):
-            if HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK):
-                from ulum.utils.helper import map_command_to_helper_args
-                helper_args = map_command_to_helper_args(full_cmd)
-                if helper_args is not None:
-                    full_cmd = ["pkexec", str(HELPER_BIN_PATH)] + helper_args
-                else:
-                    logger.warning("Falling back to direct pkexec for unmapped command: %s", full_cmd[0])
-                    prog = shutil.which(full_cmd[0]) or full_cmd[0]
-                    full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
-            else:
-                logger.warning("ulum-helper not installed at %s; falling back to direct pkexec for: %s", HELPER_BIN_PATH, full_cmd[0])
-                prog = shutil.which(full_cmd[0]) or full_cmd[0]
-                full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
+            full_cmd = _build_pkexec_cmd(full_cmd, env_prefix)
         else:
             raise PermissionError("Root privileges required but neither 'sudo' nor 'pkexec' was found.")
 

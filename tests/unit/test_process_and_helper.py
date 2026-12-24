@@ -67,9 +67,19 @@ def test_helper_resolve_allowlist_and_rejections(tmp_path: Path):
         "apt-get", "purge", "-y", "linux-image-6.8.0-50-generic"
     ]
 
-    # Reject symlinked or tiny .deb in deb-install
+    # Valid .deb passes dpkg-deb Package=ulum check; symlinked .deb is rejected
+    pkg_dir = tmp_path / "pkg_ulum"
+    (pkg_dir / "DEBIAN").mkdir(parents=True)
+    (pkg_dir / "usr" / "share" / "ulum").mkdir(parents=True)
+    (pkg_dir / "DEBIAN" / "control").write_text(
+        "Package: ulum\nVersion: 0.4.4\nSection: admin\nPriority: optional\n"
+        "Architecture: all\nMaintainer: Test <test@example.com>\nDescription: Test\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "usr" / "share" / "ulum" / "pad.bin").write_bytes(os.urandom(2048))
     fake_deb = tmp_path / "ulum_0.4.4_all.deb"
-    fake_deb.write_bytes(b"x" * 2000)
+    build = subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(pkg_dir), str(fake_deb)], capture_output=True, text=True)
+    assert build.returncode == 0, build.stderr
     cmd_deb, _, err_deb = resolve_helper_command(["deb-install", "--allow-downgrades", str(fake_deb)])
     assert err_deb == "" and "--allow-downgrades" in cmd_deb
 

@@ -50,33 +50,35 @@ def get_protected_user_paths() -> List[Path]:
 class SafetyValidator:
     @staticmethod
     def validate_cleanup_path(path: Path | str) -> Tuple[bool, str]:
-        target = Path(path).expanduser()
-        
-        # Check system blacklist
         try:
-            target_res = target.resolve()
+            target = Path(path).expanduser()
+            resolved = target.resolve()
+        except Exception as e:
+            return False, f"Cannot resolve path '{path}': {e}"
+
+        # Check system blacklist (fail closed on any error)
+        try:
             for sys_dir in SYSTEM_BLACKLIST:
                 sys_res = sys_dir.resolve()
-                if target_res == sys_res or (sys_res != Path("/") and sys_res in target_res.parents):
+                if resolved == sys_res or (sys_res != Path("/") and sys_res in resolved.parents):
                     return False, f"Path '{target}' is a critical system directory or parent."
-        except Exception:
-            pass
+        except Exception as e:
+            return False, f"Cannot validate path '{target}' against system blacklist: {e}"
 
-        # Check protected user directories
-        for user_dir in get_protected_user_paths():
-            try:
-                if target.resolve() == user_dir.resolve():
+        # Check protected user directories (fail closed on any error)
+        try:
+            for user_dir in get_protected_user_paths():
+                if resolved == user_dir.resolve():
                     return False, f"Path '{target}' is a protected user directory."
-            except Exception:
-                pass
+        except Exception as e:
+            return False, f"Cannot validate path '{target}' against protected user directories: {e}"
 
         # Check containment within allowed cleanup bases
         try:
-            resolved = target.resolve()
+            allowed_bases = get_allowed_cleanup_bases()
         except Exception as e:
-            return False, f"Cannot resolve path '{target}': {e}"
+            return False, f"Cannot determine allowed cleanup bases: {e}"
 
-        allowed_bases = get_allowed_cleanup_bases()
         is_contained = False
         for base in allowed_bases:
             if resolved == base:
@@ -88,14 +90,12 @@ class SafetyValidator:
         if not is_contained:
             return False, f"Path '{target}' is outside permitted cleanup locations (~/.config, ~/.cache, ~/.local/share, ~/.var/app, ~/snap)."
 
-        # Check symlink boundary escapes
-        if target.is_symlink():
-            try:
-                link_dest = target.readlink()
-                resolved_link = target.resolve()
-                if not any(base in resolved_link.parents or resolved_link == base for base in allowed_bases):
-                    return False, f"Symlink '{target}' points outside allowed cleanup boundaries (targets {resolved_link})."
-            except Exception as e:
-                return False, f"Failed checking symlink target: {e}"
+        # Check symlink boundary escapes (fail closed on any error)
+        try:
+            if target.is_symlink():
+                if not any(base in resolved.parents or resolved == base for base in allowed_bases):
+                    return False, f"Symlink '{target}' points outside allowed cleanup boundaries (targets {resolved})."
+        except Exception as e:
+            return False, f"Failed checking symlink target: {e}"
 
         return True, ""

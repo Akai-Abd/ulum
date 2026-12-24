@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "main"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev desktop-file-utils lintian python3-gi python3-gi-cairo python3-pip python3-venv python3-yaml gir1.2-gtk-4.0 gir1.2-adw-1 xvfb psmisc
+
+      - name: Install Python Dependencies & Test
+        run: |
+          /usr/bin/python3 -m venv --system-site-packages .ci-venv
+          .ci-venv/bin/pip install --upgrade pip
+          .ci-venv/bin/pip install -e . pytest
+          xvfb-run -a .ci-venv/bin/pytest -v
+
+      - name: Validate Desktop Entry
+        run: desktop-file-validate assets/ulum.desktop
+
+      - name: Build Debian Package
+        run: ./scripts/build_deb.sh
+
+      - name: Lint Debian Package
+        run: |
+          set -euo pipefail
+          DEB="$(ls -1 dist/ulum_*_all.deb | sort -V | tail -n 1)"
+          lintian --fail-on error "$DEB"
+
+      - name: Smoke Test Debian Package & ulum-helper
+        run: |
+          set -euo pipefail
+          DEB="$(ls -1 dist/ulum_*_all.deb | sort -V | tail -n 1)"
+          sudo apt-get install -y "$PWD/$DEB"
+          test -x /usr/bin/ulum-helper
+          grep -q 'python3 -I -m ulum.utils.helper' /usr/bin/ulum-helper
+          check_reject() {
+            local rc=0
+            set +e
+            "$@"
+            rc=$?
+            set -e
+            if [ "$rc" -ne 2 ]; then
+              echo "Expected exit code 2 for: $* (got $rc)" >&2
+              exit 1
+            fi
+          }
+          check_reject sudo /usr/bin/ulum-helper repo-copy /etc/shadow /etc/apt/sources.list.d/evil.list
+          test ! -e /etc/apt/sources.list.d/evil.list
+          check_reject sudo /usr/bin/ulum-helper apt-upgrade curl-
+          check_reject sudo /usr/bin/ulum-helper apt-upgrade curl/experimental
+          sudo dpkg -r ulum

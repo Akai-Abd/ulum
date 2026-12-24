@@ -38,7 +38,10 @@ def test_item9_self_updater_handles_unwritable_rollback_dir(tmp_path, monkeypatc
     mock_resp.read.side_effect = [fake_content, b""]
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch("urllib.request.urlopen", return_value=mock_resp), \
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = mock_resp
+
+    with patch("urllib.request.build_opener", return_value=mock_opener), \
          patch("ulum.utils.self_update.run_cmd", return_value=subprocess.CompletedProcess(["cmd"], 0, "ok", "")), \
          patch("subprocess.run", side_effect=AssertionError("dpkg-repack must not run when rollback_dir is unwritable")):
         res = SelfUpdater.apply_update(

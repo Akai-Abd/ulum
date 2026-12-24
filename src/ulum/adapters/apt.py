@@ -207,7 +207,18 @@ class AptAdapter(BaseAdapter):
                 return ExecutionResult(success=False, exit_code=130, stdout=ref_res.stdout, stderr="Operation cancelled by user.", error_summary="Operation cancelled by user.")
             if ref_res.returncode != 0:
                 from ulum.utils.logging import logger
-                logger.warning("Pre-upgrade apt-get update exited %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
+                detail = (ref_res.stderr or "").strip() or (ref_res.stdout or "").strip() or f"exit {ref_res.returncode}"
+                err_msg = f"Failed to refresh APT package lists (apt-get update exited {ref_res.returncode}): {detail}"
+                logger.warning("%s", err_msg)
+                if on_line:
+                    on_line(f"[APT] {err_msg}")
+                return ExecutionResult(
+                    success=False,
+                    exit_code=ref_res.returncode,
+                    stdout=ref_res.stdout or "",
+                    stderr=ref_res.stderr or err_msg,
+                    error_summary=err_msg,
+                )
         cmd = self.build_update_command(targets)
         env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
         if use_stream:

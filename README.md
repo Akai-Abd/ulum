@@ -2,8 +2,8 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-0.8.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.8.0)
-[![Tests](https://img.shields.io/badge/tests-201%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Version](https://img.shields.io/badge/version-0.8.1-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.8.1)
+[![Tests](https://img.shields.io/badge/tests-252%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -45,6 +45,7 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 - **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, `~/.cache`, and `~/.local/state` for orphaned folders and configuration files left behind after uninstalls, with expanded desktop/system directory protection.
 - **Native GTK4 + Libadwaita Desktop GUI**: Modular GTK 4.14 + Libadwaita 1.5 interface (`src/ulum/gui/widgets.py` + `src/ulum/gui/views/`, `Adw.NavigationSplitView` with 7 sidebar views, contextual HeaderBar primary action & primary menu, `Adw.Breakpoint` collapse, sortable two-line `Gtk.ColumnView` tables with `Gtk.SortListModel` & lazy tooltips, unified wrapping filter strips, contextual bottom `SelectionBar`, `Gtk.Stack` loading/empty/filtered states, source-failure `Adw.Banner`, Ignored Leftovers restore UI, rollback availability guard, balanced 2×2 Home grid, keyboard accelerators + `Gtk.ShortcutsWindow`, `Adw.AlertDialog` confirmations, `Adw.ToastOverlay`, transparent Health Score breakdown 0–100, legacy NVIDIA `GSK_RENDERER=gl` workaround, and zero WebKit2/HTTP server dependencies).
 - **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and complete removal of the legacy local HTTP API server / WebKit2 attack surface (v0.6.0).
+- **v0.8.1 Security, Data-Safety & Packaging Hardening**: Hardened `ulum-helper` (`python3 -I`, strict `repo-copy` content/owner/origin checks, `deb-install` ancestor/staging checks, `apt-upgrade` regex rejecting removals/pocket switches, and `rm-stale-lock` liveness re-check via `fuser`), fail-closed direct `pkexec` refusal when `ulum-helper` is installed, hop-by-hop HTTPS redirect host pinning (`api.github.com` / `ALLOWED_DOWNLOAD_HOSTS`) with strict labeled SHA256 parsing and `O_NONBLOCK` post-archive re-verification, fail-closed `SafetyValidator` + `safe_remove_path()` (top-level `O_NOFOLLOW` + `(st_dev, st_ino)` check before `shutil.rmtree()`), expanded case-insensitive leftover and `.desktop` `StartupWMClass`/`Exec` protections, corrupt `config.toml` preservation (`ConfigCorruptError`) with `NamedTemporaryFile` atomic saves, SQLite `busy_timeout = 5000`, pre-migration `.bak-v<old>` backups, rotating logs (`~/.local/state/ulum/ulum.log`, 1 MB × 3, skipping root writes to user homes), standalone primitives `OperationLock` (`fcntl.flock`) and `Repository.prune_history()` (wiring into CLI/GUI/orchestrator callers is follow-up work), family-based `SUPPORTED_DISTROS` (`22*`, `24.04*`), `dpkg/status` `mtime` cache invalidation, empty-scan inventory guard, `apt-get update` failure surfacing, and `lintian`-clean `.deb` packaging (`postinst`/`prerm`, `pkexec`/`psmisc` deps providing `fuser` for `rm-stale-lock`, Debian changelog, single-category `assets/ulum.desktop`) gated by SHA-pinned PR & release CI workflows with real `.deb` + `ulum-helper` smoke tests.
 - **Comprehensive 8-Point Health Diagnostics (`ulum doctor [--json]`)**: Full-system health audit inspecting OS distribution, package managers, repository health, `/boot` partition, SQLite schema integrity, stale lock resolution, inventory scan freshness, and release updates.
 - **Native Dependency Inspection**: Inspect package dependencies and installed reverse-dependencies before modifying the system.
 - **Local SQLite Tracking**: Maintains a persistent local inventory and auditable history of updates, removals, and discovered cleanup candidates.
@@ -86,9 +87,9 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.8.0_all.deb
+sudo dpkg -i ulum_0.8.1_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.8.0_all.deb
+sudo dpkg -i dist/ulum_0.8.1_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -117,10 +118,10 @@ Running ULUM Health Diagnostics (8-Point Checklist)...
 ✓ 2. Package Managers: Available: APT, FLATPAK, SNAP, APPIMAGE
 ✓ 3. Repository Health: 24 active sources across 6 files
 ✓ 4. /boot Partition & Kernel Health: 480 MB free (48.0%), 3 kernels installed (Booted: 6.8.0-49-generic)
-✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v3, 64.0 KB, Integrity: OK)
+✓ 5. Database Storage: ~/.local/share/ulum/ulum.db (Schema v4, 64.0 KB, Integrity: OK)
 ✓ 6. Package Manager Locks: No active or stale package manager locks detected
 ✓ 7. Inventory & Scan Freshness: Inventory scan completed 0.4 hours ago
-✓ 8. ULUM Version & Updates: v0.6.2 (Up to date)
+✓ 8. ULUM Version & Updates: v0.8.1 (Up to date)
 
 ✓ All diagnostic checks passed (System Healthy).
 ```
@@ -134,7 +135,7 @@ All **20** registered `ulum` commands:
 | Command | Description |
 | :--- | :--- |
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
-| `ulum version` | Display the installed ULUM version (`0.8.0`). |
+| `ulum version` | Display the installed ULUM version (`0.8.1`). |
 | `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (includes reboot-required status in `/boot` details). |
 | `ulum scan` | Index all installed packages across APT, Flatpak, Snap, and AppImage into local inventory. |
@@ -166,9 +167,6 @@ ulum gui
 ./run_gui.sh
 ```
 
-> [!NOTE]
-> The descriptions below include the **unreleased** GTK4 + Libadwaita UI/UX overhaul on the current branch (`2026-12-25-ui-ux-overhaul`). `v0.8.0` remains the latest shipped release tag and `.deb` download.
-
 - **Modular Responsive Split-View Shell & HeaderBar**: Built on `Adw.Application` + `Adw.ApplicationWindow` with modular `src/ulum/gui/widgets.py` and `src/ulum/gui/views/` (`home.py`, `updates.py`, `installed.py`, `leftovers.py`, `doctor.py`, `history.py`, `settings.py`). Features `Adw.NavigationSplitView` (7 sidebar views with live update/leftover badges), contextual HeaderBar primary action button, Primary Menu (**View Last Log**, **Keyboard Shortcuts**, **About ULUM**), automatic `Adw.Breakpoint` collapse (`max-width: 720sp`), `Adw.ViewStack`, wrapping `Gtk.FlowBox` action bars, and markup-safe `Adw.ToastOverlay` feedback pills (`set_use_markup(False)`).
 - **Keyboard Shortcuts & Live Operation Drawer**: Global accelerators registered in `src/ulum/gui/shortcuts.py` (`F5`/`Ctrl+R` refresh, `Ctrl+F` focus search, `Ctrl+1..7` view navigation, `Ctrl+?` shortcuts window, `Ctrl+Q` quit, `Escape` clear search/selection or close drawer) paired with a native `Gtk.ShortcutsWindow`. The collapsible bottom **Operation Drawer** (`Gtk.Revealer`) includes **Copy Log**, `.error` progress bar styling on failure, `.destructive-action` **Cancel** button, smart scroll lock (auto-scrolls only near the bottom), preserved last log via **View Last Log**, auto-close on success/cancel, error auto-expand, and completion `Adw.AlertDialog` popups.
 - **Home (Bento Dashboard)**: Dismissible **Reboot Required** `Adw.Banner`, Hero Health Score (`Gtk.LevelBar` 0–100 with status chip, **Check Updates** / **Update All (N)** actions, `"Checked … · Scanned …"` freshness readout, snapshot readiness badge, and clickable deduction fix chips), theme-safe urgency metric pills (`Security`, `Critical`, `Feature`, `Other`), balanced 2×2 `Gtk.Grid` collapsing to 1 column under `720sp` (`/boot` gauge, Quick Actions with **Clean Orphans & Cache**, Repository Health, Residual Storage with **Scan Now**), and **Recent System Operations** with status icons and relative timestamps.
@@ -192,7 +190,7 @@ ULUM treats user data and system stability with the highest priority:
 
 1. **System Directory Blacklist**: Never modifies or deletes core system roots (`/`, `/bin`, `/boot`, `/etc`, `/usr`, `/var`, etc.).
 2. **Protected User Directories**: Shields personal directories (`~/Documents`, `~/Downloads`, `~/Desktop`, `.bashrc`, etc.) from cleanup routines.
-3. **Boundary & Symlink Containment**: Residual scanning is strictly constrained to safe candidate paths (`~/.var/app`, `~/snap`, `~/.config`, `~/.cache`). Symlinks targeting locations outside permitted bases are automatically rejected.
+3. **Boundary & Symlink Containment**: Residual scanning targets `~/.var/app`, `~/snap`, `~/.config`, `~/.cache`, and `~/.local/state`, and `SafetyValidator` permits cleanup only inside those bases plus `~/.local/share`. Symlinks targeting locations outside permitted bases are automatically rejected.
 4. **Active Verification**: Before any leftover folder is recommended for deletion, ULUM validates with native package managers (`flatpak info`, `snap list`, `dpkg`) to ensure the owning application is not currently installed.
 5. **Prompt Confirmation**: Interactive CLI prompts and GUI confirmation modals summarize commands, exact file paths, and estimated freed space before any destructive action.
 
@@ -203,13 +201,12 @@ ULUM treats user data and system stability with the highest priority:
 Run the comprehensive unit and integration test suite:
 
 ```bash
-source .venv/bin/activate
-PYTHONPATH=src xvfb-run -a pytest -v
+xvfb-run -a pytest -v
 ```
 
 ```text
-211 passed (includes tests/unit/test_ui_ux_overhaul.py with 46 GTK4 UI/UX overhaul tests,
-plus tests/unit/test_v080_features.py, tests/unit/test_gui.py, and all core/CLI/integration suites)
+252 passed (46 in tests/unit/test_ui_ux_overhaul.py, 41 in tests/unit/test_v081_security_and_safety.py,
+10 in tests/unit/test_v080_features.py, 8 in tests/unit/test_gui.py, and all core/CLI/integration suites)
 ```
 
 ---

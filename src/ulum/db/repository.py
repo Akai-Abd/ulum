@@ -12,6 +12,14 @@ from ulum.core.models import (
 )
 
 class Repository:
+    _HISTORY_TABLES = (
+        "update_history",
+        "removal_history",
+        "operation_history",
+        "kernel_cleans",
+        "self_updates",
+    )
+
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         self._lock = threading.RLock()
@@ -622,3 +630,20 @@ class Repository:
                     ),
                 )
                 return cursor.lastrowid or 0
+
+    def prune_history(self, max_rows: int = 1000) -> int:
+        """Keep only the newest max_rows records in each append-only history table."""
+        if max_rows < 0:
+            raise ValueError("max_rows must be non-negative")
+        total_pruned = 0
+        with self._lock:
+            with self.conn:
+                for table in self._HISTORY_TABLES:
+                    cursor = self.conn.execute(
+                        f"DELETE FROM {table} WHERE id NOT IN ("
+                        f"SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
+                        (max_rows,),
+                    )
+                    if cursor.rowcount and cursor.rowcount > 0:
+                        total_pruned += cursor.rowcount
+        return total_pruned

@@ -1,21 +1,85 @@
+import os
 import sqlite3
+import stat
+import tempfile
+from pathlib import Path
+
 from ulum.utils.logging import logger
 
 CURRENT_SCHEMA_VERSION = 4
+
 
 def _get_user_version(conn: sqlite3.Connection) -> int:
     cursor = conn.execute("PRAGMA user_version")
     row = cursor.fetchone()
     return int(row[0]) if row else 0
 
+
 def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
     conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _get_main_db_path(conn: sqlite3.Connection) -> Path | None:
+    for entry in conn.execute("PRAGMA database_list").fetchall():
+        if entry[1] == "main" and entry[2]:
+            return Path(entry[2])
+    return None
+
+
+def _backup_before_migration(conn: sqlite3.Connection, old_version: int) -> Path | None:
+    """Create an atomic SQLite backup (<db>.bak-v<old>) before upgrading schema."""
+    db_path = _get_main_db_path(conn)
+    if db_path is None or not db_path.exists():
+        return None
+
+    backup_path = Path(f"{db_path}.bak-v{old_version}")
+    try:
+        st = os.lstat(backup_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+        logger.warning(
+            "Preserving existing pre-migration database backup: %s", backup_path
+        )
+        return backup_path
+
+    tmp_path: Path | None = None
+    backup_conn: sqlite3.Connection | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=db_path.parent,
+            prefix=f".{db_path.name}.bak-v{old_version}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+        backup_conn = sqlite3.connect(str(tmp_path))
+        conn.backup(backup_conn)
+        backup_conn.close()
+        backup_conn = None
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, backup_path)
+        tmp_path = None
+        logger.info("Created pre-migration database backup: %s", backup_path)
+        return backup_path
+    finally:
+        if backup_conn is not None:
+            backup_conn.close()
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 def run_migrations(conn: sqlite3.Connection) -> None:
     """Run all pending schema migrations sequentially."""
     current_version = _get_user_version(conn)
     if current_version >= CURRENT_SCHEMA_VERSION:
         return
+
+    if current_version > 0:
+        _backup_before_migration(conn, current_version)
 
     with conn:
         if current_version < 1:

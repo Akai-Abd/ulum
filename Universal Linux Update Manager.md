@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.8.0 (updated with unreleased UI/UX overhaul on `2026-12-25-ui-ux-overhaul`)  
-**Status:** Unreleased UI/UX overhaul on top of v0.8.0 baseline (Modular GTK4 + Libadwaita GUI overhaul — **201/201 tests passing**; `v0.8.0` remains the latest shipped release tag)  
+**Document version:** 0.8.1  
+**Status:** Release v0.8.1 (Security, data-safety, reliability, packaging/CI hardening & GTK4 + Libadwaita UI/UX overhaul — **252/252 tests passing**)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -77,8 +77,8 @@ The initial product will not:
 
 | Distribution | Priority | Initial support expectation |
 |---|---|---|
-| Linux Mint 22–22.3 | Primary | Supported in `SUPPORTED_DISTROS` (`22`, `22.1`, `22.2`, `22.3`) |
-| Ubuntu 24.04–24.04.3 LTS | Primary | Supported in `SUPPORTED_DISTROS` (`24.04`, `24.04.1`, `24.04.2`, `24.04.3`) |
+| Linux Mint 22–22.x | Primary | Supported in `SUPPORTED_DISTROS` via family pattern (`"22*"`) |
+| Ubuntu 24.04–24.04.x LTS | Primary | Supported in `SUPPORTED_DISTROS` via family pattern (`"24.04*"`) |
 | Ubuntu 26.04 LTS | Later validation | Compatibility testing before claiming support |
 | Debian 12/13 | Secondary | APT adapter validation |
 | Fedora | Future | DNF adapter |
@@ -455,7 +455,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Dashboard UI Polish (`gui/window.py`)**: Switched pill, badge, and table cell colors to Libadwaita theme-safe semantic tokens (`@error_color`, `@warning_color`, `@accent_color`, `@success_color`); added Home Hero **Check Updates** / **Update All (N)** actions, `"Checked … · Scanned …"` freshness readout, snapshot readiness badge, and clickable deduction fix chips; removed `set_homogeneous(True)` on the Home bento grid for balanced card heights and replaced the duplicate Leftovers quick action with **Clean Orphans & Cache**; added `Adw.StatusPage` empty states across Updates, Installed, and Leftovers; added status icons and relative timestamps to Recent Operations; and color-coded Updates `Urgency` and `Status` cells.
 - **Stable / Nightly Self-Update Channel (`core/config.py`, `utils/self_update.py`, `cli/app.py`, `gui/window.py`, `.github/workflows/release.yml`)**: Added persisted `update_channel` (`"stable"` | `"nightly"`), `--channel` on `ulum self-update`, an **Update Channel** `Adw.ComboRow` in Settings, and extended GitHub Actions CI to publish rolling `nightly` pre-releases on pushes to `main` (after `pytest` passes) with `make_latest: "false"` alongside normal `v*` tag releases.
 
-### 7.24 GTK4 + Libadwaita UI/UX overhaul (Unreleased on `2026-12-25-ui-ux-overhaul`, on top of v0.8.0)
+### 7.24 GTK4 + Libadwaita UI/UX overhaul (v0.8.1)
 
 - **Modular GUI Views & Shared Widgets (`src/ulum/gui/widgets.py`, `src/ulum/gui/views/`)**: Split view construction and reusable builders out of `window.py` into `widgets.py` and `views/{home,updates,installed,leftovers,doctor,history,settings}.py`.
 - **Contextual HeaderBar Action & Primary Menu (`src/ulum/gui/window.py`)**: Added a view-contextual HeaderBar primary action button and a primary menu containing **View Last Log**, **Keyboard Shortcuts**, and **About ULUM**.
@@ -467,6 +467,27 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Operation Drawer, Changelog Copy & History Ergonomics (`drawer.py`, `dialogs.py`, `models.py`, `views/history.py`, `window.py`)**: Added **Copy Log**, `.error` progress bar styling, `.destructive-action` Cancel styling, smart scroll lock, and preserved last log (**View Last Log**) in `OperationDrawer`; added a **Copy** button in `show_changelog_dialog()`; and added History search, refresh, color-coded status column, and `show_history_error_dialog()` with **Copy**.
 - **Contrast, Dialog Layout & Markup Safety (`dialogs.py`, `window.py`)**: Refined semantic status contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, converted the orphan autoremove checkbox to an `Adw.ActionRow` prefix widget, enabled `set_use_markup(False)` on `Adw.Toast`, and updated stale schema copy.
 
+### 7.25 Security, data-safety, reliability & packaging/CI hardening (v0.8.1)
+
+- **Privilege-Boundary & Helper Hardening (`src/ulum/utils/helper.py`, `src/ulum/utils/process.py`, `scripts/build_deb.sh`)**:
+  - Run `/usr/bin/ulum-helper` under isolated mode (`python3 -I -m ulum.utils.helper`).
+  - Hardened `repo-copy` with owner UID checks, approved source locations (blocking non-`/tmp` `TMPDIR` root bypasses; allowing only `/tmp` when running as root), size caps (`_MAX_APT_SOURCE_BYTES`), and strict APT `.list` / DEB822 field & URI scheme validation.
+  - Hardened `deb-install` with ancestor symlink/world-writable checks, staging, and size limits (`_MAX_DEB_BYTES`).
+  - Hardened `apt-upgrade` with `_APT_UPGRADE_PKG_RE` to block removal suffixes (e.g. `curl-`) and pocket switches (e.g. `curl/experimental`).
+  - Re-checked lock liveness via `fuser` inside `rm-stale-lock` (handling empty stdout and PID parsing safely).
+  - Updated `_build_pkexec_cmd()` in `process.py` to fail closed (refuse direct `pkexec` fallback when `/usr/bin/ulum-helper` is installed unless `ULUM_ALLOW_DIRECT_PKEXEC=1` is explicitly set for local dev).
+- **Self-Update Integrity (`src/ulum/utils/self_update.py`)**: Added `_is_allowed_https_url()`, `_PinnedRedirectHandler`, and `_open_pinned_url()` to enforce HTTPS and pin redirects hop-by-hop (`api.github.com` for API checks, `ALLOWED_DOWNLOAD_HOSTS` for `.deb` downloads); tightened release-note SHA256 parsing to require an explicit `SHA256`/`SHA-256` label; and re-verified the downloaded `.deb` using `_sha256_file()` (`O_NOFOLLOW | O_NONBLOCK`, regular-file check) after rollback archiving before privileged installation.
+- **Fail-Closed Path Safety, Leftovers & Config Preservation (`safety.py`, `fs.py`, `executor.py`, `leftovers.py`, `config.py`)**:
+  - `SafetyValidator.validate_cleanup_path()` now fails closed on any exception across path resolution, system blacklist, protected user paths, cleanup base lookup, and symlink checks.
+  - Replaced direct `shutil.rmtree()` in `RemovalExecutor` with `safe_remove_path()`, which performs a top-level `_open_dir_nofollow()` (`O_NOFOLLOW`) + `(st_dev, st_ino)` check before `shutil.rmtree()`.
+  - Expanded `GENERIC_SYSTEM_DIRS` (case-insensitive) to protect developer/browser/security/container folders (`git`, `Code`, `ssh`, `gnupg`, `keyrings`, `mozilla`, `google-chrome`, `BraveSoftware`, `JetBrains`, `docker`, `obs-studio`, `discord`, `VirtualBox`, `go-build`, `npm`, `cargo`, `rustup`) and checked `.desktop` `StartupWMClass`/`Exec` tokens before classifying leftovers.
+  - Protected corrupt `config.toml` files via `ConfigCorruptError` (refusing silent overwrites until fixed or removed) and wrote updates atomically using `NamedTemporaryFile`.
+- **Concurrency, Persistence, Logging & Cache Correctness (`database.py`, `migrations.py`, `repository.py`, `oplock.py`, `logging.py`, `system.py`, `orchestrator.py`, `apt.py`)**:
+  - Added `PRAGMA busy_timeout = 5000`, atomic pre-migration SQLite backups (`<db>.bak-v<old>`, preserving existing non-empty backups), `Repository.prune_history(max_rows=1000)`, and cross-process `OperationLock` (`fcntl.flock`) (both ship as standalone primitives; wiring into CLI/GUI/orchestrator callers is follow-up work).
+  - Added `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) while skipping user-home log writes when running elevated for a desktop user (`PKEXEC_UID` / `SUDO_USER`).
+  - Switched `SUPPORTED_DISTROS` to family matching (`"22*"`, `"24.04*"`), invalidated update caches when `/var/lib/dpkg/status` `mtime` is newer than `last_check_at`, preserved existing inventory rows on unexpected empty adapter scans, and surfaced non-zero bulk `apt-get update` refresh errors as failed `ExecutionResult`s.
+- **Packaging & CI Verification (`scripts/build_deb.sh`, `assets/ulum.desktop`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Added `pkexec` and `psmisc` (provides `fuser` for `rm-stale-lock`) dependencies, executable `postinst`/`prerm` maintainer scripts, generated Debian changelog + copyright docs, normalized file permissions, fixed `assets/ulum.desktop` to `Categories=System;PackageManager;`, pinned GitHub Actions to commit SHAs, added PR CI (`.github/workflows/ci.yml`), and gated both CI and release workflows on `pytest`, `desktop-file-validate`, `lintian --fail-on error`, and a real `dpkg`/APT install + `/usr/bin/ulum-helper` rejection smoke test.
+
 ## 8. CLI command specification
 
 Executable: `ulum` (**20** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
@@ -474,7 +495,7 @@ Executable: `ulum` (**20** implemented commands in `src/ulum/cli/app.py`, plus `
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.8.0`) |
+| `ulum version` | Show ULUM version (`0.8.1`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with per-source timings, download estimates, reboot status, and JSON output |
@@ -707,13 +728,13 @@ An adapter must declare unsupported operations rather than pretending to support
 | CLI framework | Typer (`>=0.12.0`) |
 | Terminal rendering | Rich (`>=13.0.0`) |
 | Desktop GUI | Native GTK 4.14 + Libadwaita 1.5 (`gir1.2-gtk-4.0`, `gir1.2-adw-1`, PyGObject) |
-| Database | SQLite (WAL mode, foreign keys enabled, Schema v3, 12 tables) |
+| Database | SQLite (WAL mode, foreign keys enabled, Schema v4, 12 tables) |
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
-| Logging | Python standard logging |
-| Testing | Pytest (108 tests across 13 modules) |
+| Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
+| Testing | Pytest (252 tests across 22 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
-| Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/release.yml`) |
+| Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
 Python is recommended for the first implementation because it integrates well with Linux command-line tools and supports rapid adapter development. A later Rust implementation is optional, not a requirement.
 
