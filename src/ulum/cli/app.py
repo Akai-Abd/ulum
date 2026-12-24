@@ -31,6 +31,102 @@ from ulum.removal.leftovers import LeftoverScanner
 from ulum.removal.safety import SafetyValidator
 from ulum.utils.self_update import SelfUpdater
 
+_KERNEL_PACKAGE_TOKENS = ("linux-image-", "linux-headers-", "linux-generic", "linux-hwe")
+
+
+def _targets_include_kernel(targets: list[str]) -> bool:
+    return any(
+        any(tok in target.lower() for tok in _KERNEL_PACKAGE_TOKENS)
+        for target in targets
+    )
+
+
+def _evaluate_preflight_safe(
+    targets: list[str],
+    total_download_bytes: int,
+    includes_kernel: bool = False,
+) -> dict:
+    try:
+        from ulum.core import preflight as preflight_mod
+        return preflight_mod.evaluate_preflight(
+            targets,
+            total_download_bytes=total_download_bytes,
+            includes_kernel=includes_kernel,
+        )
+    except Exception:
+        return {
+            "metered": {"metered": False, "source": "unknown", "detail": "error"},
+            "power": {"on_ac": None, "battery_percent": None, "source": "unknown"},
+            "running_apps": [],
+            "warnings": [],
+            "has_critical_warning": False,
+        }
+
+
+def _resolve_update_targets(
+    orc: Orchestrator,
+    identifier: Optional[str],
+    source: Optional[str],
+    security_only: bool,
+) -> list[str]:
+    if identifier:
+        return [identifier]
+    try:
+        pending = orc.repo.get_updates(source=source)
+    except Exception:
+        pending = []
+    if security_only:
+        pending = [u for u in pending if is_security_only(u.get("urgency", "Unknown"))]
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for row in pending:
+        src_name = row.get("source")
+        pkg_id = row.get("package_id")
+        if not src_name or not pkg_id:
+            continue
+        qid = f"{src_name}:{pkg_id}"
+        if qid not in seen:
+            seen.add(qid)
+            resolved.append(qid)
+    return resolved
+
+
+def _is_critical_without_skipped(
+    pf: dict,
+    remaining_targets: list[str],
+    total_bytes: int,
+    is_large_download: bool,
+    skipped_lower: set[str],
+) -> bool:
+    if is_large_download:
+        return True
+    from ulum.core.preflight import (
+        BATTERY_CRITICAL_PERCENT,
+        BATTERY_KERNEL_CRITICAL_PERCENT,
+        LARGE_DOWNLOAD_BYTES,
+    )
+
+    metered = pf.get("metered") or {}
+    if metered.get("metered") is True and (total_bytes > LARGE_DOWNLOAD_BYTES or total_bytes <= 0):
+        return True
+    if metered.get("source") == "unknown" and total_bytes > LARGE_DOWNLOAD_BYTES:
+        return True
+
+    power = pf.get("power") or {}
+    on_ac = power.get("on_ac")
+    battery_percent = power.get("battery_percent")
+    if on_ac is False and battery_percent is not None:
+        if battery_percent < BATTERY_CRITICAL_PERCENT:
+            return True
+        if battery_percent < BATTERY_KERNEL_CRITICAL_PERCENT and _targets_include_kernel(remaining_targets):
+            return True
+
+    for app_entry in pf.get("running_apps") or []:
+        qid = str(app_entry.get("qualified_id", "")).lower()
+        if qid not in skipped_lower and qid.startswith("snap:"):
+            return True
+    return False
+
 app = typer.Typer(
     name="ulum",
     help="Universal Linux Update Manager: Orchestrates updates and safe removals across APT, Flatpak, and Snap.",
@@ -92,6 +188,12 @@ def check_cmd(
             updates = [u for u in updates if is_security_only(getattr(u, "urgency", "Unknown"))]
             deferred = [u for u in deferred if is_security_only(getattr(u, "urgency", "Unknown"))]
         dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
+        update_targets = [u.application.qualified_id for u in updates]
+        pf = _evaluate_preflight_safe(
+            update_targets,
+            total_download_bytes=int(dl_summary.get("total_bytes", 0) or 0),
+            includes_kernel=_targets_include_kernel(update_targets),
+        )
         payload = {
             "updates": [
                 {
@@ -125,6 +227,7 @@ def check_cmd(
             "count": len(updates),
             "source_status": detailed.get("source_status", {}),
             "download_summary": dl_summary,
+            "preflight": pf,
             "reboot_required": get_reboot_status(),
             "is_cached": detailed.get("is_cached", False),
             "cache_age_seconds": detailed.get("cache_age_seconds", 0.0),
@@ -160,10 +263,19 @@ def check_cmd(
         print_deferred_updates_table(deferred)
     if updates:
         dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
+        update_targets = [u.application.qualified_id for u in updates]
+        pf = _evaluate_preflight_safe(
+            update_targets,
+            total_download_bytes=int(dl_summary.get("total_bytes", 0) or 0),
+            includes_kernel=_targets_include_kernel(update_targets),
+        )
+        pf_warnings = pf.get("warnings") or []
         if dl_summary["total_bytes"] > 0:
             console.print(f"  • [cyan]Estimated Download Size:[/cyan] [bold]{dl_summary['formatted_size']}[/bold]")
-            if dl_summary["is_large_download"]:
+            if dl_summary["is_large_download"] and not any("large download" in w.lower() for w in pf_warnings):
                 console.print(f"    [bold yellow]⚠️ {dl_summary['warning']}[/bold yellow]")
+        for warning in pf_warnings:
+            console.print(f"  [bold yellow]⚠ {warning}[/bold yellow]")
 
     reboot = get_reboot_status()
     if reboot["required"]:
@@ -256,6 +368,7 @@ def update_cmd(
     security_only: bool = typer.Option(False, "--security-only", help="Update only Security and Critical updates"),
     dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Simulate update without modifying the system"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip interactive confirmation"),
+    skip_running: bool = typer.Option(False, "--skip-running", help="Skip packages whose application is currently running"),
 ):
     """Update a specific application, a single source, or all eligible software."""
     if not identifier and not all_packages and not source and not security_only:
@@ -272,6 +385,12 @@ def update_cmd(
     if security_only:
         console.print("[bold cyan]Filtering exclusively to Security and Critical updates (APT-only)...[/bold cyan]")
 
+    dl_summary = {
+        "total_bytes": 0,
+        "formatted_size": "0.0 B",
+        "is_large_download": False,
+        "warning": None,
+    }
     has_critical_warning = False
     if not identifier and not dry_run:
         dl_summary = orc.get_update_download_summary()
@@ -279,12 +398,62 @@ def update_cmd(
             has_critical_warning = True
             console.print(f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required.")
 
+    skipped_targets: list[str] = []
+    if not dry_run or skip_running:
+        resolved_targets = _resolve_update_targets(orc, identifier, source, security_only)
+        total_bytes = int(dl_summary.get("total_bytes", 0) or 0)
+        pf = _evaluate_preflight_safe(
+            resolved_targets,
+            total_download_bytes=total_bytes,
+            includes_kernel=_targets_include_kernel(resolved_targets),
+        )
+        effective_warnings = list(pf.get("warnings") or [])
+        if skip_running and pf.get("running_apps") and resolved_targets:
+            running_ids = {
+                str(app_entry.get("qualified_id", "")).lower()
+                for app_entry in pf["running_apps"]
+            }
+            skipped_targets = [t for t in resolved_targets if t.lower() in running_ids]
+            if skipped_targets:
+                remaining_targets = [t for t in resolved_targets if t.lower() not in running_ids]
+                console.print(
+                    f"[bold yellow]Skipping running app(s):[/bold yellow] {', '.join(skipped_targets)}"
+                )
+                if not remaining_targets:
+                    console.print("[green]✓ All target package(s) are currently running; nothing to update.[/green]")
+                    return
+                targets = remaining_targets
+                skipped_lower = {s.lower() for s in skipped_targets}
+                effective_warnings = [
+                    w for w in effective_warnings
+                    if not any(sk in w.lower() for sk in skipped_lower)
+                ]
+                has_critical_warning = _is_critical_without_skipped(
+                    pf,
+                    remaining_targets,
+                    total_bytes,
+                    bool(dl_summary.get("is_large_download")),
+                    skipped_lower,
+                )
+            else:
+                has_critical_warning = bool(
+                    has_critical_warning or pf.get("has_critical_warning")
+                )
+        else:
+            has_critical_warning = bool(
+                has_critical_warning or pf.get("has_critical_warning")
+            )
+        for warning in effective_warnings:
+            console.print(f"[bold yellow]⚠ {warning}[/bold yellow]")
+
     if not dry_run and should_prompt_update_confirmation(
         orc.config.require_confirmation,
         has_critical_warning,
         yes_flag=yes,
     ):
-        if security_only:
+        if skipped_targets and targets:
+            target_desc = ", ".join(targets[:5]) + (f" (+{len(targets) - 5} more)" if len(targets) > 5 else "")
+        elif security_only:
             target_desc = "all pending SECURITY and CRITICAL packages"
         else:
             target_desc = identifier or (f"all {source} packages" if source else "ALL eligible packages")
@@ -338,6 +507,17 @@ def remove_cmd(
     except Exception as e:
         console.print(f"[bold red]Error planning removal:[/bold red] {e}")
         raise typer.Exit(code=1)
+
+    try:
+        from ulum.core import preflight as preflight_mod
+        running = preflight_mod.find_running_apps([app_rec.qualified_id])
+        if running:
+            pids = ", ".join(str(r["pid"]) for r in running)
+            plan.safety_warnings.append(
+                f"Application {app_rec.qualified_id} is currently running (PID {pids}); close it before removing."
+            )
+    except Exception:
+        pass
 
     print_removal_plan(plan)
 

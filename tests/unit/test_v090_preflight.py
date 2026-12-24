@@ -460,3 +460,354 @@ def test_check_metered_connection_pins_lc_all_c_for_nmcli():
     assert res["metered"] is True
     assert mock_run.call_args.kwargs.get("env") == {"LC_ALL": "C"}
 
+
+# --- Task 7: Wire Pre-Flight Guards into CLI, JSON Output & GUI ---
+
+
+def test_check_json_includes_preflight_field():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    fake_detailed = {
+        "updates": [],
+        "deferred_updates": [],
+        "source_status": {},
+        "download_summary": {
+            "total_bytes": 0,
+            "formatted_size": "0.0 B",
+            "is_large_download": False,
+            "warning": None,
+            "breakdown": {},
+        },
+        "is_cached": False,
+        "cache_age_seconds": 0.0,
+    }
+    fake_pf = {
+        "metered": {"metered": False, "source": "unknown", "detail": ""},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [],
+        "warnings": [],
+        "has_critical_warning": False,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf):
+        mock_orc.return_value.check_updates_detailed.return_value = fake_detailed
+        res = runner.invoke(app, ["check", "--json"])
+    assert res.exit_code == 0
+    import json
+    data = json.loads(res.stdout)
+    assert "preflight" in data and "deferred_updates" in data
+
+
+def test_update_skip_running_excludes_active_snap_targets():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    fake_pf = {
+        "metered": {"metered": False, "source": "unknown", "detail": ""},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [{"qualified_id": "snap:firefox", "pid": 42, "comm": "firefox"}],
+        "warnings": ["firefox running"],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf):
+        mock_orc.return_value.get_update_download_summary.return_value = {
+            "total_bytes": 0,
+            "formatted_size": "0.0 B",
+            "is_large_download": False,
+            "warning": None,
+        }
+        mock_orc.return_value.repo.get_updates.return_value = [
+            {"source": "snap", "package_id": "firefox", "urgency": "Unknown"}
+        ]
+        mock_orc.return_value.execute_updates.return_value = []
+        res = runner.invoke(app, ["update", "snap:firefox", "--skip-running", "--yes"])
+    assert res.exit_code == 0
+    mock_orc.return_value.execute_updates.assert_not_called()
+
+
+def test_check_rich_prints_preflight_warnings():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+    runner = CliRunner()
+    upd = UpdateRecord(
+        application=ApplicationRecord(
+            SourceType.APT, ScopeType.SYSTEM, "linux-image-6.8.0-55-generic", "Linux Kernel", "6.8.0-50"
+        ),
+        available_version="6.8.0-55",
+        urgency="Security",
+    )
+    fake_detailed = {
+        "updates": [upd],
+        "deferred_updates": [],
+        "source_status": {"apt": {"status": "success", "count": 1, "elapsed": 0.1, "error": None}},
+        "download_summary": {
+            "total_bytes": 80 * 1024 * 1024,
+            "formatted_size": "80.0 MB",
+            "is_large_download": False,
+            "warning": None,
+            "breakdown": {},
+        },
+        "is_cached": False,
+        "cache_age_seconds": 0.0,
+    }
+    fake_pf = {
+        "metered": {"metered": True, "source": "nmcli", "detail": "yes"},
+        "power": {"on_ac": False, "battery_percent": 22, "source": "sysfs"},
+        "running_apps": [],
+        "warnings": [
+            "Metered connection detected (80.0 MB download).",
+            "Low battery (22%) on battery power during kernel update.",
+        ],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf) as mock_pf:
+        mock_orc.return_value.check_updates_detailed.return_value = fake_detailed
+        res = runner.invoke(app, ["check"])
+    assert res.exit_code == 0, res.output
+    assert "Metered connection detected" in res.stdout
+    assert "Low battery (22%)" in res.stdout
+    mock_pf.assert_called_once()
+    assert mock_pf.call_args.kwargs.get("includes_kernel") is True
+
+
+def test_update_skip_running_partial_passes_remaining_targets_and_clears_skipped_critical():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    fake_pf = {
+        "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [{"qualified_id": "snap:firefox", "pid": 42, "comm": "firefox"}],
+        "warnings": ["Running snap target snap:firefox (PID 42) may fail to refresh or close unexpectedly."],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf), \
+         patch("ulum.cli.app.Confirm.ask") as mock_ask:
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 1024,
+            "formatted_size": "1.0 KB",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.repo.get_updates.return_value = [
+            {"source": "snap", "package_id": "firefox", "urgency": "Unknown"},
+            {"source": "apt", "package_id": "curl", "urgency": "Security"},
+        ]
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        res = runner.invoke(app, ["update", "--all", "--skip-running"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_not_called()
+    assert orc.execute_updates.call_args.kwargs["targets"] == ["apt:curl"]
+
+
+def test_update_critical_preflight_warning_overrides_require_confirmation_false():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    fake_pf = {
+        "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+        "power": {"on_ac": False, "battery_percent": 10, "source": "sysfs"},
+        "running_apps": [],
+        "warnings": ["Critically low battery (10%) on battery power."],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf), \
+         patch("ulum.cli.app.Confirm.ask", return_value=False) as mock_ask:
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 1024,
+            "formatted_size": "1.0 KB",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.repo.get_updates.return_value = [
+            {"source": "apt", "package_id": "curl", "urgency": "Unknown"}
+        ]
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        res = runner.invoke(app, ["update", "--all"])
+    assert res.exit_code == 0, res.output
+    assert "Critically low battery (10%)" in res.stdout
+    mock_ask.assert_called_once()
+    orc.execute_updates.assert_not_called()
+
+
+def test_remove_warns_when_target_app_is_running():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ApplicationRecord, RemovalPlan, ScopeType, SourceType
+
+    runner = CliRunner()
+    app_rec = ApplicationRecord(SourceType.SNAP, ScopeType.SYSTEM, "firefox", "Firefox", "130.0")
+    plan = RemovalPlan(
+        application=app_rec,
+        complete=False,
+        native_command=["snap", "remove", "firefox"],
+        packages_to_remove=["firefox"],
+        dependencies_to_remove=[],
+        cleanup_items=[],
+        preserved_items=[],
+        estimated_freed_bytes=0,
+        is_safe=True,
+        safety_warnings=[],
+    )
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch(
+             "ulum.core.preflight.find_running_apps",
+             return_value=[{"qualified_id": "snap:firefox", "pid": 777, "comm": "firefox"}],
+         ):
+        mock_orc.return_value.plan_removal.return_value = (app_rec, plan)
+        res = runner.invoke(app, ["remove", "snap:firefox", "--dry-run"])
+    assert res.exit_code == 0, res.output
+    assert "currently running" in res.stdout
+    assert "777" in res.stdout
+
+
+def test_show_update_confirm_dialog_renders_preflight_warnings(monkeypatch):
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+        from ulum.gui.dialogs import show_update_confirm_dialog
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        monkeypatch.setattr(Adw.AlertDialog, "choose", lambda *_a, **_kw: None)
+        dlg = show_update_confirm_dialog(
+            win,
+            heading="Install Updates?",
+            target_count=2,
+            download_size_bytes=2 * 1024 * 1024 * 1024,
+            is_large_download=True,
+            includes_kernel=False,
+            sample_packages=["snap:firefox", "apt:curl"],
+            preflight_warnings=[
+                "Metered connection detected with large download (2.00 GB).",
+                "Low battery (22%) on battery power.",
+                "Running snap target snap:firefox (PID 42) may fail to refresh or close unexpectedly.",
+            ],
+        )
+        body = dlg.get_body()
+        assert "Metered connection detected with large download (2.00 GB)." in body
+        assert "Low battery (22%) on battery power." in body
+        assert "Running snap target snap:firefox (PID 42)" in body
+        # Should not duplicate generic large-download warning when already in preflight_warnings
+        assert "Large download (> 1 GB)." not in body
+    finally:
+        win.destroy()
+
+
+def test_gui_home_preflight_chips_and_confirm_wiring(tmp_path, monkeypatch):
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "gui_pf.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        # 1. Home chips update cleanly
+        win._update_preflight_chips(
+            {"metered": True, "source": "nmcli", "detail": "yes"},
+            {"on_ac": False, "battery_percent": 22, "source": "sysfs"},
+        )
+        assert win.preflight_chips_box.get_visible() is True
+        labels = []
+        child = win.preflight_chips_box.get_first_child()
+        while child is not None:
+            inner = child.get_child() if hasattr(child, "get_child") else child
+            if hasattr(inner, "get_label"):
+                labels.append(inner.get_label())
+            child = child.get_next_sibling()
+        assert "Metered" in labels
+        assert any("Battery 22%" in lbl for lbl in labels)
+
+        win._update_preflight_chips(
+            {"metered": False, "source": "nmcli", "detail": "no"},
+            {"on_ac": True, "battery_percent": 90, "source": "sysfs"},
+        )
+        assert win.preflight_chips_box.get_visible() is False
+
+        # 2. All 3 update confirm call sites forward preflight_warnings and critical override
+        conn = init_db(tmp_path / "gui_pf.db")
+        repo = Repository(conn)
+        win.repo = repo
+        win.orchestrator.repo = repo
+        repo.save_updates([
+            UpdateRecord(
+                ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.5.0"),
+                "8.6.0",
+                urgency="Security",
+                download_size_bytes=1024,
+            )
+        ])
+        win.reload_updates_data(run_home_diagnostics=False)
+        win.upd_store.get_item(0).selected = True
+        win.config.require_confirmation = False
+
+        captured = []
+        monkeypatch.setattr(
+            "ulum.gui.window.show_update_confirm_dialog",
+            lambda _p, **kw: captured.append(kw),
+        )
+        fake_pf = {
+            "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+            "power": {"on_ac": False, "battery_percent": 11, "source": "sysfs"},
+            "running_apps": [],
+            "warnings": ["Critically low battery (11%) on battery power."],
+            "has_critical_warning": True,
+        }
+        with patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf):
+            for handler in (
+                win.on_update_security_only_clicked,
+                win.on_update_selected_clicked,
+                win.on_update_all_clicked,
+            ):
+                captured.clear()
+                handler()
+                assert len(captured) == 1
+                assert captured[0]["preflight_warnings"] == [
+                    "Critically low battery (11%) on battery power."
+                ]
+        conn.close()
+    finally:
+        win.destroy()
+

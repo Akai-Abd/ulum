@@ -923,12 +923,24 @@ class MainWindow(Adw.ApplicationWindow):
                 rep = SystemDoctor.run_all_checks(check_online=False)
             except Exception:
                 rep = None
-            GLib.idle_add(self._apply_home_report, rep, generation)
+            metered = None
+            power = None
+            try:
+                from ulum.core import preflight as preflight_mod
+                metered = preflight_mod.check_metered_connection()
+                power = preflight_mod.check_power_state()
+            except Exception:
+                pass
+            GLib.idle_add(self._apply_home_report, rep, generation, metered, power)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_home_report(
-        self, rep: Optional[DoctorReport], generation: Optional[int] = None
+        self,
+        rep: Optional[DoctorReport],
+        generation: Optional[int] = None,
+        metered: Optional[Dict[str, Any]] = None,
+        power: Optional[Dict[str, Any]] = None,
     ) -> bool:
         if self._is_destroyed:
             return False
@@ -937,7 +949,45 @@ class MainWindow(Adw.ApplicationWindow):
             if not self._doctor_has_online_report and not is_stale:
                 self._apply_doctor_report(rep)
             self.reload_home_data(doctor_rep=rep)
+        if metered is not None or power is not None:
+            self._update_preflight_chips(metered or {}, power or {})
         return False
+
+    def _update_preflight_chips(
+        self,
+        metered: Dict[str, Any],
+        power: Dict[str, Any],
+    ) -> None:
+        """Render active network/power pre-flight status chips on the Home dashboard."""
+        if not hasattr(self, "preflight_chips_box"):
+            return
+        while True:
+            child = self.preflight_chips_box.get_first_child()
+            if child is None:
+                break
+            self.preflight_chips_box.remove(child)
+
+        chips: List[tuple[str, str, str]] = []
+        if metered.get("metered") is True:
+            detail = str(metered.get("detail") or "Active network connection is metered")
+            chips.append(("Metered", "status-degraded", detail))
+
+        on_ac = power.get("on_ac")
+        battery_percent = power.get("battery_percent")
+        if on_ac is False and battery_percent is not None:
+            pct = int(battery_percent)
+            if pct < 30:
+                css_cls = "status-critical" if pct < 15 else "status-degraded"
+                chips.append((f"Battery {pct}%", css_cls, f"Running on battery power ({pct}%)"))
+
+        for label_text, css_cls, tooltip in chips:
+            lbl = Gtk.Label(label=label_text)
+            lbl.add_css_class("status-chip")
+            lbl.add_css_class(css_cls)
+            lbl.set_tooltip_text(tooltip)
+            self.preflight_chips_box.append(lbl)
+
+        self.preflight_chips_box.set_visible(bool(chips))
 
     def _filter_updates_to(self, urgency_name: str) -> None:
         mapping = {"Security": 1, "Critical": 2, "Feature": 3, "Unknown": 4}
@@ -1420,6 +1470,28 @@ class MainWindow(Adw.ApplicationWindow):
         )
         return total_bytes, is_large, includes_kernel
 
+    def _evaluate_preflight_safe(
+        self,
+        targets: List[str],
+        total_bytes: int,
+        includes_kernel: bool = False,
+    ) -> Dict[str, Any]:
+        try:
+            from ulum.core import preflight as preflight_mod
+            return preflight_mod.evaluate_preflight(
+                targets,
+                total_download_bytes=total_bytes,
+                includes_kernel=includes_kernel,
+            )
+        except Exception:
+            return {
+                "metered": {"metered": False, "source": "unknown", "detail": "error"},
+                "power": {"on_ac": None, "battery_percent": None, "source": "unknown"},
+                "running_apps": [],
+                "warnings": [],
+                "has_critical_warning": False,
+            }
+
     def _get_checked_update_items(self) -> List[UpdateItem]:
         checked = []
         for i in range(self.upd_filter_model.get_n_items()):
@@ -1603,7 +1675,8 @@ class MainWindow(Adw.ApplicationWindow):
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
-        has_critical_warning = bool(is_large or includes_kernel)
+        pf = self._evaluate_preflight_safe(sec_targets, total_bytes, includes_kernel)
+        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
         if not should_prompt_update_confirmation(
             self.config.require_confirmation,
             has_critical_warning,
@@ -1619,6 +1692,7 @@ class MainWindow(Adw.ApplicationWindow):
             is_large_download=is_large,
             includes_kernel=includes_kernel,
             sample_packages=sec_targets,
+            preflight_warnings=list(pf.get("warnings") or []),
             on_confirm=proceed,
         )
 
@@ -1709,7 +1783,8 @@ class MainWindow(Adw.ApplicationWindow):
             if len(target_ids) == 1
             else f"Install {len(target_ids)} Selected Updates?"
         )
-        has_critical_warning = bool(is_large or includes_kernel)
+        pf = self._evaluate_preflight_safe(target_ids, total_bytes, includes_kernel)
+        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
         if not should_prompt_update_confirmation(
             self.config.require_confirmation,
             has_critical_warning,
@@ -1726,6 +1801,7 @@ class MainWindow(Adw.ApplicationWindow):
             includes_kernel=includes_kernel,
             sample_packages=target_ids,
             snapshot_tool=snap_tool,
+            preflight_warnings=list(pf.get("warnings") or []),
             on_confirm_options=proceed,
         )
 
@@ -1790,7 +1866,8 @@ class MainWindow(Adw.ApplicationWindow):
 
             self.run_operation_stream("Updating All Software", task, done)
 
-        has_critical_warning = bool(is_large or includes_kernel)
+        pf = self._evaluate_preflight_safe(all_ids, total_bytes, includes_kernel)
+        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
         if not should_prompt_update_confirmation(
             self.config.require_confirmation,
             has_critical_warning,
@@ -1807,6 +1884,7 @@ class MainWindow(Adw.ApplicationWindow):
             includes_kernel=includes_kernel,
             sample_packages=all_ids,
             snapshot_tool=snap_tool,
+            preflight_warnings=list(pf.get("warnings") or []),
             on_confirm_options=proceed,
         )
 
@@ -1926,9 +2004,20 @@ class MainWindow(Adw.ApplicationWindow):
         target_scope = item.source_scope
 
         def plan_task():
-            return self.orchestrator.plan_removal(
+            app_rec, plan = self.orchestrator.plan_removal(
                 qualified_id, complete=complete, scope=target_scope
             )
+            try:
+                from ulum.core import preflight as preflight_mod
+                running = preflight_mod.find_running_apps([app_rec.qualified_id])
+                if running:
+                    pids = ", ".join(str(r["pid"]) for r in running)
+                    plan.safety_warnings.append(
+                        f"Application {app_rec.qualified_id} is currently running (PID {pids}); close it before removing."
+                    )
+            except Exception:
+                pass
+            return app_rec, plan
 
         def on_plan_ready(result, error):
             if error or result is None:

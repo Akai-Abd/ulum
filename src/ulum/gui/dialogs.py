@@ -426,15 +426,19 @@ def show_update_confirm_dialog(
     on_confirm: Optional[Callable[[], None]] = None,
     snapshot_tool: Optional[str] = None,
     on_confirm_options: Optional[Callable[[bool], None]] = None,
+    preflight_warnings: Optional[List[str]] = None,
 ) -> Adw.AlertDialog:
     """Pre-flight confirmation dialog summarizing update count, bandwidth, snapshot option, and reboot risk."""
     lines = [f"Ready to install {target_count} update(s)."]
     if download_size_bytes > 0:
         lines.append(f"Estimated download size: {format_bytes(download_size_bytes)}")
-    if is_large_download:
+    warnings_list = [str(w).strip() for w in (preflight_warnings or []) if str(w).strip()]
+    if is_large_download and not any("large download" in w.lower() for w in warnings_list):
         lines.append("⚠ Large download (> 1 GB). Use caution on metered connections.")
     if includes_kernel:
         lines.append("↻ Includes kernel/system packages — a reboot may be required afterward.")
+    for warning in warnings_list:
+        lines.append(f"⚠ {warning}")
     if sample_packages:
         preview = ", ".join(sample_packages[:6])
         if len(sample_packages) > 6:

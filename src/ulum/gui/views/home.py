@@ -63,6 +63,10 @@ def build_home_view(win: "MainWindow") -> None:
     hero_top.append(win.lbl_snapshot_badge)
     hero_card.append(hero_top)
 
+    win.preflight_chips_box = _make_action_bar()
+    win.preflight_chips_box.set_visible(False)
+    hero_card.append(win.preflight_chips_box)
+
     score_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     win.lbl_health_score = Gtk.Label(label="100")
     win.lbl_health_score.add_css_class("health-score-hero")
