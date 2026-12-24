@@ -180,3 +180,274 @@ def test_sidebar_footer_and_settings_use_plain_user_facing_copy():
         assert schema_row_subtitles == [f"v{CURRENT_SCHEMA_VERSION}"]
     finally:
         win.destroy()
+
+
+def _capture_factory_handlers(monkeypatch, Gtk, builder):
+    handlers = {}
+    orig_connect = Gtk.SignalListItemFactory.connect
+
+    def _spy_connect(self, signal_name, callback, *args):
+        handlers[signal_name] = callback
+        return orig_connect(self, signal_name, callback, *args)
+
+    monkeypatch.setattr(Gtk.SignalListItemFactory, "connect", _spy_connect)
+    col = builder()
+    return col, handlers
+
+
+class _StubListItem:
+    def __init__(self, item=None):
+        self._item = item
+        self._child = None
+
+    def get_item(self):
+        return self._item
+
+    def set_item(self, item):
+        self._item = item
+
+    def get_child(self):
+        return self._child
+
+    def set_child(self, child):
+        self._child = child
+
+
+def test_update_selected_disabled_when_last_item_unchecked(temp_db):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+    Gtk, _Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+        repo.save_updates(
+            [
+                UpdateRecord(
+                    ApplicationRecord(
+                        SourceType.APT, ScopeType.SYSTEM, "pkg-a", "pkg-a", "1.0"
+                    ),
+                    "2.0",
+                ),
+                UpdateRecord(
+                    ApplicationRecord(
+                        SourceType.APT, ScopeType.SYSTEM, "pkg-b", "pkg-b", "1.0"
+                    ),
+                    "2.0",
+                ),
+            ]
+        )
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert not win.btn_update_selected.get_sensitive()
+
+        win.upd_store.get_item(0).selected = True
+        win._update_selected_count_label()
+        assert win.btn_update_selected.get_sensitive()
+        assert win.btn_update_selected.get_child().get_last_child().get_text() == "Update Selected (1)"
+
+        # Uncheck the last checked item: button must immediately become insensitive.
+        win.upd_store.get_item(0).selected = False
+        win._update_selected_count_label()
+        assert not win.btn_update_selected.get_sensitive()
+        assert win.btn_update_selected.get_child().get_last_child().get_text() == "Update Selected"
+    finally:
+        win.destroy()
+
+
+def test_check_column_updates_accessible_label_on_rebind(monkeypatch):
+    Gtk, _Adw = _load_gtk()
+    from ulum.gui.models import LeftoverItem, UpdateItem
+    from ulum.gui.window import _make_check_column
+
+    _col, handlers = _capture_factory_handlers(
+        monkeypatch, Gtk, lambda: _make_check_column()
+    )
+    a11y_calls = []
+    reset_calls = []
+    orig_update = Gtk.CheckButton.update_property
+    orig_reset = Gtk.CheckButton.reset_property
+
+    def _spy_update(self, props, values):
+        a11y_calls.append((list(props), list(values)))
+        return orig_update(self, props, values)
+
+    def _spy_reset(self, prop):
+        reset_calls.append(prop)
+        return orig_reset(self, prop)
+
+    monkeypatch.setattr(Gtk.CheckButton, "update_property", _spy_update)
+    monkeypatch.setattr(Gtk.CheckButton, "reset_property", _spy_reset)
+
+    list_item = _StubListItem()
+    handlers["setup"](None, list_item)
+    chk = list_item.get_child()
+    assert isinstance(chk, Gtk.CheckButton)
+
+    item_a = UpdateItem(
+        source="apt",
+        source_scope="system",
+        package_id="firefox",
+        qualified_id="apt:firefox",
+        urgency="Security",
+        current_version="130.0",
+        available_version="131.0",
+        selected=False,
+    )
+    item_b = UpdateItem(
+        source="flatpak",
+        source_scope="user",
+        package_id="org.gnome.Calculator",
+        qualified_id="flatpak:org.gnome.Calculator",
+        urgency="Feature",
+        current_version="46.0",
+        available_version="47.0",
+        selected=True,
+    )
+    leftover = LeftoverItem(
+        path="/home/user/.config/orphan-app",
+        candidate_type="config",
+        confidence="high",
+        estimated_size_bytes=4096,
+        size_label="4 KB",
+        evidence="No installed package matches",
+    )
+
+    list_item.set_item(item_a)
+    handlers["bind"](None, list_item)
+    assert a11y_calls[-1][0] == [Gtk.AccessibleProperty.LABEL]
+    assert "apt:firefox" in a11y_calls[-1][1][0]
+
+    # Re-bind the exact same recycled CheckButton to a different row.
+    list_item.set_item(item_b)
+    handlers["bind"](None, list_item)
+    assert a11y_calls[-1][0] == [Gtk.AccessibleProperty.LABEL]
+    assert "flatpak:org.gnome.Calculator" in a11y_calls[-1][1][0]
+    assert "apt:firefox" not in a11y_calls[-1][1][0]
+    assert chk.get_active() is True
+
+    # Works for LeftoverItem rows using item.path as identifier.
+    list_item.set_item(leftover)
+    handlers["bind"](None, list_item)
+    assert a11y_calls[-1][0] == [Gtk.AccessibleProperty.LABEL]
+    assert "/home/user/.config/orphan-app" in a11y_calls[-1][1][0]
+
+    # Unbind resets the accessible label so recycled widgets never leak stale names.
+    handlers["unbind"](None, list_item)
+    assert Gtk.AccessibleProperty.LABEL in reset_calls
+
+
+def test_home_hero_deductions_not_duplicated_and_chips_have_full_tooltip(monkeypatch):
+    from gi.repository import Pango
+    from ulum.gui import window as window_mod
+
+    Gtk, _Adw, win = _create_window()
+    try:
+        long_factor = "Pending security updates across APT and Flatpak runtime packages"
+        assert len(long_factor) > 36
+
+        monkeypatch.setattr(
+            window_mod,
+            "calculate_health_score",
+            lambda *_a, **_kw: {
+                "score": 72,
+                "status": "Needs Attention",
+                "deductions": [{"factor": long_factor, "points": -28}],
+            },
+        )
+        monkeypatch.setattr(
+            window_mod.SystemDoctor,
+            "run_all_checks",
+            lambda check_online=False: type("Doc", (), {"checks": [], "ok": True})(),
+        )
+        win.reload_home_data()
+
+        assert (not win.lbl_health_deductions.get_visible()) or (
+            win.lbl_health_deductions.get_text() == ""
+        ), "Duplicate bullet deduction label must be hidden/empty when chips are shown"
+
+        assert win.deductions_box.get_visible()
+        chips = [w for w in _walk_widgets(win.deductions_box) if isinstance(w, Gtk.Button)]
+        assert len(chips) == 1
+        chip = chips[0]
+        chip_label = chip.get_child()
+        assert isinstance(chip_label, Gtk.Label)
+        assert long_factor in chip_label.get_text()
+        assert chip_label.get_ellipsize() == Pango.EllipsizeMode.END
+        tooltip = chip.get_tooltip_text() or ""
+        assert long_factor in tooltip
+        assert "-28" in tooltip
+
+        # When healthy (no deductions), the single summary label is visible and chips are hidden.
+        monkeypatch.setattr(
+            window_mod,
+            "calculate_health_score",
+            lambda *_a, **_kw: {"score": 100, "status": "Healthy", "deductions": []},
+        )
+        win.reload_home_data()
+        assert win.lbl_health_deductions.get_visible()
+        assert "No deductions active" in win.lbl_health_deductions.get_text()
+        assert not win.deductions_box.get_visible()
+    finally:
+        win.destroy()
+
+
+def test_history_view_empty_state_status_colors_and_short_labels(temp_db, monkeypatch):
+    from ulum.gui.models import HistoryItem
+
+    Gtk, Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+
+        assert win.btn_hist_all.get_label() == "All"
+        assert win.btn_hist_upd.get_label() == "Updates"
+        assert win.btn_hist_rem.get_label() == "Removals"
+
+        assert isinstance(win.hist_stack, Gtk.Stack)
+        empty_page = win.hist_stack.get_child_by_name("empty")
+        assert isinstance(empty_page, Adw.StatusPage)
+        assert win.hist_stack.get_child_by_name("list") is not None
+
+        # Empty DB shows the StatusPage empty state.
+        win.reload_history_data()
+        assert win.hist_stack.get_visible_child_name() == "empty"
+
+        # Recording an operation flips the stack to the list view.
+        repo.record_operation_history(
+            operation_type="update",
+            target_id="apt:vim",
+            source="apt",
+            status="success",
+            exit_code=0,
+        )
+        win.reload_history_data()
+        assert win.hist_stack.get_visible_child_name() == "list"
+
+        # Verify status column applies semantic color classes and clears stale ones on re-bind.
+        from ulum.gui import window as window_mod
+
+        _col, handlers = _capture_factory_handlers(
+            monkeypatch, Gtk, lambda: window_mod._make_history_status_column("Status")
+        )
+        list_item = _StubListItem()
+        handlers["setup"](None, list_item)
+        lbl = list_item.get_child()
+        assert isinstance(lbl, Gtk.Label)
+
+        for status_val, expected_cls in (
+            ("success", "cell-success"),
+            ("failed", "cell-danger"),
+            ("partial", "cell-warning"),
+            ("cancelled", "cell-warning"),
+        ):
+            list_item.set_item(HistoryItem("1", "UPDATE", "apt:vim", status_val, "2026-12-25"))
+            handlers["bind"](None, list_item)
+            assert lbl.get_text() == status_val
+            assert lbl.has_css_class(expected_cls), f"{status_val} should have .{expected_cls}"
+            other_classes = {"cell-success", "cell-danger", "cell-warning", "cell-accent"} - {
+                expected_cls
+            }
+            for stale in other_classes:
+                assert not lbl.has_css_class(stale), f"{status_val} leaked stale .{stale}"
+    finally:
+        win.destroy()

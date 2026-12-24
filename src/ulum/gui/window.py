@@ -307,6 +307,15 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
     """Create a multi-select checkbox column bound to item.selected."""
     factory = Gtk.SignalListItemFactory()
 
+    def _item_a11y_label(item) -> str:
+        ident = (
+            getattr(item, "qualified_id", None)
+            or getattr(item, "path", None)
+            or getattr(item, "package_id", None)
+            or ""
+        )
+        return f"Select {ident}" if ident else "Select item"
+
     def on_setup(_factory, list_item: Gtk.ListItem) -> None:
         chk = Gtk.CheckButton()
         chk.set_halign(Gtk.Align.CENTER)
@@ -340,6 +349,7 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
                 pass
         chk._item_ref = None  # type: ignore[attr-defined]
         chk.set_active(bool(item.selected))
+        chk.update_property([Gtk.AccessibleProperty.LABEL], [_item_a11y_label(item)])
         chk._item_ref = item  # type: ignore[attr-defined]
 
         def _on_prop(obj, _pspec) -> None:
@@ -361,6 +371,7 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
                 pass
         chk._item_ref = None  # type: ignore[attr-defined]
         chk._prop_handler = None  # type: ignore[attr-defined]
+        chk.reset_property(Gtk.AccessibleProperty.LABEL)
 
     factory.connect("setup", on_setup)
     factory.connect("bind", on_bind)
@@ -411,17 +422,48 @@ def _make_urgency_column(title: str = "Urgency") -> Gtk.ColumnViewColumn:
 
 
 def _apply_status_style(lbl: Gtk.Label, text: str) -> None:
-    for cls in ("cell-danger", "cell-success", "cell-accent", "dim-label"):
+    for cls in ("cell-danger", "cell-warning", "cell-success", "cell-accent", "dim-label"):
         lbl.remove_css_class(cls)
     low = text.strip().lower()
-    if low == "done":
+    if low in ("done", "success", "succeeded", "completed", "ok", "restored"):
         lbl.add_css_class("cell-success")
-    elif low == "failed":
+    elif low in ("failed", "failure", "error"):
         lbl.add_css_class("cell-danger")
-    elif "updating" in low:
+    elif low in ("partial", "cancelled", "canceled", "warning", "skipped"):
+        lbl.add_css_class("cell-warning")
+    elif "updating" in low or low in ("running", "in_progress"):
         lbl.add_css_class("cell-accent")
     else:
         lbl.add_css_class("dim-label")
+
+
+def _make_history_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
+    """Create a color-coded status column bound to HistoryItem.status."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label()
+        lbl.set_xalign(0)
+        lbl.set_margin_start(6)
+        lbl.set_margin_end(6)
+        lbl.set_margin_top(6)
+        lbl.set_margin_bottom(6)
+        list_item.set_child(lbl)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        lbl = list_item.get_child()
+        if lbl is None or item is None:
+            return
+        val = str(getattr(item, "status", ""))
+        lbl.set_text(val)
+        _apply_status_style(lbl, val)
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    return col
 
 
 def _make_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
@@ -1214,12 +1256,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.level_health.set_value(score)
 
         if health["deductions"]:
-            lines = [f"• {d['factor']} ({d['points']} pts)" for d in health["deductions"]]
-            self.lbl_health_deductions.set_text("\n".join(lines))
+            self.lbl_health_deductions.set_text("")
+            self.lbl_health_deductions.set_visible(False)
         else:
             self.lbl_health_deductions.set_text(
                 "No deductions active. System is operating at peak health."
             )
+            self.lbl_health_deductions.set_visible(True)
 
         # Clear and rebuild clickable deduction shortcut chips
         if hasattr(self, "deductions_box"):
@@ -1231,6 +1274,7 @@ class MainWindow(Adw.ApplicationWindow):
             if health["deductions"]:
                 for d in health["deductions"]:
                     factor = str(d.get("factor", ""))
+                    points = d.get("points")
                     low = factor.lower()
                     if "security" in low or "update" in low:
                         target_view = "updates"
@@ -1238,7 +1282,13 @@ class MainWindow(Adw.ApplicationWindow):
                         target_view = "leftovers"
                     else:
                         target_view = "doctor"
-                    chip = Gtk.Button(label=f"Fix: {factor[:36]}")
+                    full_text = f"{factor} ({points} pts)" if points is not None else factor
+                    chip = Gtk.Button()
+                    chip_label = Gtk.Label(label=f"Fix: {factor}")
+                    chip_label.set_ellipsize(Pango.EllipsizeMode.END)
+                    chip_label.set_max_width_chars(38)
+                    chip.set_child(chip_label)
+                    chip.set_tooltip_text(full_text)
                     chip.add_css_class("deduction-chip")
                     chip.add_css_class("flat")
                     chip.connect("clicked", lambda _b, tv=target_view: self._select_view(tv))
@@ -1392,6 +1442,7 @@ class MainWindow(Adw.ApplicationWindow):
         tbar.append(self.btn_sec_only)
 
         self.btn_update_selected = _make_button("Update Selected", "emblem-default-symbolic")
+        self.btn_update_selected.set_sensitive(False)
         self.btn_update_selected.connect("clicked", lambda _b: self.on_update_selected_clicked())
         tbar.append(self.btn_update_selected)
 
@@ -1620,6 +1671,7 @@ class MainWindow(Adw.ApplicationWindow):
                 if isinstance(child, Gtk.Label):
                     child.set_text(f"Update Selected ({len(checked)})")
         else:
+            self.btn_update_selected.set_sensitive(False)
             label_widget = self.btn_update_selected.get_child()
             if isinstance(label_widget, Gtk.Box):
                 child = label_widget.get_last_child()
@@ -2768,11 +2820,11 @@ class MainWindow(Adw.ApplicationWindow):
         linked.add_css_class("linked")
         linked.set_halign(Gtk.Align.START)
 
-        self.btn_hist_all = Gtk.ToggleButton(label="All Operations")
+        self.btn_hist_all = Gtk.ToggleButton(label="All")
         self.btn_hist_all.set_active(True)
-        self.btn_hist_upd = Gtk.ToggleButton(label="Updates Only")
+        self.btn_hist_upd = Gtk.ToggleButton(label="Updates")
         self.btn_hist_upd.set_group(self.btn_hist_all)
-        self.btn_hist_rem = Gtk.ToggleButton(label="Removals Only")
+        self.btn_hist_rem = Gtk.ToggleButton(label="Removals")
         self.btn_hist_rem.set_group(self.btn_hist_all)
 
         for btn in (self.btn_hist_all, self.btn_hist_upd, self.btn_hist_rem):
@@ -2790,14 +2842,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.hist_view.append_column(
             _make_text_column("Target / Package", "target", expand=True, monospace=True)
         )
-        self.hist_view.append_column(_make_text_column("Status", "status"))
+        self.hist_view.append_column(_make_history_status_column("Status"))
         self.hist_view.append_column(_make_text_column("Date", "date", monospace=True))
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
         scroller.add_css_class("card")
         scroller.set_child(self.hist_view)
-        box.append(scroller)
+
+        self.hist_stack = Gtk.Stack()
+        self.hist_stack.set_vexpand(True)
+        self.hist_stack.add_named(scroller, "list")
+        hist_empty = Adw.StatusPage(
+            icon_name="document-open-recent-symbolic",
+            title="No History Recorded",
+            description="Completed updates, removals, and maintenance operations will appear here.",
+        )
+        self.hist_stack.add_named(hist_empty, "empty")
+        box.append(self.hist_stack)
 
         self.view_stack.add_named(box, "history")
 
@@ -2837,6 +2899,7 @@ class MainWindow(Adw.ApplicationWindow):
                     )
                 )
         self.hist_store.splice(0, self.hist_store.get_n_items(), items)
+        self.hist_stack.set_visible_child_name("list" if items else "empty")
 
     # ─────────────────────────────────────────────────────────────
     # VIEW 6: SETTINGS & ABOUT (Adw.PreferencesPage)
