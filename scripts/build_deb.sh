@@ -43,7 +43,7 @@ chmod +x "$PKG_DIR/usr/bin/ulum"
 
 cat << 'EOF' > "$PKG_DIR/usr/bin/ulum-helper"
 #!/usr/bin/env bash
-exec /usr/bin/python3 -m ulum.utils.helper "$@"
+exec /usr/bin/python3 -I -m ulum.utils.helper "$@"
 EOF
 chmod 0755 "$PKG_DIR/usr/bin/ulum-helper"
 
