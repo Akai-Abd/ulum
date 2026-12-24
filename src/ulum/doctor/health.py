@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ulum import __version__
+from ulum.core.config import load_config
 from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
@@ -149,9 +150,9 @@ class SystemDoctor:
                 except Exception:
                     pass
 
-        # If live_network requested and root available, scan for 404s
+        # If live_network requested and privilege escalation is available, scan for 404s
         broken_entries: List[Dict[str, Any]] = []
-        if live_network and (is_root() or command_exists("sudo")):
+        if live_network and (is_root() or command_exists("sudo") or command_exists("pkexec")):
             try:
                 broken_entries, _ = AptRepoDoctor.check_broken_sources()
             except Exception as e:
@@ -449,7 +450,11 @@ class SystemDoctor:
 
         if check_online:
             try:
-                rel = SelfUpdater.check_latest_release(current_version=current_version, timeout=2)
+                rel = SelfUpdater.check_latest_release(
+                    current_version=current_version,
+                    timeout=2,
+                    channel=load_config().update_channel,
+                )
                 latest_version = rel.get("latest_version") or current_version
                 update_available = rel.get("update_available", False)
                 release_url = rel.get("release_url", "")
