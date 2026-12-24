@@ -220,6 +220,9 @@ def _init_styles() -> None:
     .bento-card {
         padding: 16px;
     }
+    .flat-list {
+        background-color: transparent;
+    }
     .deduction-chip {
         border-radius: 8px;
         padding: 3px 10px;
@@ -291,6 +294,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._active_fetches: set[str] = set()
         self._syncing_nav = False
         self._current_view_id = "home"
+        self._home_grid_cols = 0
         self._register_window_actions()
 
         # Responsive NavigationSplitView shell
@@ -306,9 +310,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.set_content(self.split_view)
 
-        # Collapse sidebar automatically on narrow windows (Libadwaita 1.4+ Breakpoint)
+        # Collapse sidebar and home bento grid automatically on narrow windows
         bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
         bp.add_setter(self.split_view, "collapsed", True)
+        bp.connect("apply", lambda _bp: self._set_home_grid_columns(1))
+        bp.connect("unapply", lambda _bp: self._set_home_grid_columns(2))
+        self.home_breakpoint = bp
         self.add_breakpoint(bp)
 
         # Build the 7 views
@@ -828,6 +835,20 @@ class MainWindow(Adw.ApplicationWindow):
     # ─────────────────────────────────────────────────────────────
     # VIEW 0: HOME / BENTO DASHBOARD
     # ─────────────────────────────────────────────────────────────
+    def _set_home_grid_columns(self, cols: int) -> None:
+        """Arrange the 4 Home bento cards into 2×2 (wide) or 1×4 (narrow) grid columns."""
+        if not hasattr(self, "home_grid") or not hasattr(self, "_home_cards"):
+            return
+        cols = 1 if cols <= 1 else 2
+        if self._home_grid_cols == cols:
+            return
+        for card in self._home_cards:
+            if card.get_parent() is self.home_grid:
+                self.home_grid.remove(card)
+        for idx, card in enumerate(self._home_cards):
+            self.home_grid.attach(card, idx % cols, idx // cols, 1, 1)
+        self._home_grid_cols = cols
+
     def _build_home_view(self) -> None:
         build_home_view(self)
 
@@ -851,17 +872,16 @@ class MainWindow(Adw.ApplicationWindow):
             self.lbl_health_badge.add_css_class("status-critical")
         self.level_health.set_value(score)
 
-        if health["deductions"]:
-            self.lbl_health_deductions.set_text("")
-            self.lbl_health_deductions.set_visible(False)
-        else:
-            self.lbl_health_deductions.set_text(
-                "No deductions active. System is operating at peak health."
-            )
-            self.lbl_health_deductions.set_visible(True)
-
-        # Clear and rebuild clickable deduction shortcut chips
+        # Clear and rebuild clickable deduction shortcut chips (guard hiding summary label)
         if hasattr(self, "deductions_box"):
+            if health["deductions"]:
+                self.lbl_health_deductions.set_text("")
+                self.lbl_health_deductions.set_visible(False)
+            else:
+                self.lbl_health_deductions.set_text(
+                    "No deductions active. System is operating at peak health."
+                )
+                self.lbl_health_deductions.set_visible(True)
             while True:
                 child = self.deductions_box.get_first_child()
                 if child is None:
@@ -879,8 +899,9 @@ class MainWindow(Adw.ApplicationWindow):
                     else:
                         target_view = "doctor"
                     full_text = f"{factor} ({points} pts)" if points is not None else factor
+                    chip_text = f"Fix ({points} pts): {factor}" if points is not None else f"Fix: {factor}"
                     chip = Gtk.Button()
-                    chip_label = Gtk.Label(label=f"Fix: {factor}")
+                    chip_label = Gtk.Label(label=chip_text)
                     chip_label.set_ellipsize(Pango.EllipsizeMode.END)
                     chip_label.set_max_width_chars(38)
                     chip.set_child(chip_label)
@@ -892,6 +913,20 @@ class MainWindow(Adw.ApplicationWindow):
                 self.deductions_box.set_visible(True)
             else:
                 self.deductions_box.set_visible(False)
+        else:
+            if health["deductions"]:
+                summary = " · ".join(
+                    f"{d.get('factor', '')} ({d.get('points')} pts)"
+                    if d.get("points") is not None
+                    else str(d.get("factor", ""))
+                    for d in health["deductions"]
+                )
+                self.lbl_health_deductions.set_text(summary)
+            else:
+                self.lbl_health_deductions.set_text(
+                    "No deductions active. System is operating at peak health."
+                )
+            self.lbl_health_deductions.set_visible(True)
 
         # Freshness & snapshot readiness badges
         last_check = self.repo.get_setting("last_check_at")

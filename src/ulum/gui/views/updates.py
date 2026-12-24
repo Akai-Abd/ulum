@@ -15,6 +15,7 @@ from ulum.gui.widgets import (
     _make_action_bar,
     _make_button,
     _make_check_column,
+    _make_filter_bar,
     _make_size_status_column,
     _make_sorter,
     _make_two_line_column,
@@ -56,7 +57,7 @@ def build_updates_view(win: "MainWindow") -> None:
     tbar.append(win.btn_update_all)
     box.append(tbar)
 
-    win.upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    win.upd_filter_bar = _make_filter_bar()
     win.chk_upd_select_all = Gtk.CheckButton(label="Select all")
     win.chk_upd_select_all.connect("toggled", win._on_upd_select_all_toggled)
     win.upd_filter_bar.append(win.chk_upd_select_all)

@@ -142,20 +142,20 @@ def build_home_view(win: "MainWindow") -> None:
     hero_card.append(pills)
     root.append(hero_card)
 
-    # Responsive 2-column Bento FlowBox (non-homogeneous so short cards never stretch awkwardly)
-    grid = Gtk.FlowBox()
-    grid.add_css_class("action-flowbox")
-    grid.set_selection_mode(Gtk.SelectionMode.NONE)
-    grid.set_homogeneous(False)
-    grid.set_column_spacing(14)
-    grid.set_row_spacing(14)
-    grid.set_min_children_per_line(1)
-    grid.set_max_children_per_line(2)
+    # Balanced 2×2 Bento Grid (collapses to 1 column under max-width: 720sp)
+    grid = Gtk.Grid()
+    grid.set_column_homogeneous(True)
+    grid.set_row_spacing(12)
+    grid.set_column_spacing(12)
+    grid.set_hexpand(True)
+    win.home_grid = grid
 
     # Card: /boot & Kernels
     boot_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     boot_card.add_css_class("card")
     boot_card.add_css_class("bento-card")
+    boot_card.set_hexpand(True)
+    boot_card.set_valign(Gtk.Align.FILL)
     boot_hdr = Gtk.Label(label="/boot Partition & Kernels")
     boot_hdr.add_css_class("heading")
     boot_hdr.set_xalign(0)
@@ -177,12 +177,13 @@ def build_home_view(win: "MainWindow") -> None:
     win.btn_clean_kernels.connect("clicked", lambda _b: win.on_clean_kernels_clicked())
     boot_btns.append(win.btn_clean_kernels)
     boot_card.append(boot_btns)
-    grid.append(boot_card)
 
-    # Card: Quick Actions (consistent bento card chrome, no duplicate Leftovers row)
+    # Card: Quick Actions (flat rows directly inside bento card, no nested .boxed-list)
     qa_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     qa_card.add_css_class("card")
     qa_card.add_css_class("bento-card")
+    qa_card.set_hexpand(True)
+    qa_card.set_valign(Gtk.Align.FILL)
     qa_hdr = Gtk.Label(label="Quick Actions")
     qa_hdr.add_css_class("heading")
     qa_hdr.set_xalign(0)
@@ -190,23 +191,35 @@ def build_home_view(win: "MainWindow") -> None:
 
     qa_list = Gtk.ListBox()
     qa_list.set_selection_mode(Gtk.SelectionMode.NONE)
-    qa_list.add_css_class("boxed-list")
+    qa_list.set_show_separators(True)
+    qa_list.add_css_class("flat-list")
 
-    win.row_qa_sec = Adw.ActionRow(title="Update Security Only", subtitle="Apply APT security fixes first")
+    win.row_qa_sec = Adw.ActionRow(
+        use_markup=False,
+        title="Update Security Only",
+        subtitle="Apply APT security fixes first",
+    )
     win.row_qa_sec.set_activatable(True)
     win.row_qa_sec.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
     win.row_qa_sec.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
     win.row_qa_sec.connect("activated", lambda _r: win.on_update_security_only_clicked())
     qa_list.append(win.row_qa_sec)
 
-    row_qa_repos = Adw.ActionRow(title="Fix 404 Repos", subtitle="Comment out broken PPAs with backup")
+    row_qa_repos = Adw.ActionRow(
+        use_markup=False,
+        title="Fix 404 Repos",
+        subtitle="Comment out broken PPAs with backup",
+    )
     row_qa_repos.set_activatable(True)
     row_qa_repos.add_prefix(Gtk.Image.new_from_icon_name("tools-check-symbolic"))
     row_qa_repos.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
     row_qa_repos.connect("activated", lambda _r: win.on_fix_repos_clicked())
     qa_list.append(row_qa_repos)
 
-    row_qa_orphans = Adw.ActionRow(title="Clean Orphans & Cache", subtitle="Remove unused runtimes and old APT caches")
+    row_qa_orphans = Adw.ActionRow()
+    row_qa_orphans.set_use_markup(False)
+    row_qa_orphans.set_title("Clean Orphans & Cache")
+    row_qa_orphans.set_subtitle("Remove unused runtimes and old APT caches")
     row_qa_orphans.set_activatable(True)
     row_qa_orphans.add_prefix(Gtk.Image.new_from_icon_name("edit-clear-all-symbolic"))
     row_qa_orphans.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
@@ -214,12 +227,13 @@ def build_home_view(win: "MainWindow") -> None:
     qa_list.append(row_qa_orphans)
 
     qa_card.append(qa_list)
-    grid.append(qa_card)
 
     # Card: Repository Health
     repo_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     repo_card.add_css_class("card")
     repo_card.add_css_class("bento-card")
+    repo_card.set_hexpand(True)
+    repo_card.set_valign(Gtk.Align.FILL)
     repo_hdr = Gtk.Label(label="Repository Health")
     repo_hdr.add_css_class("heading")
     repo_hdr.set_xalign(0)
@@ -238,12 +252,13 @@ def build_home_view(win: "MainWindow") -> None:
     btn_restore.connect("clicked", lambda _b: win.on_restore_repos_clicked())
     repo_btns.append(btn_restore)
     repo_card.append(repo_btns)
-    grid.append(repo_card)
 
     # Card: Residual Storage
     left_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     left_card.add_css_class("card")
     left_card.add_css_class("bento-card")
+    left_card.set_hexpand(True)
+    left_card.set_valign(Gtk.Align.FILL)
     left_hdr = Gtk.Label(label="Residual Storage & Leftovers")
     left_hdr.add_css_class("heading")
     left_hdr.set_xalign(0)
@@ -262,8 +277,9 @@ def build_home_view(win: "MainWindow") -> None:
     btn_scan_left.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
     left_btns.append(btn_scan_left)
     left_card.append(left_btns)
-    grid.append(left_card)
 
+    win._home_cards = (boot_card, qa_card, repo_card, left_card)
+    win._set_home_grid_columns(2)
     root.append(grid)
 
     # Recent Operations Group

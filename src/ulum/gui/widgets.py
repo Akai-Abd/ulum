@@ -116,6 +116,21 @@ def _make_action_bar() -> Gtk.FlowBox:
     return bar
 
 
+def _make_filter_bar() -> Gtk.FlowBox:
+    """Responsive wrapping filter strip shared across list views."""
+    bar = Gtk.FlowBox()
+    bar.add_css_class("action-flowbox")
+    bar.set_selection_mode(Gtk.SelectionMode.NONE)
+    bar.set_homogeneous(False)
+    bar.set_row_spacing(6)
+    bar.set_column_spacing(8)
+    bar.set_min_children_per_line(1)
+    bar.set_max_children_per_line(8)
+    bar.set_valign(Gtk.Align.CENTER)
+    bar.set_halign(Gtk.Align.FILL)
+    return bar
+
+
 class SelectionBar(Gtk.Revealer):
     """Contextual bottom bar showing selection count and selection-dependent actions."""
 

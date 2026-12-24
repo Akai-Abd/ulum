@@ -12,7 +12,7 @@ from ulum import __version__
 from ulum.core.system import get_system_info
 from ulum.db.database import get_db_path
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
-from ulum.gui.widgets import ADAPTER_DESCRIPTIONS, _make_button
+from ulum.gui.widgets import ADAPTER_DESCRIPTIONS, _make_action_bar, _make_button
 
 if TYPE_CHECKING:
     from ulum.gui.window import MainWindow
@@ -67,12 +67,19 @@ def build_settings_view(win: "MainWindow") -> None:
         title=f"Current Version: v{__version__}",
         subtitle="Checksum verification enabled",
     )
-    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-    btn_box.set_valign(Gtk.Align.CENTER)
+    self_group.add(win.self_status_row)
+
+    actions_row = Adw.PreferencesRow()
+    actions_row.set_activatable(False)
+    btn_flow = _make_action_bar()
+    btn_flow.set_margin_top(10)
+    btn_flow.set_margin_bottom(10)
+    btn_flow.set_margin_start(12)
+    btn_flow.set_margin_end(12)
 
     win.btn_check_self = _make_button("Check Releases", "view-refresh-symbolic")
     win.btn_check_self.connect("clicked", lambda _b: win.on_check_self_clicked())
-    btn_box.append(win.btn_check_self)
+    btn_flow.append(win.btn_check_self)
 
     win.btn_upgrade_self = Gtk.Button()
     upg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -83,9 +90,9 @@ def build_settings_view(win: "MainWindow") -> None:
     win.btn_upgrade_self.add_css_class("suggested-action")
     win.btn_upgrade_self.set_sensitive(False)
     win.btn_upgrade_self.connect("clicked", lambda _b: win.on_upgrade_self_clicked())
-    btn_box.append(win.btn_upgrade_self)
-    win.self_status_row.add_suffix(btn_box)
-    self_group.add(win.self_status_row)
+    btn_flow.append(win.btn_upgrade_self)
+    actions_row.set_child(btn_flow)
+    self_group.add(actions_row)
 
     win.channel_row = Adw.ComboRow(
         title="Update Channel",

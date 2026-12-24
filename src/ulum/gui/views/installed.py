@@ -14,6 +14,7 @@ from ulum.gui.widgets import (
     SelectionBar,
     _make_action_bar,
     _make_button,
+    _make_filter_bar,
     _make_sorter,
     _make_text_column,
     _make_two_line_column,
@@ -38,7 +39,7 @@ def build_installed_view(win: "MainWindow") -> None:
     tbar.append(win.btn_integrate_appimages)
     box.append(tbar)
 
-    win.inst_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    win.inst_filter_bar = _make_filter_bar()
     win.search_entry = Gtk.SearchEntry()
     win.search_entry.set_placeholder_text("Search installed software...")
     win.search_entry.set_hexpand(True)

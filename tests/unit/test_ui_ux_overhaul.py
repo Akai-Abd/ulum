@@ -1544,3 +1544,178 @@ def test_toast_disables_pango_markup_for_special_chars_in_paths(monkeypatch):
         assert toast_obj.get_title() == f"Restored leftover path: {tricky_path}"
     finally:
         win.destroy()
+
+
+def test_home_uses_balanced_2x2_grid_without_nested_boxed_list_and_collapses_on_breakpoint():
+    Gtk, Adw, win = _create_window()
+    try:
+        assert hasattr(win, "home_grid")
+        grid = win.home_grid
+        assert isinstance(grid, Gtk.Grid)
+        assert grid.get_column_homogeneous() is True
+        assert grid.get_row_spacing() == 12
+        assert grid.get_column_spacing() == 12
+
+        cards = list(win._home_cards)
+        assert len(cards) == 4
+        for idx, (col, row) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+            c, r, w, h = grid.query_child(cards[idx])
+            assert (c, r, w, h) == (col, row, 1, 1)
+
+        # No nested .boxed-list inside any .card.bento-card on Home.
+        home_widget = win.view_stack.get_child_by_name("home")
+        assert home_widget is not None
+        for widget in _walk_widgets(home_widget):
+            if widget.has_css_class("card") and widget.has_css_class("bento-card"):
+                for desc in _walk_widgets(widget):
+                    assert not desc.has_css_class("boxed-list"), (
+                        "Must not nest .boxed-list inside .card.bento-card"
+                    )
+
+        # Quick Actions rows disable Pango markup so '&' never warns.
+        qa_rows = [
+            w for w in _walk_widgets(home_widget)
+            if isinstance(w, Adw.ActionRow) and "Clean Orphans" in (w.get_title() or "")
+        ]
+        assert len(qa_rows) == 1
+        assert qa_rows[0].get_use_markup() is False
+
+        # Collapsing via breakpoint switches to 1 column; unapplying restores 2×2.
+        assert hasattr(win, "home_breakpoint")
+        win.home_breakpoint.emit("apply")
+        for idx, (col, row) in enumerate(((0, 0), (0, 1), (0, 2), (0, 3))):
+            c, r, w, h = grid.query_child(cards[idx])
+            assert (c, r, w, h) == (col, row, 1, 1)
+
+        win.home_breakpoint.emit("unapply")
+        for idx, (col, row) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+            c, r, w, h = grid.query_child(cards[idx])
+            assert (c, r, w, h) == (col, row, 1, 1)
+    finally:
+        win.destroy()
+
+
+def test_home_deduction_chips_show_visible_points_and_guard_missing_box(monkeypatch):
+    from ulum.gui import window as window_mod
+
+    Gtk, _Adw, win = _create_window()
+    try:
+        long_factor = "Pending security updates across APT and Flatpak runtime packages"
+        monkeypatch.setattr(
+            window_mod,
+            "calculate_health_score",
+            lambda *_a, **_kw: {
+                "score": 72,
+                "status": "Needs Attention",
+                "deductions": [{"factor": long_factor, "points": -28}],
+            },
+        )
+        monkeypatch.setattr(
+            window_mod.SystemDoctor,
+            "run_all_checks",
+            lambda check_online=False: type("Doc", (), {"checks": [], "ok": True})(),
+        )
+        win.reload_home_data()
+        chips = [w for w in _walk_widgets(win.deductions_box) if isinstance(w, Gtk.Button)]
+        assert len(chips) == 1
+        chip_text = chips[0].get_child().get_text()
+        assert "-28" in chip_text
+        assert long_factor in chip_text
+
+        # When deductions_box is absent, lbl_health_deductions must remain visible.
+        del win.deductions_box
+        win.reload_home_data()
+        assert win.lbl_health_deductions.get_visible() is True
+        assert long_factor in win.lbl_health_deductions.get_text()
+    finally:
+        win.destroy()
+
+
+def test_filter_bars_are_wrapping_flowboxes():
+    Gtk, _Adw, win = _create_window()
+    try:
+        for bar_name, expected_children in (
+            (
+                "upd_filter_bar",
+                (win.chk_upd_select_all, win.upd_source_dropdown, win.upd_urgency_dropdown),
+            ),
+            (
+                "inst_filter_bar",
+                (win.search_entry, win.source_dropdown, win.kind_dropdown),
+            ),
+            (
+                "leftover_filter_bar",
+                (win.chk_leftover_select_all,),
+            ),
+        ):
+            bar = getattr(win, bar_name)
+            assert isinstance(bar, Gtk.FlowBox), f"{bar_name} must be a Gtk.FlowBox"
+            assert bar.get_selection_mode() == Gtk.SelectionMode.NONE
+            assert bar.get_homogeneous() is False
+            assert bar.get_row_spacing() == 6
+            assert bar.get_column_spacing() == 8
+            descendants = set(_walk_widgets(bar))
+            for child in expected_children:
+                assert child in descendants, f"{child} missing from {bar_name}"
+    finally:
+        win.destroy()
+
+
+def test_self_status_row_does_not_pack_two_buttons_in_suffix():
+    Gtk, Adw, win = _create_window()
+    try:
+        assert hasattr(win, "self_status_row")
+        assert isinstance(win.self_status_row, Adw.ActionRow)
+        suffix_buttons = [
+            w for w in _walk_widgets(win.self_status_row) if isinstance(w, Gtk.Button)
+        ]
+        assert suffix_buttons == [], (
+            f"self_status_row must not pack buttons into its narrow suffix; found {suffix_buttons}"
+        )
+
+        # Both buttons remain accessible inside a wrapping Gtk.FlowBox in the same PreferencesGroup.
+        assert win.btn_check_self.get_ancestor(Adw.PreferencesGroup) is win.self_status_row.get_ancestor(
+            Adw.PreferencesGroup
+        )
+        assert win.btn_upgrade_self.get_ancestor(Adw.PreferencesGroup) is win.self_status_row.get_ancestor(
+            Adw.PreferencesGroup
+        )
+        btn_flow = win.btn_check_self.get_ancestor(Gtk.FlowBox)
+        assert btn_flow is not None
+        assert win.btn_upgrade_self.get_ancestor(Gtk.FlowBox) is btn_flow
+        assert btn_flow.get_selection_mode() == Gtk.SelectionMode.NONE
+        assert hasattr(win, "lbl_upgrade_btn")
+    finally:
+        win.destroy()
+
+
+def test_narrow_360px_minimum_widths_fit_without_overflow():
+    Gtk, _Adw, win = _create_window()
+    try:
+        max_inner = 360 - 28  # 14px left/right view margins
+
+        for name in ("upd_filter_bar", "inst_filter_bar", "leftover_filter_bar"):
+            mn, _nat, _, _ = getattr(win, name).measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert mn <= max_inner, f"{name} min width {mn}px exceeds {max_inner}px"
+
+        hist_linked = win.btn_hist_all.get_parent()
+        mn_hist, _nat, _, _ = hist_linked.measure(Gtk.Orientation.HORIZONTAL, -1)
+        assert mn_hist <= max_inner, f"History linked toggles min width {mn_hist}px exceeds {max_inner}px"
+
+        mn_self, _nat, _, _ = win.self_status_row.measure(Gtk.Orientation.HORIZONTAL, -1)
+        assert mn_self <= 320, f"self_status_row min width {mn_self}px crowds title at 360px"
+
+        btn_flow = win.btn_check_self.get_ancestor(Gtk.FlowBox)
+        if btn_flow is not None:
+            mn_bf, _nat, _, _ = btn_flow.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert mn_bf <= max_inner, f"self update button FlowBox min width {mn_bf}px exceeds {max_inner}px"
+
+        # Revealed SelectionBars must fit cleanly inside 332px without horizontal overflow.
+        win.btn_update_selected.get_child().get_last_child().set_text("Update Selected (12)")
+        for name in ("upd_selection_bar", "inst_selection_bar", "leftover_selection_bar"):
+            bar = getattr(win, name)
+            bar.set_count(12)
+            mn_bar, _nat, _, _ = bar.measure(Gtk.Orientation.HORIZONTAL, -1)
+            assert mn_bar <= max_inner, f"{name} min width {mn_bar}px exceeds {max_inner}px"
+    finally:
+        win.destroy()

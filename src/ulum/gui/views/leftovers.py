@@ -14,6 +14,7 @@ from ulum.gui.widgets import (
     _make_action_bar,
     _make_button,
     _make_check_column,
+    _make_filter_bar,
     _make_sorter,
     _make_text_column,
     _make_two_line_column,
@@ -50,7 +51,7 @@ def build_leftovers_view(win: "MainWindow") -> None:
     tbar.append(btn_kernels)
     box.append(tbar)
 
-    win.leftover_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    win.leftover_filter_bar = _make_filter_bar()
     win.chk_leftover_select_all = Gtk.CheckButton(label="Select all leftovers")
     win.chk_leftover_select_all.connect("toggled", win._on_leftover_select_all_toggled)
     win.leftover_filter_bar.append(win.chk_leftover_select_all)
