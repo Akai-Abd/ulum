@@ -13,7 +13,9 @@ from ulum.gui.widgets import (
     SOURCE_OPTIONS,
     _make_action_bar,
     _make_button,
+    _make_sorter,
     _make_text_column,
+    _make_two_line_column,
 )
 
 if TYPE_CHECKING:
@@ -52,20 +54,46 @@ def build_installed_view(win: "MainWindow") -> None:
     win.inst_store = Gio.ListStore.new(InstalledAppItem)
     win.inst_filter = Gtk.CustomFilter.new(win._inst_filter_func)
     win.inst_filter_model = Gtk.FilterListModel.new(win.inst_store, win.inst_filter)
-    win.inst_selection = Gtk.SingleSelection.new(win.inst_filter_model)
+    win.inst_sort_model = Gtk.SortListModel.new(win.inst_filter_model, None)
+    win.inst_selection = Gtk.SingleSelection.new(win.inst_sort_model)
 
     win.inst_view = Gtk.ColumnView.new(win.inst_selection)
     win.inst_view.set_show_column_separators(False)
     win.inst_view.set_show_row_separators(True)
+    win.inst_sort_model.set_sorter(win.inst_view.get_sorter())
+
     win.inst_view.append_column(
-        _make_text_column("Qualified ID", "qualified_id", expand=True, monospace=True)
+        _make_two_line_column(
+            "Package",
+            lambda it: it.display_name,
+            lambda it: it.qualified_id,
+            expand=True,
+            monospace_subtitle=True,
+            sorter=_make_sorter(lambda it: it.display_name),
+        )
     )
-    win.inst_view.append_column(_make_text_column("Name", "display_name", expand=True))
-    win.inst_view.append_column(_make_text_column("Type", "kind_label"))
-    win.inst_view.append_column(_make_text_column("Source", "source"))
-    win.inst_view.append_column(_make_text_column("Scope", "source_scope"))
     win.inst_view.append_column(
-        _make_text_column("Version", "installed_version", monospace=True)
+        _make_text_column(
+            "Type",
+            "kind_label",
+            sorter=_make_sorter(lambda it: it.kind_label),
+        )
+    )
+    win.inst_view.append_column(
+        _make_two_line_column(
+            "Source & Scope",
+            lambda it: it.source,
+            lambda it: it.source_scope,
+            sorter=_make_sorter(lambda it: (it.source.lower(), it.source_scope.lower())),
+        )
+    )
+    win.inst_view.append_column(
+        _make_text_column(
+            "Version",
+            "installed_version",
+            monospace=True,
+            sorter=_make_sorter(lambda it: it.installed_version),
+        )
     )
 
     scroller = Gtk.ScrolledWindow()

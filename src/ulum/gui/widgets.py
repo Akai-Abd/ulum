@@ -1,10 +1,72 @@
 """Reusable GTK 4.14 + Libadwaita widget, column, and filter-option helpers."""
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Pango
+
+_URGENCY_RANK = {
+    "security": 0,
+    "critical": 1,
+    "feature": 2,
+    "unknown": 3,
+}
+
+_CONFIDENCE_RANK = {
+    "verified": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+}
+
+
+def _urgency_rank(value: Any) -> int:
+    return _URGENCY_RANK.get(str(value or "").strip().lower(), 99)
+
+
+def _confidence_rank(value: Any) -> int:
+    return _CONFIDENCE_RANK.get(str(value or "").strip().lower(), 99)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _make_sorter(key_fn: Callable[[Any], Any]) -> Gtk.CustomSorter:
+    """Create a null- and mixed-type-safe Gtk.CustomSorter backed by key_fn."""
+
+    def _compare(a: Any, b: Any, _data: Any = None) -> int:
+        ka = key_fn(a)
+        kb = key_fn(b)
+        if ka is None and kb is None:
+            return 0
+        if ka is None:
+            return 1
+        if kb is None:
+            return -1
+        if isinstance(ka, str) and isinstance(kb, str):
+            ka_cmp, kb_cmp = ka.lower(), kb.lower()
+        else:
+            ka_cmp, kb_cmp = ka, kb
+        try:
+            if ka_cmp < kb_cmp:
+                return -1
+            if ka_cmp > kb_cmp:
+                return 1
+            return 0
+        except TypeError:
+            sa, sb = str(ka).lower(), str(kb).lower()
+            if sa < sb:
+                return -1
+            if sa > sb:
+                return 1
+            return 0
+
+    return Gtk.CustomSorter.new(_compare, None)
 
 URGENCY_OPTIONS = ["All Urgencies", "Security", "Critical", "Feature", "Unknown"]
 SOURCE_OPTIONS = ["All Sources", "apt", "flatpak", "snap", "appimage"]
@@ -59,8 +121,10 @@ def _make_text_column(
     attr: str,
     *,
     expand: bool = False,
+    fixed_width: Optional[int] = None,
     monospace: bool = False,
     ellipsize: bool = True,
+    sorter: Optional[Gtk.Sorter] = None,
 ) -> Gtk.ColumnViewColumn:
     factory = Gtk.SignalListItemFactory()
 
@@ -88,6 +152,83 @@ def _make_text_column(
     col = Gtk.ColumnViewColumn.new(title, factory)
     col.set_resizable(True)
     col.set_expand(expand)
+    if fixed_width is not None:
+        col.set_fixed_width(fixed_width)
+    if sorter is not None:
+        col.set_sorter(sorter)
+    return col
+
+
+def _make_two_line_column(
+    title: str,
+    primary_fn: Callable[[Any], str],
+    subtitle_fn: Callable[[Any], str],
+    *,
+    expand: bool = False,
+    fixed_width: Optional[int] = None,
+    monospace_subtitle: bool = False,
+    sorter: Optional[Gtk.Sorter] = None,
+) -> Gtk.ColumnViewColumn:
+    """Create a compact two-line cell column with safe plain-text labels and tooltip."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        box.set_margin_top(5)
+        box.set_margin_bottom(5)
+
+        primary_lbl = Gtk.Label()
+        primary_lbl.set_use_markup(False)
+        primary_lbl.set_xalign(0)
+        primary_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+
+        subtitle_lbl = Gtk.Label()
+        subtitle_lbl.set_use_markup(False)
+        subtitle_lbl.set_xalign(0)
+        subtitle_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        subtitle_lbl.add_css_class("caption")
+        subtitle_lbl.add_css_class("dim-label")
+        if monospace_subtitle:
+            subtitle_lbl.add_css_class("monospace")
+
+        box.append(primary_lbl)
+        box.append(subtitle_lbl)
+        list_item.set_child(box)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        box = list_item.get_child()
+        if item is None or box is None:
+            return
+        primary_lbl = box.get_first_child()
+        subtitle_lbl = box.get_last_child()
+        primary = str(primary_fn(item) or "")
+        subtitle = str(subtitle_fn(item) or "")
+        if primary_lbl is not None:
+            primary_lbl.set_text(primary)
+        if subtitle_lbl is not None:
+            subtitle_lbl.set_text(subtitle)
+            subtitle_lbl.set_visible(bool(subtitle))
+        tip = f"{primary}\n{subtitle}" if subtitle else primary
+        box.set_tooltip_text(tip if tip else None)
+
+    def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
+        box = list_item.get_child()
+        if box is not None:
+            box.set_tooltip_text(None)
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    factory.connect("unbind", on_unbind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    col.set_expand(expand)
+    if fixed_width is not None:
+        col.set_fixed_width(fixed_width)
+    if sorter is not None:
+        col.set_sorter(sorter)
     return col
 
 
@@ -171,7 +312,12 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
     return col
 
 
-def _make_urgency_column(title: str = "Urgency") -> Gtk.ColumnViewColumn:
+def _make_urgency_column(
+    title: str = "Urgency",
+    *,
+    fixed_width: Optional[int] = None,
+    sorter: Optional[Gtk.Sorter] = None,
+) -> Gtk.ColumnViewColumn:
     """Create a color-coded urgency column for UpdateItem rows."""
     factory = Gtk.SignalListItemFactory()
 
@@ -207,6 +353,10 @@ def _make_urgency_column(title: str = "Urgency") -> Gtk.ColumnViewColumn:
     factory.connect("bind", on_bind)
     col = Gtk.ColumnViewColumn.new(title, factory)
     col.set_resizable(True)
+    if fixed_width is not None:
+        col.set_fixed_width(fixed_width)
+    if sorter is not None:
+        col.set_sorter(sorter)
     return col
 
 
@@ -226,7 +376,11 @@ def _apply_status_style(lbl: Gtk.Label, text: str) -> None:
         lbl.add_css_class("dim-label")
 
 
-def _make_history_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
+def _make_history_status_column(
+    title: str = "Status",
+    *,
+    sorter: Optional[Gtk.Sorter] = None,
+) -> Gtk.ColumnViewColumn:
     """Create a color-coded status column bound to HistoryItem.status."""
     factory = Gtk.SignalListItemFactory()
 
@@ -252,10 +406,106 @@ def _make_history_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
     factory.connect("bind", on_bind)
     col = Gtk.ColumnViewColumn.new(title, factory)
     col.set_resizable(True)
+    if sorter is not None:
+        col.set_sorter(sorter)
     return col
 
 
-def _make_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
+def _make_size_status_column(
+    title: str = "Size & Status",
+    *,
+    fixed_width: Optional[int] = 120,
+    sorter: Optional[Gtk.Sorter] = None,
+) -> Gtk.ColumnViewColumn:
+    """Create a two-line download size + live-updating status column for UpdateItem rows."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        box.set_margin_top(5)
+        box.set_margin_bottom(5)
+
+        size_lbl = Gtk.Label()
+        size_lbl.set_use_markup(False)
+        size_lbl.set_xalign(0)
+        size_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+
+        status_lbl = Gtk.Label()
+        status_lbl.set_use_markup(False)
+        status_lbl.set_xalign(0)
+        status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        status_lbl.add_css_class("caption")
+
+        box.append(size_lbl)
+        box.append(status_lbl)
+        box._item_ref = None  # type: ignore[attr-defined]
+        box._prop_handler = None  # type: ignore[attr-defined]
+        list_item.set_child(box)
+
+    def _disconnect(box: Gtk.Box) -> None:
+        old_item = getattr(box, "_item_ref", None)
+        old_hid = getattr(box, "_prop_handler", None)
+        if old_item is not None and old_hid is not None:
+            try:
+                old_item.disconnect(old_hid)
+            except Exception:
+                pass
+        box._item_ref = None  # type: ignore[attr-defined]
+        box._prop_handler = None  # type: ignore[attr-defined]
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        box = list_item.get_child()
+        if box is None or item is None:
+            return
+        _disconnect(box)
+        size_lbl = box.get_first_child()
+        status_lbl = box.get_last_child()
+        size_text = str(getattr(item, "download_size_label", "-") or "-")
+        status_text = str(getattr(item, "status_label", "Pending") or "Pending")
+        if size_lbl is not None:
+            size_lbl.set_text(size_text)
+        if status_lbl is not None:
+            status_lbl.set_text(status_text)
+            _apply_status_style(status_lbl, status_text)
+        box.set_tooltip_text(f"{size_text} · {status_text}")
+        box._item_ref = item  # type: ignore[attr-defined]
+
+        def _on_status(obj, _p) -> None:
+            cur = str(obj.status_label)
+            if status_lbl is not None:
+                status_lbl.set_text(cur)
+                _apply_status_style(status_lbl, cur)
+            box.set_tooltip_text(f"{size_text} · {cur}")
+
+        box._prop_handler = item.connect("notify::status-label", _on_status)  # type: ignore[attr-defined]
+
+    def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
+        box = list_item.get_child()
+        if box is None:
+            return
+        _disconnect(box)
+        box.set_tooltip_text(None)
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    factory.connect("unbind", on_unbind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    if fixed_width is not None:
+        col.set_fixed_width(fixed_width)
+    if sorter is not None:
+        col.set_sorter(sorter)
+    return col
+
+
+def _make_status_column(
+    title: str = "Status",
+    *,
+    sorter: Optional[Gtk.Sorter] = None,
+) -> Gtk.ColumnViewColumn:
     """Create a live-updating, color-coded status column bound to UpdateItem.status_label."""
     factory = Gtk.SignalListItemFactory()
 
@@ -314,4 +564,6 @@ def _make_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
     col = Gtk.ColumnViewColumn.new(title, factory)
     col.set_resizable(True)
     col.set_fixed_width(105)
+    if sorter is not None:
+        col.set_sorter(sorter)
     return col

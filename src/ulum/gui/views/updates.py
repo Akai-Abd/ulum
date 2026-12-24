@@ -14,9 +14,11 @@ from ulum.gui.widgets import (
     _make_action_bar,
     _make_button,
     _make_check_column,
-    _make_status_column,
-    _make_text_column,
+    _make_size_status_column,
+    _make_sorter,
+    _make_two_line_column,
     _make_urgency_column,
+    _urgency_rank,
 )
 
 if TYPE_CHECKING:
@@ -80,26 +82,45 @@ def build_updates_view(win: "MainWindow") -> None:
     win.upd_store = Gio.ListStore.new(UpdateItem)
     win.upd_filter = Gtk.CustomFilter.new(win._upd_filter_func)
     win.upd_filter_model = Gtk.FilterListModel.new(win.upd_store, win.upd_filter)
-    win.upd_selection = Gtk.SingleSelection.new(win.upd_filter_model)
+    win.upd_sort_model = Gtk.SortListModel.new(win.upd_filter_model, None)
+    win.upd_selection = Gtk.SingleSelection.new(win.upd_sort_model)
 
     win.upd_view = Gtk.ColumnView.new(win.upd_selection)
     win.upd_view.set_show_column_separators(False)
     win.upd_view.set_show_row_separators(True)
+    win.upd_sort_model.set_sorter(win.upd_view.get_sorter())
+
     win.upd_view.append_column(_make_check_column(win._update_selected_count_label))
-    win.upd_view.append_column(_make_text_column("Source", "source"))
-    win.upd_view.append_column(_make_text_column("Scope", "source_scope"))
     win.upd_view.append_column(
-        _make_text_column("Package ID", "qualified_id", expand=True)
+        _make_two_line_column(
+            "Package",
+            lambda it: it.package_id,
+            lambda it: f"{it.source} · {it.source_scope}",
+            expand=True,
+            sorter=_make_sorter(lambda it: it.package_id),
+        )
     )
-    win.upd_view.append_column(_make_urgency_column("Urgency"))
     win.upd_view.append_column(
-        _make_text_column("Current", "current_version", monospace=True)
+        _make_two_line_column(
+            "Version",
+            lambda it: it.current_version or "-",
+            lambda it: f"→ {it.available_version}" if it.available_version else "",
+            monospace_subtitle=True,
+            sorter=_make_sorter(lambda it: it.available_version),
+        )
     )
     win.upd_view.append_column(
-        _make_text_column("Available", "available_version", monospace=True)
+        _make_urgency_column(
+            "Urgency",
+            sorter=_make_sorter(lambda it: _urgency_rank(it.urgency)),
+        )
     )
-    win.upd_view.append_column(_make_text_column("Size", "download_size_label"))
-    win.upd_view.append_column(_make_status_column("Status"))
+    win.upd_view.append_column(
+        _make_size_status_column(
+            "Size & Status",
+            sorter=_make_sorter(lambda it: int(it.download_size_bytes or 0)),
+        )
+    )
 
     scroller = Gtk.ScrolledWindow()
     scroller.set_vexpand(True)

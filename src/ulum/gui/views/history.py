@@ -8,7 +8,12 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, Gtk
 
 from ulum.gui.models import HistoryItem
-from ulum.gui.widgets import _make_history_status_column, _make_text_column
+from ulum.gui.widgets import (
+    _make_history_status_column,
+    _make_sorter,
+    _make_text_column,
+    _safe_int,
+)
 
 if TYPE_CHECKING:
     from ulum.gui.window import MainWindow
@@ -38,17 +43,51 @@ def build_history_view(win: "MainWindow") -> None:
     box.append(linked)
 
     win.hist_store = Gio.ListStore.new(HistoryItem)
-    win.hist_selection = Gtk.SingleSelection.new(win.hist_store)
+    win.hist_sort_model = Gtk.SortListModel.new(win.hist_store, None)
+    win.hist_selection = Gtk.SingleSelection.new(win.hist_sort_model)
+
     win.hist_view = Gtk.ColumnView.new(win.hist_selection)
     win.hist_view.set_show_column_separators(False)
     win.hist_view.set_show_row_separators(True)
-    win.hist_view.append_column(_make_text_column("ID", "row_id"))
-    win.hist_view.append_column(_make_text_column("Operation / Source", "kind"))
+    win.hist_sort_model.set_sorter(win.hist_view.get_sorter())
+
     win.hist_view.append_column(
-        _make_text_column("Target / Package", "target", expand=True, monospace=True)
+        _make_text_column(
+            "ID",
+            "row_id",
+            sorter=_make_sorter(lambda it: _safe_int(it.row_id)),
+        )
     )
-    win.hist_view.append_column(_make_history_status_column("Status"))
-    win.hist_view.append_column(_make_text_column("Date", "date", monospace=True))
+    win.hist_view.append_column(
+        _make_text_column(
+            "Operation / Source",
+            "kind",
+            sorter=_make_sorter(lambda it: it.kind),
+        )
+    )
+    win.hist_view.append_column(
+        _make_text_column(
+            "Target / Package",
+            "target",
+            expand=True,
+            monospace=True,
+            sorter=_make_sorter(lambda it: it.target),
+        )
+    )
+    win.hist_view.append_column(
+        _make_history_status_column(
+            "Status",
+            sorter=_make_sorter(lambda it: it.status),
+        )
+    )
+    win.hist_view.append_column(
+        _make_text_column(
+            "Date",
+            "date",
+            monospace=True,
+            sorter=_make_sorter(lambda it: it.date),
+        )
+    )
 
     scroller = Gtk.ScrolledWindow()
     scroller.set_vexpand(True)
@@ -64,6 +103,7 @@ def build_history_view(win: "MainWindow") -> None:
         description="Completed updates, removals, and maintenance operations will appear here.",
     )
     win.hist_stack.add_named(hist_empty, "empty")
+    win.hist_stack.set_visible_child_name("empty")
     box.append(win.hist_stack)
 
     win.view_stack.add_named(box, "history")

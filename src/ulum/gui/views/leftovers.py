@@ -9,10 +9,13 @@ from gi.repository import Adw, Gio, Gtk
 
 from ulum.gui.models import LeftoverItem
 from ulum.gui.widgets import (
+    _confidence_rank,
     _make_action_bar,
     _make_button,
     _make_check_column,
+    _make_sorter,
     _make_text_column,
+    _make_two_line_column,
 )
 
 if TYPE_CHECKING:
@@ -55,19 +58,45 @@ def build_leftovers_view(win: "MainWindow") -> None:
     box.append(tbar)
 
     win.leftover_store = Gio.ListStore.new(LeftoverItem)
-    win.leftover_selection = Gtk.SingleSelection.new(win.leftover_store)
+    win.leftover_sort_model = Gtk.SortListModel.new(win.leftover_store, None)
+    win.leftover_selection = Gtk.SingleSelection.new(win.leftover_sort_model)
 
     win.leftover_view = Gtk.ColumnView.new(win.leftover_selection)
     win.leftover_view.set_show_column_separators(False)
     win.leftover_view.set_show_row_separators(True)
+    win.leftover_sort_model.set_sorter(win.leftover_view.get_sorter())
+
     win.leftover_view.append_column(_make_check_column())
     win.leftover_view.append_column(
-        _make_text_column("Residual Path", "path", expand=True, monospace=True)
+        _make_two_line_column(
+            "Path & Evidence",
+            lambda it: it.path,
+            lambda it: it.evidence,
+            expand=True,
+            sorter=_make_sorter(lambda it: it.path),
+        )
     )
-    win.leftover_view.append_column(_make_text_column("Type", "candidate_type"))
-    win.leftover_view.append_column(_make_text_column("Confidence", "confidence"))
-    win.leftover_view.append_column(_make_text_column("Est. Size", "size_label"))
-    win.leftover_view.append_column(_make_text_column("Evidence", "evidence", expand=True))
+    win.leftover_view.append_column(
+        _make_text_column(
+            "Type",
+            "candidate_type",
+            sorter=_make_sorter(lambda it: it.candidate_type),
+        )
+    )
+    win.leftover_view.append_column(
+        _make_text_column(
+            "Confidence",
+            "confidence",
+            sorter=_make_sorter(lambda it: _confidence_rank(it.confidence)),
+        )
+    )
+    win.leftover_view.append_column(
+        _make_text_column(
+            "Size",
+            "size_label",
+            sorter=_make_sorter(lambda it: int(it.estimated_size_bytes or 0)),
+        )
+    )
 
     win.chk_leftover_select_all = Gtk.CheckButton(label="Select all leftovers")
     win.chk_leftover_select_all.connect("toggled", win._on_leftover_select_all_toggled)
