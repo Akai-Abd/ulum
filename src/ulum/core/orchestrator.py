@@ -196,6 +196,7 @@ class Orchestrator:
                                 available_version=row["available_version"],
                                 details=row.get("details"),
                                 urgency=row.get("urgency", "Unknown"),
+                                download_size_bytes=row.get("download_size_bytes"),
                             )
                         )
                     return {

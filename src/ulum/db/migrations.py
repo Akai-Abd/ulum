@@ -1,7 +1,7 @@
 import sqlite3
 from ulum.utils.logging import logger
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 def _get_user_version(conn: sqlite3.Connection) -> int:
     cursor = conn.execute("PRAGMA user_version")
@@ -232,3 +232,12 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                 )
             _set_user_version(conn, 3)
             logger.info("Database migrated to schema version 3 (scope-aware updates)")
+
+        if current_version < 4:
+            # Migration to version 4: persist per-update download_size_bytes
+            table_info = conn.execute("PRAGMA table_info(updates)").fetchall()
+            columns = [row[1] if isinstance(row, (list, tuple)) else row["name"] for row in table_info]
+            if "download_size_bytes" not in columns:
+                conn.execute("ALTER TABLE updates ADD COLUMN download_size_bytes INTEGER DEFAULT NULL")
+            _set_user_version(conn, 4)
+            logger.info("Database migrated to schema version 4 (download_size_bytes on updates)")

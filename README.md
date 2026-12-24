@@ -2,8 +2,8 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-0.7.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.7.0)
-[![Tests](https://img.shields.io/badge/tests-152%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Version](https://img.shields.io/badge/version-0.7.1-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.7.1)
+[![Tests](https://img.shields.io/badge/tests-153%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -84,9 +84,9 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 Install the pre-built `.deb` package directly:
 
 ```bash
-sudo dpkg -i ulum_0.7.0_all.deb
+sudo dpkg -i ulum_0.7.1_all.deb
 # Or from the repository root:
-sudo dpkg -i dist/ulum_0.7.0_all.deb
+sudo dpkg -i dist/ulum_0.7.1_all.deb
 ```
 
 #### Option B: From Source (Development)
@@ -132,7 +132,7 @@ All **19** registered `ulum` commands:
 | Command | Description |
 | :--- | :--- |
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
-| `ulum version` | Display the installed ULUM version (`0.7.0`). |
+| `ulum version` | Display the installed ULUM version (`0.7.1`). |
 | `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (includes reboot-required status in `/boot` details). |
 | `ulum scan` | Index all installed packages across APT, Flatpak, Snap, and AppImage into local inventory. |
@@ -204,7 +204,7 @@ pytest -v
 tests/integration/test_cli.py ......
 tests/unit/test_adapters.py .................
 tests/unit/test_audit_fixes_9_to_18.py .........
-tests/unit/test_db.py .........
+tests/unit/test_db.py ..........
 tests/unit/test_doctor.py ............
 tests/unit/test_executor.py ............
 tests/unit/test_fs.py ....
@@ -221,7 +221,7 @@ tests/unit/test_uninstall_and_db_fixes.py ..............
 tests/unit/test_ux_polkit_and_notifications.py ...
 tests/unit/test_v070_features.py ......
 
-============================== 152 passed ==============================
+============================== 153 passed ==============================
 ```
 
 ---

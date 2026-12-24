@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ulum import __version__
 from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
+from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.db.repository import Repository
 from ulum.doctor.repos import AptRepoDoctor
 from ulum.removal.kernels import KernelCleaner
@@ -287,9 +288,9 @@ class SystemDoctor:
         if integrity != "ok":
             status = "fail"
             msg = f"Integrity check failed: {integrity}"
-        elif schema_version < 3:
+        elif schema_version < CURRENT_SCHEMA_VERSION:
             status = "warn"
-            msg = f"{target} (Schema v{schema_version} - Migration to v3 pending, {size_kb:.1f} KB)"
+            msg = f"{target} (Schema v{schema_version} - Migration to v{CURRENT_SCHEMA_VERSION} pending, {size_kb:.1f} KB)"
         else:
             status = "ok"
             msg = f"{target} (Schema v{schema_version}, {size_kb:.1f} KB, Integrity: OK)"

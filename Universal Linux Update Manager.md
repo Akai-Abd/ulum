@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.7.0  
-**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup, selective leftovers, audit, responsive UI, Polkit caching & auto-notifications — 152/152 tests passing)  
+**Document version:** 0.7.1  
+**Status:** Complete (v0.7.1 — Schema v4 persistent download sizes, uninstall/audit/helper hardening, responsive GTK4 UI, Polkit caching & auto-notifications — 153/153 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -450,7 +450,7 @@ Executable: `ulum` (**19** implemented commands in `src/ulum/cli/app.py`, plus `
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.7.0`) |
+| `ulum version` | Show ULUM version (`0.7.1`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with per-source timings, download estimates, reboot status, and JSON output |
@@ -712,7 +712,7 @@ Use SQLite for inventory, settings, and operation history. Store only informatio
 
 Use a uniqueness constraint appropriate to source, scope, and package ID.
 
-### 13.2 `updates` (Schema v3 — scope-aware)
+### 13.2 `updates` (Schema v4 — scope-aware + download sizes)
 
 - `id`
 - `source`
@@ -723,6 +723,7 @@ Use a uniqueness constraint appropriate to source, scope, and package ID.
 - `detected_at`
 - `details`
 - `urgency` (`Security`, `Critical`, `Feature`, `Optional`, `Unknown`)
+- `download_size_bytes` (`INTEGER DEFAULT NULL`, added in v4)
 - Constraint: `UNIQUE(source, source_scope, package_id)` with indexes `idx_updates_urgency` and `idx_updates_source_scope`.
 
 ### 13.3 `update_history`

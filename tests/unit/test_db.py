@@ -225,14 +225,15 @@ def test_migration_v1_to_v2(tmp_path):
     # Run migrations
     run_migrations(conn)
 
-    # Verify user_version is 3
+    # Verify user_version is 4
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    assert v == 3
+    assert v == 4
 
-    # Verify urgency and source_scope columns were added
+    # Verify urgency, source_scope, and download_size_bytes columns were added
     cols_after = [r[1] for r in conn.execute("PRAGMA table_info(updates)").fetchall()]
     assert "urgency" in cols_after
     assert "source_scope" in cols_after
+    assert "download_size_bytes" in cols_after
 
     # Verify new tables exist
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
@@ -284,7 +285,7 @@ def test_updates_dual_scope_and_v2_to_v3_migration(tmp_path):
         PRAGMA user_version = 2;
     """)
     run_migrations(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
 
     repo = Repository(conn)
     # Existing v2 row preserved with default scope 'system'
@@ -310,5 +311,27 @@ def test_updates_dual_scope_and_v2_to_v3_migration(tmp_path):
     remaining = repo.get_updates(source="flatpak")
     assert len(remaining) == 1 and remaining[0]["source_scope"] == "system"
     conn.close()
+
+
+def test_updates_persist_download_size_bytes_and_cached_orchestrator(temp_db):
+    import datetime
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+
+    repo, _ = temp_db
+    app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.Big", "Big", "1.0")
+    size_bytes = 12 * 1024 * 1024
+    repo.save_applications([app])
+    repo.save_updates([UpdateRecord(app, "1.1", download_size_bytes=size_bytes)])
+
+    rows = repo.get_updates()
+    assert len(rows) == 1
+    assert rows[0]["download_size_bytes"] == size_bytes
+
+    repo.set_setting("last_check_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    orc = Orchestrator(repo, UlumConfig())
+    detailed = orc.check_updates_detailed(refresh=False)
+    assert detailed["is_cached"] is True
+    assert detailed["updates"][0].download_size_bytes == size_bytes
 
 

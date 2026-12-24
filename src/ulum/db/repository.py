@@ -162,27 +162,29 @@ class Repository:
                             now,
                             upd.details,
                             getattr(upd, "urgency", "Unknown") or "Unknown",
+                            getattr(upd, "download_size_bytes", None),
                         )
                         for upd in updates
                     ]
                     self.conn.executemany(
                         """
                         INSERT INTO updates (
-                            source, source_scope, package_id, current_version, available_version, detected_at, details, urgency
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            source, source_scope, package_id, current_version, available_version, detected_at, details, urgency, download_size_bytes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(source, source_scope, package_id) DO UPDATE SET
                             current_version = excluded.current_version,
                             available_version = excluded.available_version,
                             detected_at = excluded.detected_at,
                             details = excluded.details,
-                            urgency = excluded.urgency
+                            urgency = excluded.urgency,
+                            download_size_bytes = excluded.download_size_bytes
                         """,
                         rows,
                     )
 
     def get_updates(self, source: Optional[str] = None, scope: Optional[str] = None) -> List[dict]:
         query = """
-            SELECT u.id, u.source, u.source_scope, u.package_id, a.display_name, u.current_version, u.available_version, u.detected_at, u.details, u.urgency
+            SELECT u.id, u.source, u.source_scope, u.package_id, a.display_name, u.current_version, u.available_version, u.detected_at, u.details, u.urgency, u.download_size_bytes
             FROM updates u
             LEFT JOIN applications a ON u.source = a.source AND u.source_scope = a.source_scope AND u.package_id = a.package_id
         """
