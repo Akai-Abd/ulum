@@ -1451,4 +1451,190 @@ def test_run_migrations_preserves_existing_non_empty_backup(tmp_path: Path, capl
     assert any("preserving existing pre-migration database backup" in r.message.lower() for r in caplog.records)
 
 
+def test_get_system_info_matches_distro_families(tmp_path: Path):
+    from ulum.core.system import get_system_info
+
+    cases = [
+        ("ubuntu", "Ubuntu", "24.04", True),
+        ("ubuntu", "Ubuntu", "24.04.4", True),
+        ("ubuntu", "Ubuntu", "24.04.10", True),
+        ("ubuntu", "Ubuntu", "24.040", False),
+        ("ubuntu", "Ubuntu", "24.10", False),
+        ("ubuntu", "Ubuntu", "22.04", False),
+        ("linuxmint", "Linux Mint", "22", True),
+        ("linuxmint", "Linux Mint", "22.4", True),
+        ("linuxmint", "Linux Mint", "22.9", True),
+        ("linuxmint", "Linux Mint", "220", False),
+        ("linuxmint", "Linux Mint", "21.3", False),
+        ("fedora", "Fedora Linux", "40", False),
+    ]
+    for distro_id, name, version_id, expected in cases:
+        os_rel = tmp_path / f"{distro_id}_{version_id}.os-release"
+        os_rel.write_text(
+            f'NAME="{name}"\nID={distro_id}\nVERSION_ID="{version_id}"\n',
+            encoding="utf-8",
+        )
+        info = get_system_info(os_release_path=os_rel)
+        assert info.is_supported is expected, f"{distro_id} {version_id} expected {expected}"
+
+
+def test_check_updates_detailed_invalidates_cache_when_dpkg_status_newer(temp_db, monkeypatch):
+    import datetime
+    import types
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"]))
+    apt_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1.0")
+    repo.save_applications([apt_app])
+    repo.save_updates([UpdateRecord(apt_app, "1.1")])
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    last_check = now - datetime.timedelta(seconds=60)
+    repo.set_setting("last_check_at", last_check.isoformat())
+
+    calls = []
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(
+        orc.adapters["apt"],
+        "check_updates",
+        lambda refresh=False, installed_apps=None: calls.append(refresh) or [UpdateRecord(apt_app, "1.2")],
+    )
+
+    real_stat = os.stat
+
+    def _patch_dpkg_mtime(mtime_or_exc):
+        def fake_stat(path, *args, **kwargs):
+            if str(path) == "/var/lib/dpkg/status":
+                if isinstance(mtime_or_exc, Exception):
+                    raise mtime_or_exc
+                return types.SimpleNamespace(st_mtime=mtime_or_exc)
+            return real_stat(path, *args, **kwargs)
+        monkeypatch.setattr(os, "stat", fake_stat)
+
+    # Older dpkg/status keeps cache valid
+    _patch_dpkg_mtime((last_check - datetime.timedelta(seconds=30)).timestamp())
+    res_cached = orc.check_updates_detailed(refresh=False)
+    assert res_cached["is_cached"] is True
+    assert calls == []
+
+    # Missing/unreadable dpkg/status fails open to TTL cache
+    _patch_dpkg_mtime(FileNotFoundError("no dpkg status"))
+    res_missing = orc.check_updates_detailed(refresh=False)
+    assert res_missing["is_cached"] is True
+    assert calls == []
+
+    # Newer dpkg/status invalidates cache (aware UTC last_check_at)
+    _patch_dpkg_mtime((last_check + datetime.timedelta(seconds=10)).timestamp())
+    res_stale = orc.check_updates_detailed(refresh=False)
+    assert res_stale["is_cached"] is False
+    assert calls == [False]
+    assert res_stale["updates"][0].available_version == "1.2"
+
+    # Naive ISO timestamp in last_check_at is handled without TypeError
+    calls.clear()
+    naive_last = (now - datetime.timedelta(seconds=60)).replace(tzinfo=None)
+    repo.set_setting("last_check_at", naive_last.isoformat())
+    _patch_dpkg_mtime((now - datetime.timedelta(seconds=10)).timestamp())
+    res_naive = orc.check_updates_detailed(refresh=False)
+    assert res_naive["is_cached"] is False
+    assert calls == [False]
+
+
+def test_scan_all_preserves_existing_rows_on_unexpected_empty_scan(temp_db, monkeypatch, caplog):
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType
+    from ulum.core.orchestrator import Orchestrator
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt", "flatpak"]))
+    apps = [
+        ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0"),
+        ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "vim", "vim", "9.0"),
+    ]
+    repo.save_applications(apps)
+
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["apt"], "list_installed", lambda: [])
+    monkeypatch.setattr(orc.adapters["flatpak"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["flatpak"], "list_installed", lambda: [])
+
+    with caplog.at_level("WARNING", logger="ulum"):
+        counts = orc.scan_all(sources=["apt", "flatpak"])
+
+    remaining_apt = repo.get_applications(source="apt")
+    assert [a.package_id for a in remaining_apt] == ["curl", "vim"]
+    assert counts["apt"] == 2
+    assert counts["flatpak"] == 0
+    assert any("apt" in r.message.lower() and "preserving" in r.message.lower() for r in caplog.records)
+    assert not any("flatpak" in r.message.lower() for r in caplog.records)
+
+
+def test_apt_execute_update_fails_on_nonzero_bulk_refresh(monkeypatch):
+    from ulum.adapters import apt as apt_module
+    from ulum.adapters.apt import AptAdapter
+
+    adapter = AptAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+
+    calls = []
+
+    def fake_run_cmd(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["apt-get", "update"]:
+            return subprocess.CompletedProcess(
+                cmd, 100, "", "E: Failed to fetch http://archive.example/InRelease\n"
+            )
+        raise AssertionError(f"Must not run upgrade after failed apt-get update: {cmd}")
+
+    monkeypatch.setattr(apt_module, "run_cmd", fake_run_cmd)
+    res = adapter.execute_update()
+    assert res.success is False
+    assert res.exit_code == 100
+    assert "apt-get update" in (res.error_summary or "")
+    assert "Failed to fetch" in (res.error_summary or "")
+    assert calls == [["apt-get", "update"]]
+
+    # Streaming path also aborts cleanly and reports failure via on_line
+    stream_calls = []
+    emitted_lines = []
+
+    def fake_run_cmd_stream(cmd, on_line=None, **kwargs):
+        stream_calls.append(list(cmd))
+        if cmd[:2] == ["apt-get", "update"]:
+            return subprocess.CompletedProcess(cmd, 100, "", "E: Temporary failure resolving host\n")
+        raise AssertionError(f"Must not run upgrade after failed apt-get update: {cmd}")
+
+    monkeypatch.setattr(apt_module, "run_cmd_stream", fake_run_cmd_stream)
+    res_stream = adapter.execute_update(on_line=emitted_lines.append)
+    assert res_stream.success is False
+    assert res_stream.exit_code == 100
+    assert "apt-get update" in (res_stream.error_summary or "")
+    assert any("apt-get update" in line for line in emitted_lines)
+    assert stream_calls == [["apt-get", "update"]]
+
+
+def test_build_deb_defines_executable_postinst_and_prerm():
+    build_script = Path(__file__).resolve().parents[2] / "scripts" / "build_deb.sh"
+    text = build_script.read_text(encoding="utf-8")
+    assert "$PKG_DIR/DEBIAN/postinst" in text
+    assert 'chmod 0755 "$PKG_DIR/DEBIAN/postinst"' in text
+    assert "$PKG_DIR/DEBIAN/prerm" in text
+    assert 'chmod 0755 "$PKG_DIR/DEBIAN/prerm"' in text
+    assert "update-desktop-database" in text
+    assert "gtk-update-icon-cache" in text
+    assert "py3clean" in text
+
+
+def test_release_workflow_has_deb_helper_smoke_test():
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release.yml"
+    text = workflow.read_text(encoding="utf-8")
+    assert "ulum-helper" in text
+    assert "repo-copy /etc/shadow /etc/apt/sources.list.d/evil.list" in text
+    assert "apt-upgrade curl-" in text
+
+
+
 

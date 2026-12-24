@@ -30,6 +30,59 @@ Description: Universal Linux Update Manager
  Unified update manager and safe removal orchestrator for APT, Flatpak, Snap, and AppImage.
 EOF
 
+# Maintainer scripts
+cat << 'EOF' > "$PKG_DIR/DEBIAN/postinst"
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+        fi
+        if command -v py3compile >/dev/null 2>&1; then
+            py3compile -p ulum /usr/lib/python3/dist-packages/ulum >/dev/null 2>&1 || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/postinst"
+
+cat << 'EOF' > "$PKG_DIR/DEBIAN/prerm"
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if command -v py3clean >/dev/null 2>&1; then
+            py3clean -p ulum >/dev/null 2>&1 || true
+        else
+            find /usr/lib/python3/dist-packages/ulum -type d -name "__pycache__" -exec rm -rf {} + >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/prerm"
+
 # Copy source code
 cp -r "$DIR/src/ulum/"* "$PKG_DIR/usr/lib/python3/dist-packages/ulum/"
 find "$PKG_DIR" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
