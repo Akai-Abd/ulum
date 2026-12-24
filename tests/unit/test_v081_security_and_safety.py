@@ -403,3 +403,225 @@ def test_deb_install_rejects_ancestor_symlink_and_world_writable_ancestor(tmp_pa
     deb_via_sym_ancestor = link_parent / "subdir" / "ulum_wa_0.8.1_all.deb"
     cmd, _, err = helper.resolve_helper_command(["deb-install", str(deb_via_sym_ancestor)])
     assert cmd is None and err
+
+
+def _make_redirect_opener_factory(redirect_map: dict[str, str], captured_handlers: list):
+    """Build a fake build_opener that routes redirects through the real handler passed in."""
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    class _FakeHTTPSHandler(urllib.request.BaseHandler):
+        handler_order = 400
+
+        def https_open(self, req):
+            target = redirect_map.get(req.full_url)
+            if target is not None:
+                headers = Message()
+                headers["Location"] = target
+                return self.parent.error(
+                    "http", req, io.BytesIO(b""), 302, "Found", headers
+                )
+            return io.BytesIO(b"should-never-download")
+
+    real_build_opener = urllib.request.build_opener
+
+    def fake_build_opener(*handlers):
+        captured_handlers.extend(handlers)
+        return real_build_opener(_FakeHTTPSHandler(), *handlers)
+
+    return fake_build_opener
+
+
+def test_pinned_redirect_handler_blocks_untrusted_and_downgraded_redirects():
+    import urllib.error
+    import urllib.request
+    from ulum.utils import self_update
+
+    handler = self_update._PinnedRedirectHandler()
+    req = urllib.request.Request(
+        "https://github.com/Akai-Abd/ulum/releases/download/v0.8.1/ulum_0.8.1_all.deb"
+    )
+
+    for bad_url in (
+        "https://evil.example/a.deb",
+        "http://github.com/a.deb",
+        "https://github.com.evil.example/a.deb",
+        "https://github.com@evil.example/a.deb",
+        "https://github.com:8443/a.deb",
+        "file:///etc/passwd",
+        "https://[invalid/a.deb",
+        "https://evil.example\\@github.com/a.deb",
+        "https://github.com/a.deb\r\nX-Injected: 1",
+    ):
+        with pytest.raises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, bad_url)
+
+    for good_url in (
+        "https://github.com/Akai-Abd/ulum/releases/download/v0.8.1/ulum_0.8.1_all.deb",
+        "https://objects.githubusercontent.com/github-production-release-asset/ulum.deb",
+        "https://release-assets.githubusercontent.com/ulum.deb",
+    ):
+        next_req = handler.redirect_request(req, None, 302, "Found", {}, good_url)
+        assert next_req is not None and next_req.full_url == good_url
+
+
+def test_apply_update_and_check_latest_release_reject_malformed_urls_and_redirects():
+    import urllib.request
+    from ulum.utils import self_update
+    from ulum.utils.self_update import SelfUpdater
+
+    valid_sha = "a" * 64
+    for bad_url in (
+        "https://[invalid/ulum.deb",
+        "https://github.com:8443/ulum.deb",
+        "https://github.com@evil.example/ulum.deb",
+        "https://github.com/ulum.deb ",
+        "https://evil.example\\@github.com/ulum.deb",
+    ):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")):
+            res = SelfUpdater.apply_update(bad_url, expected_sha256=valid_sha)
+        assert not res.success
+        assert "untrusted download URL" in res.stderr
+
+    start_url = "https://github.com/Akai-Abd/ulum/releases/download/v0.8.1/ulum_0.8.1_all.deb"
+    hop1_url = "https://objects.githubusercontent.com/release/ulum_0.8.1_all.deb"
+    for redirect_map in (
+        {start_url: "https://evil.example/a.deb"},
+        {start_url: "http://github.com/a.deb"},
+        {start_url: hop1_url, hop1_url: "https://evil.example/a.deb"},
+        {start_url: hop1_url, hop1_url: "http://objects.githubusercontent.com/a.deb"},
+    ):
+        captured: list = []
+        with patch.object(
+            urllib.request,
+            "build_opener",
+            side_effect=_make_redirect_opener_factory(redirect_map, captured),
+        ), patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")), \
+             patch("ulum.utils.self_update.run_cmd", side_effect=AssertionError("must not install")):
+            res = SelfUpdater.apply_update(start_url, expected_sha256=valid_sha)
+        assert not res.success
+        assert "redirect" in res.stderr.lower()
+        assert any(isinstance(h, self_update._PinnedRedirectHandler) for h in captured)
+
+    api_captured: list = []
+    with patch.object(
+        urllib.request,
+        "build_opener",
+        side_effect=_make_redirect_opener_factory(
+            {self_update.API_URL: "https://evil.example/latest.json"},
+            api_captured,
+        ),
+    ), patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")):
+        rel = SelfUpdater.check_latest_release()
+    assert rel["success"] is False
+    assert rel["update_available"] is False
+    assert "redirect" in rel["error"].lower()
+    assert any(isinstance(h, self_update._PinnedRedirectHandler) for h in api_captured)
+
+
+def test_check_latest_release_requires_labeled_sha256():
+    import json
+    from unittest.mock import MagicMock
+    from ulum.utils.self_update import SelfUpdater
+
+    def _run_with_body(body: str):
+        payload = json.dumps({
+            "tag_name": "v0.9.9",
+            "name": "ULUM 0.9.9",
+            "body": body,
+            "assets": [
+                {
+                    "name": "ulum_0.9.9_all.deb",
+                    "browser_download_url": "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
+                }
+            ],
+        }).encode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = payload
+        mock_resp.__enter__.return_value = mock_resp
+        mock_opener = MagicMock()
+        mock_opener.open.return_value = mock_resp
+        with patch("urllib.request.build_opener", return_value=mock_opener), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")):
+            return SelfUpdater.check_latest_release()
+
+    for unlabeled_body in (
+        f"Commit: {'a' * 64}\n{'b' * 64}\n",
+        f"SHA256 notes below\n{'c' * 64}\n",
+        f"MYSHA256: {'d' * 64}\n",
+        f"SHA256: {'e' * 64}0\n",
+    ):
+        res = _run_with_body(unlabeled_body)
+        assert res["success"] is True
+        assert res["sha256"] is None, f"Unexpected SHA256 accepted from: {unlabeled_body!r}"
+
+    real_hash = "f" * 64
+    res_md = _run_with_body(f"Commit: {'1' * 64}\n- **SHA256**: `{real_hash}`\n")
+    assert res_md["sha256"] == real_hash
+
+    upper_hash = "AB" * 32
+    res_hyphen = _run_with_body(f"SHA-256: {upper_hash}\n")
+    assert res_hyphen["sha256"] == upper_hash.lower()
+
+
+def test_apply_update_rechecks_sha256_after_archiving(tmp_path: Path):
+    import hashlib
+    import tempfile
+    from unittest.mock import MagicMock
+    from ulum.utils.self_update import SelfUpdater
+
+    fake_content = b"valid-deb-bytes" * 150
+    real_sha = hashlib.sha256(fake_content).hexdigest()
+    url = "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb"
+
+    def _run_case(mode: str):
+        created_dirs: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def spy_mkdtemp(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            created_dirs.append(d)
+            return d
+
+        def fake_archive(rollback_dir=None):
+            deb_file = Path(created_dirs[-1]) / "ulum_latest.deb"
+            if mode == "tamper":
+                deb_file.write_bytes(b"tampered-deb-bytes" * 150)
+            elif mode == "symlink":
+                other = tmp_path / "other.deb"
+                other.write_bytes(fake_content)
+                deb_file.unlink()
+                os.symlink(other, deb_file)
+            return tmp_path / "ulum_0.8.0_all.deb"
+
+        mock_resp = MagicMock()
+        mock_resp.read.side_effect = [fake_content, b""]
+        mock_resp.__enter__.return_value = mock_resp
+        mock_opener = MagicMock()
+        mock_opener.open.return_value = mock_resp
+        run_cmd_mock = MagicMock(
+            return_value=subprocess.CompletedProcess(["cmd"], 0, "ok", "")
+        )
+        with patch("urllib.request.build_opener", return_value=mock_opener), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")), \
+             patch("ulum.utils.self_update.tempfile.mkdtemp", side_effect=spy_mkdtemp), \
+             patch.object(SelfUpdater, "archive_current_package", side_effect=fake_archive), \
+             patch("ulum.utils.self_update.run_cmd", run_cmd_mock):
+            res = SelfUpdater.apply_update(url, expected_sha256=real_sha, require_sha256=True)
+        return res, run_cmd_mock
+
+    res_tamper, run_tamper = _run_case("tamper")
+    assert not res_tamper.success
+    assert "mismatch" in res_tamper.stderr.lower()
+    run_tamper.assert_not_called()
+
+    res_sym, run_sym = _run_case("symlink")
+    assert not res_sym.success
+    run_sym.assert_not_called()
+
+    res_ok, run_ok = _run_case("clean")
+    assert res_ok.success
+    assert run_ok.call_count >= 1

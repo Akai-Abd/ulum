@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import urllib.error
 import urllib.parse
@@ -34,6 +35,70 @@ def parse_version_tuple(v: str) -> Tuple[int, ...]:
     return tuple(nums) if nums else (0, 0, 0)
 
 
+def _is_allowed_https_url(
+    url: str,
+    allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
+) -> bool:
+    """Return True only for well-formed HTTPS URLs targeting an allow-listed host."""
+    if not isinstance(url, str) or not url:
+        return False
+    if "\\" in url or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in allowed_hosts
+
+
+class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects that downgrade scheme or leave allowed hosts."""
+
+    def __init__(self, allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_https_url(newurl, self.allowed_hosts):
+            raise urllib.error.URLError(
+                f"Blocked redirect to untrusted URL: {newurl}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_pinned_url(req: urllib.request.Request, timeout: int):
+    opener = urllib.request.build_opener(_PinnedRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute lowercase SHA256 digest of a regular file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Refusing to hash non-regular file: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    hasher = hashlib.sha256()
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
 class SelfUpdater:
     """Checks for new ULUM application releases on GitHub and handles automated upgrades."""
 
@@ -58,7 +123,7 @@ class SelfUpdater:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with _open_pinned_url(req, timeout=timeout) as response:
                 if response.status != 200:
                     return {
                         "success": False,
@@ -94,9 +159,11 @@ class SelfUpdater:
                 update_available = latest_tuple > current_tuple
 
             body = data.get("body", "") or ""
-            sha_match = re.search(r"SHA256[^a-fA-F0-9]*([a-fA-F0-9]{64})\b", body, re.IGNORECASE)
-            if not sha_match:
-                sha_match = re.search(r"\b([a-fA-F0-9]{64})\b", body)
+            sha_match = re.search(
+                r"\bSHA-?256\b[^a-fA-F0-9\r\n]*([a-fA-F0-9]{64})\b",
+                body,
+                re.IGNORECASE,
+            )
             if sha_match:
                 sha256_val = sha_match.group(1).lower()
 
@@ -270,8 +337,7 @@ class SelfUpdater:
         cancel_event: Optional[Any] = None,
     ) -> ExecutionResult:
         """Downloads the new .deb release, verifies SHA256, and installs it safely."""
-        parsed_url = urllib.parse.urlparse(download_url or "")
-        if parsed_url.scheme != "https" or (parsed_url.hostname or "").lower() not in ALLOWED_DOWNLOAD_HOSTS:
+        if not _is_allowed_https_url(download_url):
             return ExecutionResult(
                 success=False,
                 exit_code=1,
@@ -279,7 +345,8 @@ class SelfUpdater:
                 error_summary="Untrusted download URL",
             )
 
-        if require_sha256 and not expected_sha256:
+        expected_sha = expected_sha256.lower().strip() if isinstance(expected_sha256, str) else ""
+        if require_sha256 and not expected_sha:
             return ExecutionResult(
                 success=False,
                 exit_code=1,
@@ -295,7 +362,7 @@ class SelfUpdater:
             req = urllib.request.Request(download_url, headers={"User-Agent": f"ULUM/{__version__}"})
             hasher = hashlib.sha256()
             total_bytes = 0
-            with urllib.request.urlopen(req, timeout=30) as resp, open(target_deb, "wb") as out_file:
+            with _open_pinned_url(req, timeout=30) as resp, open(target_deb, "wb") as out_file:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -321,11 +388,11 @@ class SelfUpdater:
 
             # Mandatory SHA256 verification
             actual_sha = hasher.hexdigest().lower()
-            if expected_sha256:
-                if actual_sha != expected_sha256.lower().strip():
+            if expected_sha:
+                if actual_sha != expected_sha:
                     target_deb.unlink(missing_ok=True)
                     err_msg = (
-                        f"SHA256 checksum mismatch! Expected: {expected_sha256.lower().strip()}, "
+                        f"SHA256 checksum mismatch! Expected: {expected_sha}, "
                         f"Got: {actual_sha}. Refusing installation."
                     )
                     logger.critical(err_msg)
@@ -344,6 +411,34 @@ class SelfUpdater:
                 on_line(f"Archived rollback package: {archived_deb.name}")
             elif not archived_deb and on_line:
                 on_line(f"Warning: skipped rollback archive (check write permissions on {rollback_dir} or install dpkg-repack).")
+
+            # Re-verify target_deb before privileged install in case archiving ran in between
+            if expected_sha:
+                try:
+                    post_archive_sha = _sha256_file(target_deb)
+                except OSError as e:
+                    target_deb.unlink(missing_ok=True)
+                    err_msg = f"Failed to re-verify downloaded package before install: {e}"
+                    logger.critical(err_msg)
+                    return ExecutionResult(
+                        success=False,
+                        exit_code=1,
+                        stderr=err_msg,
+                        error_summary="Package integrity re-check failed",
+                    )
+                if post_archive_sha != expected_sha:
+                    target_deb.unlink(missing_ok=True)
+                    err_msg = (
+                        f"Post-archive SHA256 checksum mismatch! Expected: {expected_sha}, "
+                        f"Got: {post_archive_sha}. Refusing installation."
+                    )
+                    logger.critical(err_msg)
+                    return ExecutionResult(
+                        success=False,
+                        exit_code=1,
+                        stderr=err_msg,
+                        error_summary="Checksum mismatch: package refused",
+                    )
 
             logger.info("Installing new package: %s", target_deb)
             install_cmd = ["apt-get", "install", "--reinstall", "-y", str(target_deb)]

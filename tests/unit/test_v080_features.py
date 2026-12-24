@@ -279,11 +279,13 @@ def test_update_channel_config_and_nightly_self_update(tmp_path):
         def __exit__(self, *_a):
             return False
 
-    with patch("ulum.utils.self_update.urllib.request.urlopen", return_value=_FakeResp()) as mock_open:
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = _FakeResp()
+    with patch("ulum.utils.self_update.urllib.request.build_opener", return_value=mock_opener):
         res_new = SelfUpdater.check_latest_release(current_version="0.8.0", channel="nightly")
         res_same = SelfUpdater.check_latest_release(current_version="0.8.0+nightly.abc1234", channel="nightly")
 
-    assert "/releases/tags/nightly" in mock_open.call_args.args[0].full_url
+    assert "/releases/tags/nightly" in mock_opener.open.call_args.args[0].full_url
     assert res_new["success"] is True
     assert res_new["update_available"] is True
     assert res_new["latest_version"] == "0.8.0+nightly.abc1234"
