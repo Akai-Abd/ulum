@@ -694,7 +694,7 @@ class Orchestrator:
                             continue
                     else:
                         pkgs = None
-                        bulk_rows = list(_snapshot_pending(src).values())
+                        bulk_rows = [] if cache_stale else list(_snapshot_pending(src).values())
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)

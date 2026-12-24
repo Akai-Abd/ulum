@@ -1,4 +1,4 @@
-"""Tests for ULUM v0.9.0 Phase 1 foundations (Tasks 1–2)."""
+"""Tests for ULUM v0.9.0 Phase 1 foundations (Tasks 1–4)."""
 import logging
 import subprocess
 from pathlib import Path
@@ -579,6 +579,40 @@ def test_orchestrator_bulk_live_fallback_does_not_leak_stale_cross_scope_rows(tm
     meta = json.loads(hist[0]["metadata_json"])
     assert meta["source_scope"] == "user"
     assert meta["urgency"] == "Security"
+    conn.close()
+
+
+def test_orchestrator_stale_unfiltered_bulk_records_bulk_history(tmp_path):
+    import datetime
+    from unittest.mock import MagicMock
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "stale_unfiltered_bulk.db")
+    repo = Repository(conn)
+    stale_app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.5.0")
+    repo.save_applications([stale_app])
+    repo.save_updates([UpdateRecord(stale_app, "8.6.0", urgency="Security")])
+    stale_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+    repo.set_setting("last_check_at", stale_ts)
+
+    orc = Orchestrator(
+        repo,
+        UlumConfig(enabled_adapters=["apt"], excluded_packages=[]),
+    )
+    orc.adapters["apt"].is_available = MagicMock(return_value=True)
+    orc.adapters["apt"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "done"))
+
+    orc.execute_updates(source="apt")
+    hist = repo.get_update_history(limit=10)
+    assert len(hist) == 1
+    assert hist[0]["package_id"] == "<bulk>"
+    assert hist[0]["previous_version"] is None
+    assert hist[0]["new_version"] is None
+    assert hist[0]["status"] == "success"
     conn.close()
 
 
