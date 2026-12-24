@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import stat
 import tempfile
 from pathlib import Path
 
@@ -32,6 +33,16 @@ def _backup_before_migration(conn: sqlite3.Connection, old_version: int) -> Path
         return None
 
     backup_path = Path(f"{db_path}.bak-v{old_version}")
+    try:
+        st = os.lstat(backup_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+        logger.warning(
+            "Preserving existing pre-migration database backup: %s", backup_path
+        )
+        return backup_path
+
     tmp_path: Path | None = None
     backup_conn: sqlite3.Connection | None = None
     try:

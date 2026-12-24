@@ -21,13 +21,26 @@ def get_log_file_path() -> Path:
 
 
 def _ensure_file_handler(logger: logging.Logger) -> None:
+    managed = [h for h in logger.handlers if getattr(h, _MANAGED_HANDLER_ATTR, False)]
+    if (
+        hasattr(os, "geteuid")
+        and os.geteuid() == 0
+        and (os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_USER"))
+    ):
+        for old in managed:
+            logger.removeHandler(old)
+            try:
+                old.close()
+            except OSError:
+                pass
+        return
+
     log_path = get_log_file_path()
     try:
         target_resolved = log_path.resolve()
     except OSError:
         target_resolved = log_path.absolute()
 
-    managed = [h for h in logger.handlers if getattr(h, _MANAGED_HANDLER_ATTR, False)]
     for existing in managed:
         if isinstance(existing, RotatingFileHandler):
             try:

@@ -1363,3 +1363,92 @@ def test_repository_prune_history_bounds_tables_and_returns_count(temp_db):
     assert len(repo.get_repo_fixes()) == 1
 
 
+def test_setup_logger_skips_user_home_log_when_elevated_for_user(tmp_path: Path, monkeypatch):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from ulum.utils import logging as log_mod
+
+    fake_home = tmp_path / "user_home"
+    fake_home.mkdir()
+    monkeypatch.setattr(log_mod, "get_user_home", lambda: fake_home)
+    monkeypatch.setattr(log_mod.os, "geteuid", lambda: 0)
+
+    log = logging.getLogger("ulum")
+    saved_handlers = list(log.handlers)
+    for h in saved_handlers:
+        log.removeHandler(h)
+    try:
+        for env_key, env_val in (("PKEXEC_UID", "1000"), ("SUDO_USER", "alice")):
+            monkeypatch.delenv("PKEXEC_UID", raising=False)
+            monkeypatch.delenv("SUDO_USER", raising=False)
+            monkeypatch.setenv(env_key, env_val)
+
+            # Seed a stale managed handler and confirm setup_logger removes it
+            stale_path = tmp_path / f"stale_{env_key}.log"
+            stale_handler = RotatingFileHandler(str(stale_path))
+            setattr(stale_handler, log_mod._MANAGED_HANDLER_ATTR, True)
+            log.addHandler(stale_handler)
+
+            log_mod.setup_logger()
+            assert not [h for h in log.handlers if isinstance(h, RotatingFileHandler)]
+            assert not (fake_home / ".local" / "state" / "ulum").exists()
+            assert any(
+                isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+                for h in log.handlers
+            )
+    finally:
+        for h in list(log.handlers):
+            log.removeHandler(h)
+            h.close()
+        for h in saved_handlers:
+            log.addHandler(h)
+
+
+def test_run_migrations_preserves_existing_non_empty_backup(tmp_path: Path, caplog):
+    import sqlite3
+    from ulum.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
+
+    db_path = tmp_path / "retry_v1.db"
+    backup_path = Path(f"{db_path}.bak-v1")
+    sentinel = b"ORIGINAL-CLEAN-V1-BACKUP-SENTINEL"
+    backup_path.write_bytes(sentinel)
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript("""
+            CREATE TABLE applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                source_scope TEXT NOT NULL,
+                package_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                installed_version TEXT NOT NULL,
+                install_location TEXT,
+                update_supported INTEGER NOT NULL DEFAULT 1,
+                remove_supported INTEGER NOT NULL DEFAULT 1,
+                last_scanned_at TEXT NOT NULL,
+                UNIQUE(source, source_scope, package_id)
+            );
+            CREATE TABLE updates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                package_id TEXT NOT NULL,
+                current_version TEXT NOT NULL,
+                available_version TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                details TEXT,
+                UNIQUE(source, package_id)
+            );
+            PRAGMA user_version = 1;
+        """)
+        with caplog.at_level("WARNING", logger="ulum"):
+            run_migrations(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+    finally:
+        conn.close()
+
+    assert backup_path.read_bytes() == sentinel
+    assert any("preserving existing pre-migration database backup" in r.message.lower() for r in caplog.records)
+
+
+
