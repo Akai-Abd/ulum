@@ -59,6 +59,7 @@ from ulum.gui.dialogs import (
 from ulum.gui.drawer import OperationDrawer
 from ulum.gui.health import calculate_health_score
 from ulum.gui.models import HistoryItem, InstalledAppItem, LeftoverItem, UpdateItem
+from ulum.gui.shortcuts import build_shortcuts_window, register_app_accelerators
 from ulum.gui.views import (
     build_doctor_view,
     build_history_view,
@@ -295,7 +296,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._syncing_nav = False
         self._current_view_id = "home"
         self._home_grid_cols = 0
+        self._shortcuts_window: Optional[Gtk.ShortcutsWindow] = None
         self._register_window_actions()
+
+        key_controller = Gtk.EventControllerKey.new()
+        key_controller.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        key_controller.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_controller)
 
         # Responsive NavigationSplitView shell
         self.split_view = Adw.NavigationSplitView()
@@ -487,10 +494,88 @@ class MainWindow(Adw.ApplicationWindow):
             ("view-last-log", self._on_view_last_log_action),
             ("show-shortcuts", self._on_show_shortcuts_action),
             ("about", self._on_about_action),
+            ("refresh", self._on_refresh_action),
+            ("search", self._on_search_action),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", callback)
             self.add_action(action)
+
+        for idx, (view_id, _label, _icon) in enumerate(NAV_ITEMS, start=1):
+            nav_action = Gio.SimpleAction.new(f"nav-{idx}", None)
+            nav_action.connect(
+                "activate",
+                lambda *_a, vid=view_id: self._select_view(vid, show_content=True),
+            )
+            self.add_action(nav_action)
+
+    def _on_refresh_action(self, *_args: Any) -> None:
+        self._on_header_action_clicked()
+
+    def _get_active_search_entry(self) -> Optional[Gtk.SearchEntry]:
+        attr = {
+            "installed": "search_entry",
+            "updates": "upd_search",
+            "history": "hist_search",
+        }.get(self._current_view_id)
+        if not attr:
+            return None
+        entry = getattr(self, attr, None)
+        if entry is not None and entry.get_visible():
+            return entry
+        return None
+
+    def _on_search_action(self, *_args: Any) -> None:
+        entry = self._get_active_search_entry()
+        if entry is not None:
+            entry.grab_focus()
+
+    def _on_key_pressed(
+        self,
+        _controller: Optional[Gtk.EventControllerKey],
+        keyval: int,
+        _keycode: int,
+        _state: Any,
+    ) -> bool:
+        if keyval != Gdk.KEY_Escape:
+            return False
+        return self._handle_escape()
+
+    def _handle_escape(self) -> bool:
+        entry = self._get_active_search_entry()
+        if entry is not None and entry.get_text():
+            entry.set_text("")
+            return True
+        if self.drawer.revealer.get_reveal_child() and self._active_cancel_event is None:
+            self.drawer.revealer.set_reveal_child(False)
+            return True
+        if self._current_view_id == "updates" and hasattr(self, "upd_store"):
+            changed = False
+            for i in range(self.upd_store.get_n_items()):
+                item = self.upd_store.get_item(i)
+                if item is not None and getattr(item, "selected", False):
+                    item.selected = False
+                    changed = True
+            if hasattr(self, "chk_upd_select_all") and self.chk_upd_select_all.get_active():
+                self.chk_upd_select_all.set_active(False)
+                changed = True
+            if changed:
+                self._update_selected_count_label()
+                return True
+        if self._current_view_id == "leftovers" and hasattr(self, "leftover_store"):
+            changed = False
+            for i in range(self.leftover_store.get_n_items()):
+                item = self.leftover_store.get_item(i)
+                if item is not None and getattr(item, "selected", False):
+                    item.selected = False
+                    changed = True
+            if hasattr(self, "chk_leftover_select_all") and self.chk_leftover_select_all.get_active():
+                self.chk_leftover_select_all.set_active(False)
+                changed = True
+            if changed:
+                self._update_leftover_selected_count_label()
+                return True
+        return False
 
     def _on_view_last_log_action(self, *_args: Any) -> None:
         if self.drawer.log_buffer.get_char_count() == 0:
@@ -500,7 +585,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.drawer.revealer.set_reveal_child(True)
 
     def _on_show_shortcuts_action(self, *_args: Any) -> None:
-        self.toast("Keyboard shortcuts coming in Shortcuts dialog.")
+        existing = self._shortcuts_window
+        if existing is not None:
+            existing.present()
+            return
+        dlg = build_shortcuts_window(self)
+        self._shortcuts_window = dlg
+        dlg.connect("destroy", lambda *_a: setattr(self, "_shortcuts_window", None))
+        dlg.present()
 
     def _on_about_action(self, *_args: Any) -> None:
         dlg = Adw.AboutDialog(
@@ -2699,6 +2791,14 @@ class UlumApplication(Adw.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
         self._window: Optional[MainWindow] = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        if self.lookup_action("quit") is None:
+            quit_action = Gio.SimpleAction.new("quit", None)
+            quit_action.connect("activate", lambda *_a: self.quit())
+            self.add_action(quit_action)
+        register_app_accelerators(self)
 
     def do_activate(self) -> None:
         if self._window is None:

@@ -563,10 +563,18 @@ def test_primary_menu_items_a11y_and_window_actions(monkeypatch):
         assert win.drawer.revealer.get_reveal_child()
         assert win.drawer.log_expander.get_expanded()
 
-        # show-shortcuts fires cleanly and gives user feedback.
-        toasts.clear()
+        # show-shortcuts presents a Gtk.ShortcutsWindow transient for this window.
+        presented_sw = []
+        monkeypatch.setattr(
+            Gtk.ShortcutsWindow,
+            "present",
+            lambda self_sw: presented_sw.append(self_sw),
+        )
         win.lookup_action("show-shortcuts").activate(None)
-        assert toasts and "shortcut" in toasts[-1].lower()
+        assert len(presented_sw) == 1
+        assert isinstance(presented_sw[0], Gtk.ShortcutsWindow)
+        assert presented_sw[0].get_transient_for() is win
+        presented_sw[0].destroy()
 
         # about presents an Adw.AboutDialog populated with ULUM metadata.
         presented = []
@@ -1717,5 +1725,176 @@ def test_narrow_360px_minimum_widths_fit_without_overflow():
             bar.set_count(12)
             mn_bar, _nat, _, _ = bar.measure(Gtk.Orientation.HORIZONTAL, -1)
             assert mn_bar <= max_inner, f"{name} min width {mn_bar}px exceeds {max_inner}px"
+    finally:
+        win.destroy()
+
+
+def test_app_registers_accelerators_and_quit_action(monkeypatch):
+    _Gtk, _Adw = _load_gtk()
+    from gi.repository import Gio
+    from ulum.gui.window import UlumApplication
+
+    app = UlumApplication()
+    app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    app.register(None)
+
+    assert set(app.get_accels_for_action("win.refresh")) == {"F5", "<Control>r"}
+    assert app.get_accels_for_action("win.search") == ["<Control>f"]
+    for idx in range(1, 8):
+        assert app.get_accels_for_action(f"win.nav-{idx}") == [f"<Control>{idx}"]
+    assert app.get_accels_for_action("win.show-shortcuts") == ["<Control>question"]
+    assert app.get_accels_for_action("app.quit") == ["<Control>q"]
+
+    quit_action = app.lookup_action("quit")
+    assert quit_action is not None
+    quit_called = []
+    monkeypatch.setattr(app, "quit", lambda: quit_called.append(True))
+    quit_action.activate(None)
+    assert quit_called == [True]
+
+
+def test_build_shortcuts_window_has_grouped_sections_and_shortcuts():
+    Gtk, _Adw, win = _create_window()
+    from ulum.gui.shortcuts import build_shortcuts_window
+
+    try:
+        sw = build_shortcuts_window(win)
+        try:
+            assert isinstance(sw, Gtk.ShortcutsWindow)
+            assert sw.get_transient_for() is win
+
+            all_widgets = list(_walk_widgets(sw))
+            sections = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsSection)]
+            groups = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsGroup)]
+            shortcuts = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsShortcut)]
+
+            assert sections, "ShortcutsWindow must contain at least one Gtk.ShortcutsSection"
+            group_titles = [g.get_property("title") for g in groups]
+            assert "General" in group_titles
+            assert "Navigation" in group_titles
+
+            accels = {sc.get_property("accelerator") for sc in shortcuts}
+            assert "F5 <Control>r" in accels
+            assert "<Control>f" in accels
+            assert "Escape" in accels
+            assert "<Control>question" in accels
+            assert "<Control>q" in accels
+            for idx in range(1, 8):
+                assert f"<Control>{idx}" in accels
+        finally:
+            sw.destroy()
+    finally:
+        win.destroy()
+
+
+def test_window_shortcut_actions_refresh_search_nav_and_escape(monkeypatch):
+    import threading
+    from ulum.gui.models import LeftoverItem, UpdateItem
+    from ulum.gui.window import HEADER_ACTIONS, NAV_ITEMS
+
+    Gtk, _Adw, win = _create_window()
+    try:
+        # win.nav-1 .. win.nav-7 switch views in NAV_ITEMS order.
+        for idx, (view_id, _label, _icon) in enumerate(NAV_ITEMS, start=1):
+            action = win.lookup_action(f"nav-{idx}")
+            assert action is not None, f"Action win.nav-{idx} is not registered"
+            action.activate(None)
+            assert win.view_stack.get_visible_child_name() == view_id
+            assert win._current_view_id == view_id
+
+        # win.refresh dispatches to HEADER_ACTIONS on every view and no-ops on settings.
+        refresh_action = win.lookup_action("refresh")
+        assert refresh_action is not None
+        for view_id, (_lbl, _icon, handler_name) in HEADER_ACTIONS.items():
+            win._select_view(view_id, show_content=True)
+            calls = []
+            monkeypatch.setattr(win, handler_name, lambda c=calls, h=handler_name: c.append(h))
+            refresh_action.activate(None)
+            assert calls == [handler_name], f"win.refresh on {view_id!r} should call {handler_name}"
+        win._select_view("settings", show_content=True)
+        refresh_action.activate(None)
+
+        # win.search focuses installed search entry and safely no-ops on views without search.
+        search_action = win.lookup_action("search")
+        assert search_action is not None
+        focused = []
+        monkeypatch.setattr(win.search_entry, "grab_focus", lambda: focused.append("inst") or True)
+        win._select_view("home", show_content=True)
+        search_action.activate(None)
+        assert focused == []
+        win._select_view("installed", show_content=True)
+        search_action.activate(None)
+        assert focused == ["inst"]
+
+        # Escape controller is attached in BUBBLE phase so dialogs/popovers handle Escape first.
+        controllers = win.observe_controllers()
+        key_controllers = [
+            controllers.get_item(i)
+            for i in range(controllers.get_n_items())
+            if isinstance(controllers.get_item(i), Gtk.EventControllerKey)
+        ]
+        assert any(
+            ctrl.get_propagation_phase() == Gtk.PropagationPhase.BUBBLE
+            for ctrl in key_controllers
+        ), "Escape Gtk.EventControllerKey must use BUBBLE phase"
+
+        from gi.repository import Gdk
+
+        # Non-Escape keys are ignored.
+        assert win._on_key_pressed(None, Gdk.KEY_Return, 0, 0) is False
+
+        # Escape clears non-empty search text first.
+        win._select_view("installed", show_content=True)
+        win.search_entry.set_text("firefox")
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is True
+        assert win.search_entry.get_text() == ""
+
+        # Escape dismisses revealed idle operation drawer, but NOT an active running operation.
+        win.drawer.revealer.set_reveal_child(True)
+        win._active_cancel_event = threading.Event()
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is False
+        assert win.drawer.revealer.get_reveal_child() is True
+
+        win._active_cancel_event = None
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is True
+        assert win.drawer.revealer.get_reveal_child() is False
+
+        # Escape clears checked updates when drawer is hidden.
+        upd_item = UpdateItem(
+            source="apt",
+            source_scope="system",
+            package_id="pkg-esc",
+            qualified_id="apt:pkg-esc",
+            urgency="Standard",
+            current_version="1.0",
+            available_version="2.0",
+            selected=True,
+        )
+        win.upd_store.splice(0, win.upd_store.get_n_items(), [upd_item])
+        win._select_view("updates", show_content=True)
+        win._update_selected_count_label()
+        assert win.btn_update_selected.get_sensitive() is True
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is True
+        assert upd_item.selected is False
+        assert win.btn_update_selected.get_sensitive() is False
+
+        # Escape clears checked leftovers when on leftovers view.
+        left_item = LeftoverItem(
+            path="/tmp/esc-leftover",
+            candidate_type="cache",
+            confidence="verified",
+            estimated_size_bytes=1024,
+            size_label="1.0 KB",
+            evidence="test",
+            selected=True,
+        )
+        win.leftover_store.splice(0, win.leftover_store.get_n_items(), [left_item])
+        win._select_view("leftovers", show_content=True)
+        win._update_leftover_selected_count_label()
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is True
+        assert left_item.selected is False
+
+        # When nothing is left to clear or dismiss, Escape returns False.
+        assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is False
     finally:
         win.destroy()
