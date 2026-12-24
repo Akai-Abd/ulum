@@ -1,3 +1,4 @@
+import shlex
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 from ulum.adapters.base import BaseAdapter
@@ -7,6 +8,106 @@ from ulum.db.repository import Repository
 from ulum.removal.planner import get_dir_size
 from ulum.removal.safety import SafetyValidator
 from ulum.utils.logging import logger
+
+GENERIC_SYSTEM_DIRS = frozenset(
+    d.lower()
+    for d in {
+        # Desktop / XDG / system
+        "dconf", "gtk-2.0", "gtk-3.0", "gtk-4.0", "glib-2.0", "pulse", "pipewire",
+        "wireplumber", "systemd", "autostart", "session", "ibus", "fcitx5",
+        "fontconfig", "mimeapps.list", "user-dirs.dirs", "menus", "xdg-desktop-portal",
+        "cinnamon", "cinnamon-session", "gnome-session", "mate", "xfce4",
+        "thumbnails", "pip", "mesa_shader_cache", "evolution", "sounds",
+        "nemo", "nautilus", "trash", "gstreamer-1.0", "upower",
+        "goa-1.0", "tracker3", "gvfs", "enchant", "vulkan", "nvidia", "opencl",
+        # Developer, browser, security, container, and common app dirs
+        "git", "Code", "ssh", "gnupg", "keyrings", "mozilla", "google-chrome",
+        "BraveSoftware", "JetBrains", "docker", "obs-studio", "discord",
+        "VirtualBox", "go-build", "npm", "cargo", "rustup",
+    }
+)
+
+_IGNORED_EXEC_BASENAMES = frozenset({"env", "sh", "bash", "dash", "xdg-open"})
+
+
+def _get_desktop_dirs(home: Path) -> List[Path]:
+    return [
+        home / ".local" / "share" / "applications",
+        home / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+    ]
+
+
+def _extract_exec_basename(exec_value: str) -> Optional[str]:
+    try:
+        tokens = shlex.split(exec_value)
+    except ValueError:
+        tokens = exec_value.split()
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if idx == 0 and Path(tok).name == "env":
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("/") and tok.split("=", 1)[0].replace("_", "").isalnum():
+            idx += 1
+            continue
+        if tok.startswith("%"):
+            idx += 1
+            continue
+        name = Path(tok).name.lower()
+        if len(name) < 2 or name in _IGNORED_EXEC_BASENAMES:
+            return None
+        return name
+    return None
+
+
+def _collect_desktop_app_tokens(home: Path) -> Set[str]:
+    tokens: Set[str] = set()
+    for desktop_dir in _get_desktop_dirs(home):
+        if not desktop_dir.exists():
+            continue
+        try:
+            desktop_files = list(desktop_dir.glob("*.desktop"))
+        except (OSError, PermissionError):
+            continue
+        for desktop_file in desktop_files:
+            try:
+                content = desktop_file.read_text(encoding="utf-8", errors="ignore")
+            except (OSError, PermissionError):
+                continue
+            in_desktop_entry = False
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    in_desktop_entry = line == "[Desktop Entry]"
+                    continue
+                if not in_desktop_entry or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if key == "StartupWMClass" and len(value) >= 2:
+                    tokens.add(value.lower())
+                elif key == "Exec" and value:
+                    exe = _extract_exec_basename(value)
+                    if exe:
+                        tokens.add(exe)
+    return tokens
+
+
+def _matches_known_name(name_lower: str, known_ids: Set[str]) -> bool:
+    return name_lower in known_ids or any(
+        (len(name_lower) >= 3 and (pkg.startswith(f"{name_lower}-") or pkg.startswith(f"{name_lower}_")))
+        or (len(pkg) >= 3 and (name_lower.startswith(f"{pkg}-") or name_lower.startswith(f"{pkg}_")))
+        for pkg in known_ids
+    )
 
 class LeftoverScanner:
     def __init__(
@@ -105,15 +206,7 @@ class LeftoverScanner:
                             )
 
         # 3. Check ~/.config, ~/.cache, and ~/.local/state
-        GENERIC_SYSTEM_DIRS = {
-            "dconf", "gtk-2.0", "gtk-3.0", "gtk-4.0", "glib-2.0", "pulse", "pipewire",
-            "wireplumber", "systemd", "autostart", "session", "ibus", "fcitx5",
-            "fontconfig", "mimeapps.list", "user-dirs.dirs", "menus", "xdg-desktop-portal",
-            "cinnamon", "cinnamon-session", "gnome-session", "mate", "xfce4",
-            "thumbnails", "pip", "mesa_shader_cache", "evolution", "sounds",
-            "nemo", "nautilus", "trash", "gstreamer-1.0", "upower",
-            "goa-1.0", "tracker3", "gvfs", "enchant", "vulkan", "nvidia", "opencl",
-        }
+        known_probable_ids = installed_pkg_ids | _collect_desktop_app_tokens(home)
         for base, ctype in [
             (home / ".config", "config"),
             (home / ".cache", "cache"),
@@ -131,11 +224,7 @@ class LeftoverScanner:
                         name_lower = entry.name.lower()
                         if name_lower in GENERIC_SYSTEM_DIRS:
                             continue
-                        if name_lower in installed_pkg_ids or any(
-                            (len(name_lower) >= 3 and (pkg.startswith(f"{name_lower}-") or pkg.startswith(f"{name_lower}_")))
-                            or (len(pkg) >= 3 and (name_lower.startswith(f"{pkg}-") or name_lower.startswith(f"{pkg}_")))
-                            for pkg in installed_pkg_ids
-                        ):
+                        if _matches_known_name(name_lower, known_probable_ids):
                             continue
                         is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
                         if is_valid:

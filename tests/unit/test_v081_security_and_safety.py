@@ -731,3 +731,358 @@ def test_api_and_download_redirect_host_scoping():
         dl_res = SelfUpdater.apply_update(start_dl, expected_sha256="a" * 64)
     assert not dl_res.success
     assert "redirect" in dl_res.stderr.lower()
+
+
+def test_safety_validator_fails_closed_on_exceptions(tmp_path: Path, monkeypatch):
+    from ulum.removal import safety as safety_mod
+    from ulum.removal.safety import SafetyValidator
+
+    fake_home = tmp_path / "home"
+    target = fake_home / ".config" / "oldapp"
+    target.mkdir(parents=True)
+    monkeypatch.setattr(safety_mod, "get_user_home", lambda: fake_home)
+
+    real_resolve = Path.resolve
+
+    def fail_on_target(self: Path, strict: bool = False):
+        if self == target:
+            raise OSError("simulated resolve failure")
+        return real_resolve(self, strict=strict)
+
+    with patch.object(Path, "resolve", fail_on_target):
+        ok, reason = SafetyValidator.validate_cleanup_path(target)
+    assert ok is False and reason
+
+    def fail_on_etc(self: Path, strict: bool = False):
+        if self == Path("/etc"):
+            raise RuntimeError("simulated blacklist resolve failure")
+        return real_resolve(self, strict=strict)
+
+    with patch.object(Path, "resolve", fail_on_etc):
+        ok, reason = SafetyValidator.validate_cleanup_path(target)
+    assert ok is False and reason
+
+    with patch.object(safety_mod, "get_protected_user_paths", side_effect=RuntimeError("boom")):
+        ok, reason = SafetyValidator.validate_cleanup_path(target)
+    assert ok is False and reason
+
+    real_is_symlink = Path.is_symlink
+
+    def fail_is_symlink(self: Path):
+        if self == target:
+            raise OSError("simulated lstat failure")
+        return real_is_symlink(self)
+
+    with patch.object(Path, "is_symlink", fail_is_symlink):
+        ok, reason = SafetyValidator.validate_cleanup_path(target)
+    assert ok is False and reason
+
+
+def test_safe_removal_uses_o_nofollow_and_never_follows_symlinks(temp_db, tmp_path: Path, monkeypatch):
+    import errno
+    from ulum.core.models import (
+        ApplicationRecord,
+        CleanupCandidate,
+        ConfidenceLevel,
+        ExecutionResult,
+        RemovalPlan,
+        ScopeType,
+        SourceType,
+    )
+    from ulum.removal.executor import RemovalExecutor
+    from ulum.removal.safety import SafetyValidator
+    from ulum.utils import fs as fs_mod
+
+    repo, _ = temp_db
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config"
+    cfg.mkdir(parents=True)
+    monkeypatch.setattr("ulum.removal.safety.get_user_home", lambda: fake_home)
+
+    # 1. remove_cleanup_candidates opens directories with O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+    app_dir = cfg / "oldapp"
+    app_dir.mkdir()
+    (app_dir / "state.json").write_text("{}", encoding="utf-8")
+    repo.save_cleanup_candidates(
+        [CleanupCandidate(app_dir, "config", "old", ConfidenceLevel.VERIFIED)],
+        source="system",
+        package_id="<residual>",
+    )
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        if Path(path) == app_dir:
+            seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch.object(fs_mod.os, "open", side_effect=spy_open):
+        deleted, errors = fs_mod.remove_cleanup_candidates(
+            repo.get_cleanup_candidates(confidence="verified"),
+            repo,
+        )
+    assert deleted == 1 and errors == []
+    assert not app_dir.exists()
+    required_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    assert seen_flags and (seen_flags[0] & required_flags) == required_flags
+
+    # 2. ELOOP from os.open aborts removal without deleting outside directory
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    secret_file = outside / "keep.txt"
+    secret_file.write_text("precious", encoding="utf-8")
+    race_dir = cfg / "racedir"
+    race_dir.mkdir()
+    repo.save_cleanup_candidates(
+        [CleanupCandidate(race_dir, "config", "old", ConfidenceLevel.VERIFIED)],
+        source="system",
+        package_id="<residual>",
+    )
+
+    def raise_eloop(path, flags, *args, **kwargs):
+        if Path(path) == race_dir:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch.object(fs_mod.os, "open", side_effect=raise_eloop):
+        deleted, errors = fs_mod.remove_cleanup_candidates(
+            repo.get_cleanup_candidates(confidence="verified"),
+            repo,
+        )
+    assert deleted == 0 and len(errors) == 1
+    assert secret_file.read_text(encoding="utf-8") == "precious"
+
+    # 3. RemovalExecutor uses O_NOFOLLOW and only unlinks symlink even if swapped post-validation
+    exec_dir = cfg / "execapp"
+    exec_dir.mkdir()
+    (exec_dir / "data").write_text("x", encoding="utf-8")
+    exec_link = cfg / "execlink"
+    os.symlink(outside, exec_link)
+    exec_flags: list[int] = []
+
+    def spy_exec_open(path, flags, *args, **kwargs):
+        if Path(path) == exec_dir:
+            exec_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    class _DummyAdapter:
+        def execute_native_removal(self, _plan):
+            return ExecutionResult(success=True, exit_code=0, removed_items=["execapp"])
+
+    app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "execapp", "execapp", "1.0")
+    plan = RemovalPlan(
+        application=app,
+        complete=True,
+        native_command=["apt-get", "purge", "-y", "execapp"],
+        packages_to_remove=["execapp"],
+        dependencies_to_remove=[],
+        cleanup_items=[
+            CleanupCandidate(exec_dir, "config", "match", ConfidenceLevel.VERIFIED),
+            CleanupCandidate(exec_link, "config", "match", ConfidenceLevel.VERIFIED),
+        ],
+        preserved_items=[],
+    )
+    with patch.object(SafetyValidator, "validate_cleanup_path", return_value=(True, "")), \
+         patch.object(fs_mod.os, "open", side_effect=spy_exec_open):
+        res = RemovalExecutor(_DummyAdapter()).execute(plan, dry_run=False, clean_files=True)
+    assert res.success is True
+    assert exec_flags and (exec_flags[0] & required_flags) == required_flags
+    assert not exec_dir.exists()
+    assert not exec_link.is_symlink()
+    assert secret_file.read_text(encoding="utf-8") == "precious"
+
+    # 4. Inode change between lstat and fstat fails safely
+    swapped_dir = cfg / "swapped"
+    swapped_dir.mkdir()
+    other_dir = tmp_path / "other_inode"
+    other_dir.mkdir()
+    fake_stat = other_dir.stat()
+
+    with patch.object(fs_mod.os, "fstat", return_value=fake_stat):
+        with pytest.raises(OSError, match="changed"):
+            fs_mod.safe_remove_path(swapped_dir)
+    assert swapped_dir.exists()
+
+
+def test_leftover_scanner_protects_expanded_generic_dirs_case_insensitively(temp_db, tmp_path: Path, monkeypatch):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType
+    from ulum.removal.leftovers import LeftoverScanner
+
+    repo, _ = temp_db
+    repo.save_applications([ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "bash", "bash", "5.2")])
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config"
+    cache = fake_home / ".cache"
+    state = fake_home / ".local" / "state"
+    cfg.mkdir(parents=True)
+    cache.mkdir(parents=True)
+    state.mkdir(parents=True)
+    monkeypatch.setattr("ulum.removal.leftovers.get_user_home", lambda: fake_home)
+    monkeypatch.setattr("ulum.removal.safety.get_user_home", lambda: fake_home)
+
+    protected_mixed = [
+        "git",
+        "Code",
+        "SSH",
+        "gnupg",
+        "Keyrings",
+        "Mozilla",
+        "google-chrome",
+        "BraveSoftware",
+        "jetbrains",
+        "Docker",
+        "OBS-Studio",
+        "Discord",
+        "virtualbox",
+        "go-build",
+        "NPM",
+        "Cargo",
+        "Rustup",
+    ]
+    for name in protected_mixed:
+        (cfg / name).mkdir()
+    for name in ("BraveSoftware", "go-build", "NPM"):
+        (cache / name).mkdir()
+    for name in ("Code", "Discord"):
+        (state / name).mkdir()
+
+    real_leftover = cfg / "uninstalled-foo-bar-xyz"
+    real_leftover.mkdir()
+
+    cands = LeftoverScanner(repo).scan_leftovers()
+    paths = {c.path for c in cands}
+    assert real_leftover in paths
+    for name in protected_mixed:
+        assert (cfg / name) not in paths, f"{name} must never be flagged as a leftover"
+    for name in ("BraveSoftware", "go-build", "NPM"):
+        assert (cache / name) not in paths
+    for name in ("Code", "Discord"):
+        assert (state / name) not in paths
+
+
+def test_leftover_scanner_checks_desktop_startup_wm_class_and_exec(temp_db, tmp_path: Path, monkeypatch):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType
+    from ulum.removal import leftovers as leftovers_mod
+    from ulum.removal.leftovers import LeftoverScanner
+
+    repo, _ = temp_db
+    repo.save_applications([ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "bash", "bash", "5.2")])
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config"
+    apps_dir = fake_home / ".local" / "share" / "applications"
+    cfg.mkdir(parents=True)
+    apps_dir.mkdir(parents=True)
+    monkeypatch.setattr("ulum.removal.leftovers.get_user_home", lambda: fake_home)
+    monkeypatch.setattr("ulum.removal.safety.get_user_home", lambda: fake_home)
+
+    (apps_dir / "custom.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Custom Tool\n"
+        "StartupWMClass=MyCustomWM-XYZ\n"
+        "Exec=env FOO=1 /opt/Custom/bin/custom-launcher-xyz --gui %U\n"
+        "\n"
+        "[Desktop Action Extra]\n"
+        "Name=Extra\n"
+        "Exec=/usr/bin/action-only-tool-xyz\n",
+        encoding="utf-8",
+    )
+    (apps_dir / "wrapper.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Exec=sh -c \"/usr/bin/true\"\n",
+        encoding="utf-8",
+    )
+
+    tokens = leftovers_mod._collect_desktop_app_tokens(fake_home)
+    assert "mycustomwm-xyz" in tokens
+    assert "custom-launcher-xyz" in tokens
+    assert "action-only-tool-xyz" not in tokens
+    assert "sh" not in tokens
+
+    wm_dir = cfg / "mycustomwm-xyz"
+    exec_dir = cfg / "Custom-Launcher-XYZ"
+    action_dir = cfg / "action-only-tool-xyz"
+    leftover_dir = cfg / "truly-unused-app-xyz"
+    for d in (wm_dir, exec_dir, action_dir, leftover_dir):
+        d.mkdir()
+
+    cands = LeftoverScanner(repo).scan_leftovers()
+    paths = {c.path for c in cands}
+    assert wm_dir not in paths
+    assert exec_dir not in paths
+    assert action_dir in paths
+    assert leftover_dir in paths
+
+
+def test_load_and_save_config_protect_corrupt_toml_and_use_named_temp_file(tmp_path: Path, caplog):
+    import concurrent.futures
+    import tempfile
+    from ulum.core import config as config_mod
+
+    corrupt_path = tmp_path / "config.toml"
+    corrupt_text = "enabled_adapters = [broken syntax\n# keep my comments\n"
+    corrupt_path.write_text(corrupt_text, encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="ulum"):
+        cfg = config_mod.load_config(corrupt_path)
+    assert cfg == config_mod.UlumConfig()
+    assert any("config" in r.message.lower() for r in caplog.records)
+
+    with pytest.raises(Exception):
+        config_mod.save_config(cfg, config_path=corrupt_path)
+    assert corrupt_path.read_text(encoding="utf-8") == corrupt_text
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Direct save without prior load_config() must also refuse to overwrite corrupt TOML
+    direct_corrupt = tmp_path / "direct_corrupt.toml"
+    direct_corrupt.write_text(corrupt_text, encoding="utf-8")
+    with pytest.raises(Exception):
+        config_mod.save_config(config_mod.UlumConfig(), config_path=direct_corrupt)
+    assert direct_corrupt.read_text(encoding="utf-8") == corrupt_text
+
+    # Fixing the file and reloading clears the corrupt flag so saving works again
+    corrupt_path.write_text('enabled_adapters = ["apt"]\n', encoding="utf-8")
+    reloaded = config_mod.load_config(corrupt_path)
+    assert reloaded.enabled_adapters == ["apt"]
+    config_mod.save_config(reloaded, config_path=corrupt_path)
+    assert config_mod.load_config(corrupt_path).enabled_adapters == ["apt"]
+
+    # Deleting the corrupt file also allows recreating it cleanly
+    direct_corrupt.unlink()
+    config_mod.save_config(config_mod.UlumConfig(log_level="DEBUG"), config_path=direct_corrupt)
+    assert config_mod.load_config(direct_corrupt).log_level == "DEBUG"
+
+    # save_config uses NamedTemporaryFile(dir=path.parent, delete=False) instead of fixed .tmp
+    valid_path = tmp_path / "atomic.toml"
+    seen_calls: list[tuple[Path, bool, str]] = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def spy_ntf(*args, **kwargs):
+        f = real_ntf(*args, **kwargs)
+        seen_calls.append((Path(kwargs["dir"]), kwargs["delete"], Path(f.name).name))
+        return f
+
+    with patch.object(config_mod.tempfile, "NamedTemporaryFile", side_effect=spy_ntf):
+        config_mod.save_config(config_mod.UlumConfig(log_level="INFO"), config_path=valid_path)
+        config_mod.save_config(config_mod.UlumConfig(log_level="DEBUG"), config_path=valid_path)
+
+    assert len(seen_calls) == 2
+    assert all(d == tmp_path and delete is False for d, delete, _ in seen_calls)
+    assert seen_calls[0][2] != seen_calls[1][2]
+    assert seen_calls[0][2] != "atomic.tmp"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Concurrent saves produce a valid TOML file with no leftover temp files
+    def _save_worker(i: int):
+        config_mod.save_config(
+            config_mod.UlumConfig(excluded_packages=[f"apt:pkg-{i}"]),
+            config_path=valid_path,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_save_worker, range(20)))
+    final_cfg = config_mod.load_config(valid_path)
+    assert len(final_cfg.excluded_packages) == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+

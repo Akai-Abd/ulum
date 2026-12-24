@@ -1,8 +1,8 @@
-import shutil
 from typing import List
 from ulum.adapters.base import BaseAdapter
 from ulum.core.models import ExecutionResult, RemovalPlan
 from ulum.removal.safety import SafetyValidator
+from ulum.utils.fs import safe_remove_path
 from ulum.utils.logging import logger
 
 class RemovalExecutor:
@@ -43,10 +43,7 @@ class RemovalExecutor:
                     continue
 
                 try:
-                    if item.path.is_dir() and not item.path.is_symlink():
-                        shutil.rmtree(item.path)
-                    else:
-                        item.path.unlink()
+                    safe_remove_path(item.path)
                     removed_items.append(str(item.path))
                     logger.info("Cleaned up residual path: %s", item.path)
                 except Exception as e:
