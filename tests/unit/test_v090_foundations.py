@@ -130,12 +130,53 @@ def test_apt_execute_update_does_not_mask_upgrade_failure_with_auto_restore():
 
 
 def test_apt_get_auto_installed_packages_handles_arch_and_failures():
-    with patch(
-        "ulum.adapters.apt.run_cmd",
-        return_value=subprocess.CompletedProcess(["apt-mark", "showauto"], 0, stdout="libssl3\nlibc6:i386\nlibfoo:amd64\n", stderr=""),
-    ):
-        matched = AptAdapter().get_auto_installed_packages(["libssl3:amd64", "libc6:i386", "libc6:amd64", "libfoo", "curl"])
+    def fake_run_amd64(cmd, **_kw):
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="libssl3\nlibc6:i386\nlibfoo:amd64\nlibbar:i386\n", stderr=""
+            )
+        if cmd == ["dpkg", "--print-architecture"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="amd64\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run_amd64):
+        matched = AptAdapter().get_auto_installed_packages(
+            ["libssl3:amd64", "libssl3:i386", "libc6:i386", "libc6:amd64", "libfoo", "libbar", "curl"]
+        )
     assert matched == ["libssl3:amd64", "libc6:i386", "libfoo"]
+
+    # Unqualified native target aliases only native arch, never foreign arch (libfoo:i386)
+    def fake_run_foreign_only(cmd, **_kw):
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libfoo:i386\nlibssl3\n", stderr="")
+        if cmd == ["dpkg", "--print-architecture"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="amd64\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run_foreign_only):
+        assert AptAdapter().get_auto_installed_packages(["libfoo", "libssl3:i386"]) == []
+
+    # Qualified native target matches unqualified showauto, and vice versa
+    def fake_run_native_alias(cmd, **_kw):
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libfoo\nlibbaz:amd64\n", stderr="")
+        if cmd == ["dpkg", "--print-architecture"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="amd64\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run_native_alias):
+        assert AptAdapter().get_auto_installed_packages(["libfoo:amd64", "libbaz"]) == ["libfoo:amd64", "libbaz"]
+
+    # When dpkg --print-architecture is unavailable/fails, fall back to exact match only
+    def fake_run_no_arch(cmd, **_kw):
+        if cmd == ["apt-mark", "showauto"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libfoo\nlibbar:amd64\nlibbaz:i386\n", stderr="")
+        if cmd == ["dpkg", "--print-architecture"]:
+            raise FileNotFoundError("dpkg")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run_no_arch):
+        assert AptAdapter().get_auto_installed_packages(["libfoo", "libfoo:amd64", "libbar", "libbaz"]) == ["libfoo"]
 
     with patch("ulum.adapters.apt.run_cmd", side_effect=FileNotFoundError("apt-mark")):
         assert AptAdapter().get_auto_installed_packages(["libssl3"]) == []
