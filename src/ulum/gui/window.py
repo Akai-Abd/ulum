@@ -1177,6 +1177,11 @@ class MainWindow(Adw.ApplicationWindow):
         return item.get_string() if item is not None else ""
 
     def _upd_filter_func(self, item: UpdateItem) -> bool:
+        show_deferred = hasattr(self, "chk_show_deferred") and bool(
+            self.chk_show_deferred.get_active()
+        )
+        if (getattr(item, "update_status", "available") or "available") != "available" and not show_deferred:
+            return False
         urgency = self._dropdown_text(self.upd_urgency_dropdown)
         source = self._dropdown_text(self.upd_source_dropdown)
         if urgency and urgency != "All Urgencies" and item.urgency != urgency:
@@ -1198,7 +1203,12 @@ class MainWindow(Adw.ApplicationWindow):
         if self.upd_filter_model.get_n_items() > 0:
             self.upd_stack.set_visible_child_name("list")
             return
-        if self.upd_store.get_n_items() > 0:
+        actionable_count = sum(
+            1
+            for i in range(self.upd_store.get_n_items())
+            if getattr(self.upd_store.get_item(i), "update_status", "available") == "available"
+        )
+        if actionable_count > 0:
             self.upd_stack.set_visible_child_name("filtered_empty")
             return
         if hasattr(self, "upd_empty_page"):
@@ -1232,6 +1242,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.upd_source_dropdown.set_selected(0)
         if hasattr(self, "upd_urgency_dropdown"):
             self.upd_urgency_dropdown.set_selected(0)
+        if hasattr(self, "chk_show_deferred"):
+            self.chk_show_deferred.set_active(False)
         self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
         self._update_selected_count_label()
         self._sync_updates_stack_state()
@@ -1262,9 +1274,15 @@ class MainWindow(Adw.ApplicationWindow):
 
     def reload_updates_data(self, run_home_diagnostics: bool = True) -> None:
         excluded = set(self.config.excluded_packages)
-        raw_updates = self.repo.get_updates()
-        updates = [u for u in raw_updates if f"{u['source']}:{u['package_id']}" not in excluded]
-        held_count = len(raw_updates) - len(updates)
+        all_rows = self.repo.get_updates(include_deferred=True)
+        raw_actionable = [u for u in all_rows if (u.get("update_status") or "available") == "available"]
+        updates = [u for u in raw_actionable if f"{u['source']}:{u['package_id']}" not in excluded]
+        deferred_rows = [
+            u for u in all_rows
+            if (u.get("update_status") or "available") != "available"
+            and f"{u['source']}:{u['package_id']}" not in excluded
+        ]
+        held_count = len(raw_actionable) - len(updates)
         total_bytes = 0
         items: List[UpdateItem] = []
         for u in updates:
@@ -1281,9 +1299,43 @@ class MainWindow(Adw.ApplicationWindow):
                     available_version=str(u.get("available_version", "")),
                     download_size_bytes=size_b,
                     download_size_label=format_bytes(size_b) if size_b > 0 else "-",
+                    update_status="available",
+                    deferral_note="",
+                )
+            )
+        for u in deferred_rows:
+            status_val = str(u.get("update_status") or "phased")
+            status_lbl = "Phased" if status_val == "phased" else (
+                "Kept back" if status_val == "kept_back" else status_val.replace("_", " ").capitalize()
+            )
+            items.append(
+                UpdateItem(
+                    source=str(u["source"]),
+                    source_scope=str(u.get("source_scope") or "system"),
+                    package_id=str(u["package_id"]),
+                    qualified_id=f"{u['source']}:{u['package_id']}",
+                    urgency=str(u.get("urgency", "Unknown")),
+                    current_version=str(u.get("current_version", "")),
+                    available_version=str(u.get("available_version", "")),
+                    download_size_bytes=0,
+                    download_size_label="-",
+                    selected=False,
+                    status_label=status_lbl,
+                    update_status=status_val,
+                    deferral_note=str(u.get("deferral_note") or ""),
                 )
             )
         self.upd_store.splice(0, self.upd_store.get_n_items(), items)
+        if hasattr(self, "lbl_upd_deferred_banner"):
+            def_count = len(deferred_rows)
+            if def_count > 0:
+                word = "update" if def_count == 1 else "updates"
+                self.lbl_upd_deferred_banner.set_text(
+                    f"{def_count} deferred/phased {word} hidden from Update All"
+                )
+                self.lbl_upd_deferred_banner.set_visible(True)
+            else:
+                self.lbl_upd_deferred_banner.set_visible(False)
         if hasattr(self, "_update_selected_count_label"):
             self._update_selected_count_label()
         if hasattr(self, "chk_upd_select_all") and self.chk_upd_select_all.get_active():
@@ -1369,11 +1421,15 @@ class MainWindow(Adw.ApplicationWindow):
         return total_bytes, is_large, includes_kernel
 
     def _get_checked_update_items(self) -> List[UpdateItem]:
-        checked = [
-            self.upd_filter_model.get_item(i)
-            for i in range(self.upd_filter_model.get_n_items())
-            if getattr(self.upd_filter_model.get_item(i), "selected", False)
-        ]
+        checked = []
+        for i in range(self.upd_filter_model.get_n_items()):
+            it = self.upd_filter_model.get_item(i)
+            if (
+                it is not None
+                and getattr(it, "selected", False)
+                and (getattr(it, "update_status", "available") or "available") == "available"
+            ):
+                checked.append(it)
         return checked
 
     def _get_target_update_items(self) -> List[UpdateItem]:
@@ -1389,17 +1445,23 @@ class MainWindow(Adw.ApplicationWindow):
         state = bool(btn.get_active())
         for i in range(self.upd_filter_model.get_n_items()):
             it = self.upd_filter_model.get_item(i)
-            if it is not None:
+            if (
+                it is not None
+                and (getattr(it, "update_status", "available") or "available") == "available"
+            ):
                 it.selected = state
         self._update_selected_count_label()
 
     def _sync_upd_select_all_state(self) -> None:
         if not hasattr(self, "chk_upd_select_all") or not hasattr(self, "upd_filter_model"):
             return
-        n = self.upd_filter_model.get_n_items()
-        all_selected = n > 0 and all(
-            bool(getattr(self.upd_filter_model.get_item(i), "selected", False))
-            for i in range(n)
+        actionable = [
+            self.upd_filter_model.get_item(i)
+            for i in range(self.upd_filter_model.get_n_items())
+            if (getattr(self.upd_filter_model.get_item(i), "update_status", "available") or "available") == "available"
+        ]
+        all_selected = bool(actionable) and all(
+            bool(getattr(it, "selected", False)) for it in actionable
         )
         if self.chk_upd_select_all.get_active() != all_selected:
             self._syncing_upd_select_all = True
@@ -1561,9 +1623,16 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_update_selected_clicked(self) -> None:
-        items = self._get_target_update_items()
-        if not items:
+        raw_items = self._get_target_update_items()
+        if not raw_items:
             self.toast("Select one or more updates from the list first.")
+            return
+        items = [
+            it for it in raw_items
+            if (getattr(it, "update_status", "available") or "available") == "available"
+        ]
+        if not items:
+            self.toast("Deferred/phased updates cannot be installed via bulk selection.")
             return
         target_ids = [it.qualified_id for it in items]
         target_scopes = {it.qualified_id: it.source_scope for it in items}
@@ -1661,11 +1730,15 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_update_all_clicked(self) -> None:
-        count = self.upd_store.get_n_items()
+        all_items = [
+            self.upd_store.get_item(i)
+            for i in range(self.upd_store.get_n_items())
+            if (getattr(self.upd_store.get_item(i), "update_status", "available") or "available") == "available"
+        ]
+        count = len(all_items)
         if count == 0:
             self.toast("No pending updates to install.")
             return
-        all_items = [self.upd_store.get_item(i) for i in range(count)]
         all_ids = [it.qualified_id for it in all_items]
         row_sizes = [int(it.download_size_bytes or 0) for it in all_items]
         total_bytes, is_large, includes_kernel = self._preflight_info(

@@ -74,7 +74,25 @@ def build_updates_view(win: "MainWindow") -> None:
     win.upd_urgency_dropdown = Gtk.DropDown.new(Gtk.StringList.new(URGENCY_OPTIONS), None)
     win.upd_urgency_dropdown.connect("notify::selected", _on_upd_filter_changed)
     win.upd_filter_bar.append(win.upd_urgency_dropdown)
+
+    win.chk_show_deferred = Gtk.CheckButton(label="Show deferred")
+    win.chk_show_deferred.set_tooltip_text(
+        "Show APT phased and kept-back updates (excluded from Update All)"
+    )
+    win.chk_show_deferred.connect("toggled", _on_upd_filter_changed)
+    win.upd_filter_bar.append(win.chk_show_deferred)
     box.append(win.upd_filter_bar)
+
+    win.lbl_upd_deferred_banner = Gtk.Label(label="")
+    win.lbl_upd_deferred_banner.add_css_class("caption")
+    win.lbl_upd_deferred_banner.add_css_class("dim-label")
+    win.lbl_upd_deferred_banner.set_xalign(0)
+    win.lbl_upd_deferred_banner.set_visible(False)
+    win.lbl_upd_deferred_banner.set_tooltip_text(
+        "Deferred/phased and kept-back APT updates are hidden from Update All for safety. "
+        "Enable 'Show deferred' to inspect them."
+    )
+    box.append(win.lbl_upd_deferred_banner)
 
     win.upd_store = Gio.ListStore.new(UpdateItem)
     win.upd_filter = Gtk.CustomFilter.new(win._upd_filter_func)
@@ -95,6 +113,7 @@ def build_updates_view(win: "MainWindow") -> None:
             lambda it: f"{it.source} · {it.source_scope}",
             expand=True,
             sorter=_make_sorter(lambda it: it.package_id),
+            tooltip_fn=lambda it: getattr(it, "deferral_note", "") or "",
         )
     )
     win.upd_view.append_column(

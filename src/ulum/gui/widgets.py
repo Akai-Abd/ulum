@@ -247,6 +247,7 @@ def _make_two_line_column(
     fixed_width: Optional[int] = None,
     monospace_subtitle: bool = False,
     sorter: Optional[Gtk.Sorter] = None,
+    tooltip_fn: Optional[Callable[[Any], str]] = None,
 ) -> Gtk.ColumnViewColumn:
     """Create a compact two-line cell column with safe plain-text labels and tooltip."""
     factory = Gtk.SignalListItemFactory()
@@ -291,7 +292,9 @@ def _make_two_line_column(
         if subtitle_lbl is not None:
             subtitle_lbl.set_text(subtitle)
             subtitle_lbl.set_visible(bool(subtitle))
-        box._lazy_tooltip = f"{primary}\n{subtitle}" if subtitle else primary  # type: ignore[attr-defined]
+        extra_tip = str(tooltip_fn(item) or "") if tooltip_fn is not None else ""
+        base_tip = f"{primary}\n{subtitle}" if subtitle else primary
+        box._lazy_tooltip = f"{base_tip}\n{extra_tip}" if extra_tip else base_tip  # type: ignore[attr-defined]
 
     def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
         box = list_item.get_child()
@@ -336,7 +339,13 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
 
         def _toggled(btn: Gtk.CheckButton) -> None:
             it = getattr(btn, "_item_ref", None)
-            if it is not None and bool(it.selected) != bool(btn.get_active()):
+            if it is None:
+                return
+            if str(getattr(it, "update_status", "available") or "available") != "available":
+                if btn.get_active():
+                    btn.set_active(False)
+                return
+            if bool(it.selected) != bool(btn.get_active()):
                 it.selected = bool(btn.get_active())
                 if on_toggled is not None:
                     on_toggled()
@@ -357,7 +366,9 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
             except Exception:
                 pass
         chk._item_ref = None  # type: ignore[attr-defined]
-        chk.set_active(bool(item.selected))
+        is_deferred = str(getattr(item, "update_status", "available") or "available") != "available"
+        chk.set_sensitive(not is_deferred)
+        chk.set_active(False if is_deferred else bool(item.selected))
         chk.update_property([Gtk.AccessibleProperty.LABEL], [_item_a11y_label(item)])
         chk._item_ref = item  # type: ignore[attr-defined]
 
@@ -380,6 +391,7 @@ def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.C
                 pass
         chk._item_ref = None  # type: ignore[attr-defined]
         chk._prop_handler = None  # type: ignore[attr-defined]
+        chk.set_sensitive(True)
         chk.reset_property(Gtk.AccessibleProperty.LABEL)
 
     factory.connect("setup", on_setup)
@@ -447,7 +459,7 @@ def _apply_status_style(lbl: Gtk.Label, text: str) -> None:
         lbl.add_css_class("cell-success")
     elif low in ("failed", "failure", "error"):
         lbl.add_css_class("cell-danger")
-    elif low in ("partial", "cancelled", "canceled", "warning", "skipped"):
+    elif low in ("partial", "cancelled", "canceled", "warning", "skipped", "phased", "kept back", "kept_back"):
         lbl.add_css_class("cell-warning")
     elif "updating" in low or low in ("running", "in_progress"):
         lbl.add_css_class("cell-accent")
@@ -550,7 +562,9 @@ def _make_size_status_column(
         if status_lbl is not None:
             status_lbl.set_text(status_text)
             _apply_status_style(status_lbl, status_text)
-        box._lazy_tooltip = f"{size_text} · {status_text}"  # type: ignore[attr-defined]
+        note = str(getattr(item, "deferral_note", "") or "")
+        base_tip = f"{size_text} · {status_text}"
+        box._lazy_tooltip = f"{base_tip}\n{note}" if note else base_tip  # type: ignore[attr-defined]
         box._item_ref = item  # type: ignore[attr-defined]
 
         def _on_status(obj, _p) -> None:
@@ -558,7 +572,9 @@ def _make_size_status_column(
             if status_lbl is not None:
                 status_lbl.set_text(cur)
                 _apply_status_style(status_lbl, cur)
-            box._lazy_tooltip = f"{size_text} · {cur}"  # type: ignore[attr-defined]
+            cur_note = str(getattr(obj, "deferral_note", "") or "")
+            cur_base = f"{size_text} · {cur}"
+            box._lazy_tooltip = f"{cur_base}\n{cur_note}" if cur_note else cur_base  # type: ignore[attr-defined]
 
         box._prop_handler = item.connect("notify::status-label", _on_status)  # type: ignore[attr-defined]
 

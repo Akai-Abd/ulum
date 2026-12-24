@@ -26,6 +26,8 @@ class UpdateItem(GObject.Object):
         download_size_label: str = "-",
         selected: bool = False,
         status_label: str = "Pending",
+        update_status: str = "available",
+        deferral_note: str = "",
     ) -> None:
         super().__init__()
         self.source = source
@@ -39,6 +41,8 @@ class UpdateItem(GObject.Object):
         self.download_size_label = download_size_label
         self.selected = selected
         self.status_label = status_label
+        self.update_status = update_status
+        self.deferral_note = deferral_note
 
 
 class InstalledAppItem(GObject.Object):

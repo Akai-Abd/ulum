@@ -213,8 +213,9 @@ class Orchestrator:
                 last_dt = _normalize_utc(datetime.datetime.fromisoformat(last_check_str))
                 age = (now - last_dt).total_seconds()
                 if age < CACHE_TTL_SECONDS and not _is_dpkg_status_newer(last_dt):
-                    cached_data = self.repo.get_updates()
+                    cached_data = self.repo.get_updates(include_deferred=True)
                     cached_updates: List[UpdateRecord] = []
+                    cached_deferred: List[UpdateRecord] = []
                     app_map = {(a.source.value, a.source_scope.value, a.package_id): a for a in self.repo.get_applications()}
                     for row in cached_data:
                         src_enum = SourceType(row["source"]) if row["source"] in [s.value for s in SourceType] else SourceType.APT
@@ -229,19 +230,22 @@ class Orchestrator:
                         )
                         if app.qualified_id in self.config.excluded_packages:
                             continue
-                        cached_updates.append(
-                            UpdateRecord(
-                                application=app,
-                                available_version=row["available_version"],
-                                details=row.get("details"),
-                                urgency=row.get("urgency", "Unknown"),
-                                download_size_bytes=row.get("download_size_bytes"),
-                                update_status=row.get("update_status", "available") or "available",
-                                deferral_note=row.get("deferral_note"),
-                            )
+                        rec = UpdateRecord(
+                            application=app,
+                            available_version=row["available_version"],
+                            details=row.get("details"),
+                            urgency=row.get("urgency", "Unknown"),
+                            download_size_bytes=row.get("download_size_bytes"),
+                            update_status=row.get("update_status", "available") or "available",
+                            deferral_note=row.get("deferral_note"),
                         )
+                        if rec.update_status == "available":
+                            cached_updates.append(rec)
+                        else:
+                            cached_deferred.append(rec)
                     return {
                         "updates": cached_updates,
+                        "deferred_updates": cached_deferred,
                         "source_status": {},
                         "is_cached": True,
                         "cache_age_seconds": age,
@@ -273,14 +277,26 @@ class Orchestrator:
         )
 
         all_updates: List[UpdateRecord] = []
+        actionable_updates: List[UpdateRecord] = []
+        deferred_updates: List[UpdateRecord] = []
         source_status: Dict[str, dict] = {}
         for name, upds, elapsed, err in results:
             if err is None:
                 all_updates.extend(upds)
+                src_actionable = [
+                    u for u in upds
+                    if (getattr(u, "update_status", "available") or "available") == "available"
+                ]
+                src_deferred = [
+                    u for u in upds
+                    if (getattr(u, "update_status", "available") or "available") != "available"
+                ]
+                actionable_updates.extend(src_actionable)
+                deferred_updates.extend(src_deferred)
                 source_status[name] = {
                     "status": "success",
                     "elapsed": elapsed,
-                    "count": len(upds),
+                    "count": len(src_actionable),
                     "error": None,
                 }
             else:
@@ -306,7 +322,8 @@ class Orchestrator:
             self._last_download_summary = dl_summary
 
         return {
-            "updates": all_updates,
+            "updates": actionable_updates,
+            "deferred_updates": deferred_updates,
             "source_status": source_status,
             "download_summary": dl_summary,
             "is_cached": False,
@@ -677,6 +694,8 @@ class Orchestrator:
                             pkgs = []
                             fresh_snap: Dict[Tuple[str, str], dict] = {}
                             for u in live_upds:
+                                if (getattr(u, "update_status", "available") or "available") != "available":
+                                    continue
                                 if u.application.qualified_id not in src_excluded:
                                     scope_val = u.application.source_scope.value
                                     pkgs.append(u.application.package_id)
@@ -710,7 +729,7 @@ class Orchestrator:
                                 for pkg in pkgs:
                                     self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
                             else:
-                                self.repo.delete_updates_by_source(src)
+                                self.repo.delete_updates_by_source(src, update_status="available")
                         if bulk_rows:
                             for row in bulk_rows:
                                 self.repo.record_update_history(

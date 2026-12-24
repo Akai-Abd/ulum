@@ -10,6 +10,7 @@ from rich.prompt import Confirm
 from ulum import __version__
 from ulum.cli.display import (
     console,
+    print_deferred_updates_table,
     print_history_table,
     print_inventory_table,
     print_leftovers_table,
@@ -86,8 +87,10 @@ def check_cmd(
     if json_output:
         detailed = orc.check_updates_detailed(refresh=refresh, source=source)
         updates = detailed["updates"]
+        deferred = detailed.get("deferred_updates", [])
         if security_only:
             updates = [u for u in updates if is_security_only(getattr(u, "urgency", "Unknown"))]
+            deferred = [u for u in deferred if is_security_only(getattr(u, "urgency", "Unknown"))]
         dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
         payload = {
             "updates": [
@@ -104,6 +107,21 @@ def check_cmd(
                 }
                 for u in updates
             ],
+            "deferred_updates": [
+                {
+                    "qualified_id": u.application.qualified_id,
+                    "source": u.application.source.value,
+                    "source_scope": u.application.source_scope.value,
+                    "package_id": u.application.package_id,
+                    "display_name": u.application.display_name,
+                    "current_version": u.application.installed_version,
+                    "available_version": u.available_version,
+                    "urgency": getattr(u, "urgency", "Unknown") or "Unknown",
+                    "update_status": getattr(u, "update_status", "available") or "available",
+                    "deferral_note": getattr(u, "deferral_note", None) or "",
+                }
+                for u in deferred
+            ],
             "count": len(updates),
             "source_status": detailed.get("source_status", {}),
             "download_summary": dl_summary,
@@ -118,12 +136,14 @@ def check_cmd(
     with console.status("[bold cyan]Checking for available updates concurrently...[/bold cyan]"):
         detailed = orc.check_updates_detailed(refresh=refresh, source=source)
         updates = detailed["updates"]
+        deferred = detailed.get("deferred_updates", [])
         source_status = detailed.get("source_status", {})
         is_cached = detailed.get("is_cached", False)
         cache_age = detailed.get("cache_age_seconds", 0.0)
 
     if security_only:
         updates = [u for u in updates if is_security_only(getattr(u, "urgency", "Unknown"))]
+        deferred = [u for u in deferred if is_security_only(getattr(u, "urgency", "Unknown"))]
 
     if is_cached:
         console.print(f"[dim]Showing cached results from {int(cache_age // 60)}m ago. Use --refresh to re-query upstream sources.[/dim]\n")
@@ -136,6 +156,8 @@ def check_cmd(
         console.print("")
 
     print_updates_table(updates)
+    if deferred:
+        print_deferred_updates_table(deferred)
     if updates:
         dl_summary = detailed.get("download_summary") or orc.get_update_download_summary(use_cached=True)
         if dl_summary["total_bytes"] > 0:

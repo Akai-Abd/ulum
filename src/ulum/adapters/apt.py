@@ -66,6 +66,59 @@ def parse_apt_upgradable_line(line: str) -> Optional[dict]:
     except Exception:
         return None
 
+_DEFERRED_HEADERS = {
+    "The following upgrades have been deferred due to phasing:": (
+        "phased",
+        "Deferred due to Ubuntu phasing",
+    ),
+    "The following packages have been kept back:": (
+        "kept_back",
+        "Held back by dependency changes",
+    ),
+}
+
+
+def parse_apt_deferred_updates(stdout: str) -> List[Dict[str, str]]:
+    """Parse APT phasing and kept-back package blocks from 'apt-get -s dist-upgrade'."""
+    if not stdout:
+        return []
+
+    results: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    current_status: Optional[str] = None
+    current_note: str = ""
+
+    for raw_line in stdout.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            current_status = None
+            current_note = ""
+            continue
+
+        if stripped in _DEFERRED_HEADERS:
+            current_status, current_note = _DEFERRED_HEADERS[stripped]
+            continue
+
+        if current_status is not None:
+            if raw_line[0].isspace():
+                for token in stripped.split():
+                    pkg_id = token.rstrip(",").strip()
+                    if pkg_id and pkg_id not in seen:
+                        seen.add(pkg_id)
+                        results.append(
+                            {
+                                "package_id": pkg_id,
+                                "status": current_status,
+                                "note": current_note,
+                            }
+                        )
+            else:
+                current_status = None
+                current_note = ""
+
+    return results
+
+
 class AptAdapter(BaseAdapter):
     def __init__(self):
         self._last_download_size: Optional[int] = None
@@ -104,6 +157,24 @@ class AptAdapter(BaseAdapter):
                 )
         return apps
 
+    @staticmethod
+    def lookup_phasing_note(package_id: str) -> str:
+        """Query apt-cache policy for a package's phasing percentage, with safe fallback."""
+        fallback = "Deferred due to Ubuntu phasing"
+        try:
+            res = run_cmd(
+                ["apt-cache", "policy", package_id],
+                env={"LC_ALL": "C.UTF-8"},
+                timeout=5,
+            )
+            if getattr(res, "returncode", 1) == 0 and getattr(res, "stdout", None):
+                match = re.search(r"phased\s+(\d+%)", res.stdout, re.IGNORECASE)
+                if match:
+                    return f"phased {match.group(1)}"
+        except Exception:
+            pass
+        return fallback
+
     def check_updates(
         self,
         refresh: bool = False,
@@ -118,8 +189,10 @@ class AptAdapter(BaseAdapter):
                 from ulum.utils.logging import logger
                 logger.warning("apt-get update returned exit %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
 
-        # Parse upgradable origins for security tagging
+        # Parse upgradable origins for security tagging and candidate versions
         security_map: Dict[str, str] = {}
+        candidate_versions: Dict[str, str] = {}
+        current_versions: Dict[str, str] = {}
         upgradable_res = run_cmd(["apt", "list", "--upgradable"], env=c_env)
         if upgradable_res.returncode == 0:
             for line in upgradable_res.stdout.splitlines():
@@ -129,8 +202,13 @@ class AptAdapter(BaseAdapter):
                     urg = parsed["urgency"]
                     if security_map.get(pkg_base) != "Security":
                         security_map[pkg_base] = urg
+                    candidate_versions[pkg_base] = parsed["available_version"]
+                    current_versions[pkg_base] = parsed["current_version"]
                     if parsed.get("arch"):
-                        security_map[f"{pkg_base}:{parsed['arch']}"] = urg
+                        qualified = f"{pkg_base}:{parsed['arch']}"
+                        security_map[qualified] = urg
+                        candidate_versions[qualified] = parsed["available_version"]
+                        current_versions[qualified] = parsed["current_version"]
 
         res = run_cmd(["apt-get", "-s", "dist-upgrade"], env=c_env)
         if res.returncode != 0:
@@ -148,7 +226,9 @@ class AptAdapter(BaseAdapter):
             if m:
                 matches.append(m)
 
-        if not matches:
+        deferred_raw = parse_apt_deferred_updates(res.stdout)
+
+        if not matches and not deferred_raw:
             return []
 
         if installed_apps is not None:
@@ -157,8 +237,10 @@ class AptAdapter(BaseAdapter):
             installed_map = {app.package_id: app for app in self.list_installed()}
 
         updates: List[UpdateRecord] = []
+        actionable_ids: set[str] = set()
         for m in matches:
             pkg_id = m.group(1)
+            actionable_ids.add(pkg_id)
             cur_ver = m.group(2) or (installed_map[pkg_id].installed_version if pkg_id in installed_map else "unknown")
             new_ver = m.group(3) or "unknown"
             urgency = security_map.get(pkg_id) or security_map.get(pkg_id.split(":", 1)[0], "Unknown")
@@ -173,6 +255,36 @@ class AptAdapter(BaseAdapter):
                 ),
             )
             updates.append(UpdateRecord(application=app, available_version=new_ver, urgency=urgency))
+
+        for item in deferred_raw:
+            pkg_id = item["package_id"]
+            if pkg_id in actionable_ids:
+                continue
+            status = item["status"]
+            note = self.lookup_phasing_note(pkg_id) if status == "phased" else item["note"]
+            base_pkg = pkg_id.split(":", 1)[0]
+            cur_ver = current_versions.get(pkg_id) or current_versions.get(base_pkg) or "unknown"
+            avail_ver = candidate_versions.get(pkg_id) or candidate_versions.get(base_pkg) or ""
+            urgency = security_map.get(pkg_id) or security_map.get(base_pkg, "Unknown")
+            app = installed_map.get(
+                pkg_id,
+                ApplicationRecord(
+                    source=SourceType.APT,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id=pkg_id,
+                    display_name=pkg_id,
+                    installed_version=cur_ver,
+                ),
+            )
+            updates.append(
+                UpdateRecord(
+                    application=app,
+                    available_version=avail_ver,
+                    urgency=urgency,
+                    update_status=status,
+                    deferral_note=note,
+                )
+            )
         return updates
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:

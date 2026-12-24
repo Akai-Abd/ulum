@@ -75,6 +75,30 @@ def print_updates_table(updates: List[UpdateRecord]) -> None:
     console.print(table)
     console.print(f"[bold]Total update candidates: {len(updates)}[/bold]\n")
 
+def print_deferred_updates_table(deferred: List[UpdateRecord]) -> None:
+    if not deferred:
+        return
+
+    table = Table(title="Deferred / Phased Updates", border_style="yellow")
+    table.add_column("Qualified ID", style="cyan", no_wrap=True)
+    table.add_column("Source", style="magenta")
+    table.add_column("Status", style="yellow")
+    table.add_column("Current Version", style="dim")
+    table.add_column("Available Version", style="dim")
+    table.add_column("Reason", style="dim")
+
+    for upd in deferred:
+        table.add_row(
+            upd.application.qualified_id,
+            upd.application.source.value,
+            getattr(upd, "update_status", "phased") or "phased",
+            upd.application.installed_version or "-",
+            upd.available_version or "-",
+            getattr(upd, "deferral_note", None) or "",
+        )
+    console.print(table)
+    console.print(f"[dim]{len(deferred)} deferred/phased update(s) hidden from default upgrades.[/dim]\n")
+
 def print_removal_plan(plan: RemovalPlan) -> None:
     console.print(f"\n[bold red]── Proposed Removal Plan for {plan.application.qualified_id} ──[/bold red]")
     console.print(f"[bold]Removal Mode:[/bold] {'Complete (Purge + Data Clean)' if plan.complete else 'Standard'}")
