@@ -878,7 +878,7 @@ class Orchestrator:
             prev_commit = meta.get("prev_commit")
             scope = str(meta.get("source_scope") or "system")
             scope_flag = "--user" if scope.lower() == "user" else "--system"
-            if not prev_commit or not _COMMIT_SHA_RE.match(str(prev_commit)):
+            if not prev_commit or not _COMMIT_SHA_RE.fullmatch(str(prev_commit)):
                 msg = f"No valid previous commit SHA recorded for Flatpak '{pkg}' (history #{history_id})."
                 res = ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
                 if dry_run:
@@ -900,12 +900,17 @@ class Orchestrator:
             pkg_base = pkg.split(":", 1)[0]
             cached_debs: List[Path] = []
             if prev_ver:
-                prefix = f"{pkg_base}_{prev_ver}"
+                prefix = f"{pkg_base}_{prev_ver.replace(':', '%3a')}_"
                 try:
                     cached_debs = sorted(
                         entry
                         for entry in _APT_CACHE_DIR.iterdir()
-                        if entry.name.startswith(prefix) and entry.name.endswith(".deb")
+                        if (
+                            entry.name.startswith(prefix)
+                            and entry.name.endswith(".deb")
+                            and not entry.is_symlink()
+                            and entry.is_file()
+                        )
                     )
                 except OSError:
                     cached_debs = []

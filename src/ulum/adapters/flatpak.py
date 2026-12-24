@@ -17,7 +17,7 @@ from ulum.core.models import (
 from ulum.utils.fs import parse_byte_size
 from ulum.utils.process import command_exists, is_root, run_cmd, run_cmd_stream
 
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 
 
 def is_flatpak_runtime(target: ApplicationRecord) -> bool:
@@ -457,14 +457,21 @@ class FlatpakAdapter(BaseAdapter):
         if getattr(res, "returncode", 1) != 0:
             return None
         commit = (getattr(res, "stdout", "") or "").strip()
-        return commit if _COMMIT_SHA_RE.match(commit) else None
+        return commit if _COMMIT_SHA_RE.fullmatch(commit) else None
 
     def revert_to_commit(self, package_id: str, commit: str, scope: str = "system") -> ExecutionResult:
         """Roll a Flatpak ref back to a validated lowercase hex OSTree commit."""
-        if not package_id or package_id.startswith("-") or ".." in package_id or "\x00" in package_id:
+        if (
+            not package_id
+            or package_id.startswith("-")
+            or ".." in package_id
+            or "\x00" in package_id
+            or "\n" in package_id
+            or "\r" in package_id
+        ):
             msg = f"Invalid Flatpak ref: {package_id!r}"
             return ExecutionResult(success=False, exit_code=2, stderr=msg, error_summary=msg)
-        if not isinstance(commit, str) or not _COMMIT_SHA_RE.match(commit):
+        if not isinstance(commit, str) or not _COMMIT_SHA_RE.fullmatch(commit):
             msg = f"Invalid Flatpak commit SHA: {commit!r}"
             return ExecutionResult(success=False, exit_code=2, stderr=msg, error_summary=msg)
         is_user = (scope or "").lower() == "user"

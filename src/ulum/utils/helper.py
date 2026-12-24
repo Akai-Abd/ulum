@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import FrozenSet, List, Optional, Sequence, Tuple
 
 _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]+[\w.+-]*$")
-_PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
+_PKG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_/~-]*\Z")
 _APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
-_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 _SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
 _APT_LIST_LINE_RE = re.compile(
     r"^(?:deb|deb-src)(?:\s+\[[^\]]+\])?\s+"
@@ -578,7 +578,7 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         ok, err = _validate_pkg_tokens([ref], require_non_empty=True)
         if not ok:
             return None, {}, err
-        if not _COMMIT_SHA_RE.match(commit):
+        if not _COMMIT_SHA_RE.fullmatch(commit):
             return None, {}, f"Invalid flatpak commit SHA: {commit!r}"
         return (
             ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={commit}", ref],
@@ -734,7 +734,7 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 if len(commit_tokens) != 1:
                     return None
                 sha = commit_tokens[0].split("=", 1)[1]
-                if not _COMMIT_SHA_RE.match(sha):
+                if not _COMMIT_SHA_RE.fullmatch(sha):
                     return None
                 remaining = [
                     a for a in args[1:]

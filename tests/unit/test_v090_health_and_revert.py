@@ -599,3 +599,115 @@ def test_orchestrator_revert_update_snap_flatpak_and_apt_guidance(tmp_path):
         ("revert", "apt:curl:amd64", "apt", "failed"),
         ("revert", "appimage:obsidian", "appimage", "failed"),
     ]
+
+
+def test_helper_and_flatpak_reject_trailing_newlines():
+    from ulum.adapters.flatpak import FlatpakAdapter
+    from ulum.utils.helper import map_command_to_helper_args, resolve_helper_command
+
+    valid_sha = "a" * 64
+    sha_with_nl = valid_sha + "\n"
+
+    # Helper resolve rejections for trailing newlines
+    for bad in (
+        ["snap-revert", "firefox\n"],
+        ["flatpak-system-update-commit", "org.mozilla.firefox\n", valid_sha],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", sha_with_nl],
+    ):
+        cmd, _, err = resolve_helper_command(bad)
+        assert cmd is None and err, f"Expected rejection for {bad!r}"
+
+    # Helper map rejections for trailing newlines
+    for bad_native in (
+        ["snap", "revert", "firefox\n"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={sha_with_nl}", "org.mozilla.firefox"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "org.mozilla.firefox\n"],
+    ):
+        assert map_command_to_helper_args(bad_native) is None, f"Expected None for {bad_native!r}"
+
+    # FlatpakAdapter.revert_to_commit rejects trailing newline in SHA or ref
+    adapter = FlatpakAdapter()
+    with (
+        patch("ulum.adapters.flatpak.run_cmd") as mock_cmd,
+        patch.object(adapter, "_run_user_flatpak") as mock_user_cmd,
+    ):
+        res_nl_sha = adapter.revert_to_commit("org.mozilla.firefox", sha_with_nl, scope="system")
+        res_nl_ref = adapter.revert_to_commit("org.mozilla.firefox\n", valid_sha, scope="system")
+        assert res_nl_sha.success is False and res_nl_sha.exit_code == 2
+        assert res_nl_ref.success is False and res_nl_ref.exit_code == 2
+        mock_cmd.assert_not_called()
+        mock_user_cmd.assert_not_called()
+
+
+def test_orchestrator_apt_cache_matching_strict_version_epoch_and_file_type(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "test.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    cache_dir = tmp_path / "apt_cache"
+    cache_dir.mkdir()
+
+    # Longer version prefixes must NOT match 8.5.0-1
+    (cache_dir / "curl_8.5.0-10_amd64.deb").write_bytes(b"deb")
+    (cache_dir / "curl_8.5.0-1ubuntu2_amd64.deb").write_bytes(b"deb")
+
+    # Directory and symlink ending in .deb for exact version must NOT match
+    (cache_dir / "wget_1.21-1_amd64.deb").mkdir()
+    real_target = tmp_path / "other.deb"
+    real_target.write_bytes(b"deb")
+    (cache_dir / "sed_4.9-1_amd64.deb").symlink_to(real_target)
+
+    # Epoch colon encoded as %3a MUST match
+    epoch_deb = cache_dir / "ffmpeg_1%3a2.3_amd64.deb"
+    epoch_deb.write_bytes(b"deb")
+
+    curl_id = repo.record_update_history(
+        "apt", "curl", "8.5.0-1", "8.6.0-1", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+    wget_id = repo.record_update_history(
+        "apt", "wget", "1.21-1", "1.22-1", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+    sed_id = repo.record_update_history(
+        "apt", "sed", "4.9-1", "4.10-1", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+    ffmpeg_id = repo.record_update_history(
+        "apt", "ffmpeg", "1:2.3", "1:2.4", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+
+    # Also verify Orchestrator.revert_update rejects Flatpak prev_commit with trailing newline
+    fp_nl_id = repo.record_update_history(
+        "flatpak", "org.mozilla.firefox", "124", "125", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+        metadata_json=json.dumps({"source_scope": "system", "prev_commit": "e" * 64 + "\n"}),
+    )
+    orc.adapters["flatpak"].revert_to_commit = MagicMock()
+
+    with (
+        patch("ulum.core.orchestrator._APT_CACHE_DIR", cache_dir),
+        patch("ulum.core.orchestrator.KernelCleaner.detect_snapshot_tool", return_value=None),
+    ):
+        res_curl = orc.revert_update(curl_id, dry_run=True)
+        res_wget = orc.revert_update(wget_id, dry_run=True)
+        res_sed = orc.revert_update(sed_id, dry_run=True)
+        res_ffmpeg = orc.revert_update(ffmpeg_id, dry_run=True)
+        res_fp_nl = orc.revert_update(fp_nl_id, dry_run=True)
+
+    assert "Cached package found" not in res_curl.stdout
+    assert "8.5.0-10" not in res_curl.stdout and "8.5.0-1ubuntu2" not in res_curl.stdout
+    assert "Cached package found" not in res_wget.stdout
+    assert "Cached package found" not in res_sed.stdout
+    assert str(epoch_deb) in res_ffmpeg.stdout
+    assert res_fp_nl.success is False and res_fp_nl.exit_code == 1
+    orc.adapters["flatpak"].revert_to_commit.assert_not_called()
