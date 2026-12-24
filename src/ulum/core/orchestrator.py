@@ -613,15 +613,21 @@ class Orchestrator:
         complete: bool = False,
         scope: Optional[str] = None,
     ) -> Tuple[ApplicationRecord, RemovalPlan]:
-        app = self.repo.get_application_by_id(identifier, scope=scope)
+        normalized_scope: Optional[str] = None
+        if scope is not None:
+            cand = scope.strip().lower()
+            if cand not in (ScopeType.SYSTEM.value, ScopeType.USER.value):
+                raise ValueError(f"Invalid scope: {scope!r}. Expected 'system' or 'user'.")
+            normalized_scope = cand
+
+        app = self.repo.get_application_by_id(identifier, scope=normalized_scope)
         if not app:
             # Fallback: create ad-hoc record from identifier
             if ":" in identifier:
                 src, pkg = identifier.split(":", 1)
             else:
                 src, pkg = "apt", identifier
-            from ulum.core.models import ScopeType, SourceType
-            resolved_scope = ScopeType(scope) if scope in (ScopeType.SYSTEM.value, ScopeType.USER.value) else ScopeType.SYSTEM
+            resolved_scope = ScopeType(normalized_scope) if normalized_scope else ScopeType.SYSTEM
             app = ApplicationRecord(
                 source=SourceType(src),
                 source_scope=resolved_scope,

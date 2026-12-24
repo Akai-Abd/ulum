@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-0.7.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.7.0)
-[![Tests](https://img.shields.io/badge/tests-133%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Tests](https://img.shields.io/badge/tests-139%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -143,7 +143,7 @@ All **19** registered `ulum` commands:
 | `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and inspect native APT holds (`apt-mark showhold`). |
 | `ulum schedule [--install] [--uninstall] [--status]` | Manage the systemd user timer for automated background update checks using JSON output and desktop notifications. |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or cleanly unintegrate/remove existing launchers. |
-| `ulum remove <id> [--complete] [--dry-run] [--yes]` | Perform standard native uninstallation or complete removal (purge configs and verified application data). |
+| `ulum remove <id> [--scope <system\|user>] [--complete] [--dry-run] [--yes]` | Perform standard native uninstallation or complete removal (purge configs and verified application data), optionally targeting a specific Flatpak scope. |
 | `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Discover orphaned residual directories or manage the persistent leftover ignore list. |
 | `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT `.deb` caches. |
 | `ulum self-update [--check] [--rollback] [--yes]` | Check for newer ULUM releases on GitHub, perform SHA256-verified in-place upgrades, or roll back to an archived `.deb`. |
@@ -216,10 +216,10 @@ tests/unit/test_review_regressions.py .......
 tests/unit/test_safety.py .....
 tests/unit/test_system_and_config.py ...
 tests/unit/test_system_cleanup.py ....
-tests/unit/test_uninstall_and_db_fixes.py ........
+tests/unit/test_uninstall_and_db_fixes.py ..............
 tests/unit/test_v070_features.py ......
 
-============================== 133 passed ==============================
+============================== 139 passed ==============================
 ```
 
 ---

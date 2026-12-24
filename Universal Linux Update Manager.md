@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.7.0  
-**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup, selective leftovers & uninstall hardening — 133/133 tests passing)  
+**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup, selective leftovers & uninstall hardening — 139/139 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -434,9 +434,9 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Selective Leftovers & Ignore List (`config.toml`, `LeftoverScanner`, CLI/GUI)**: Persisted `ignored_leftovers` in `config.toml`, filtered ignored entries in `LeftoverScanner`, added `ulum leftovers --ignore/--unignore`, and added **Delete Selected** and **Ignore Selected** buttons in the GUI Leftovers view.
 
 - **Safe Application Removal Hardening (`flatpak.py`, `apt.py`, `snap.py`, `helper.py`, `repository.py`, `orchestrator.py`, `kernels.py`, `window.py`)**:
-  - **Flatpak (`pkexec` & multi-branch safe)**: Removed `--delete-data` from root `flatpak uninstall` calls (avoiding `Cannot autolaunch D-Bus without X11 $DISPLAY` under `pkexec`, since `RemovalExecutor` already cleans `~/.var/app/<app_id>` as the desktop user), added `--noninteractive` in both `FlatpakAdapter` and `ulum-helper`, disambiguated multi-branch refs (e.g. `//stable` when `master` is also installed), and preserved shared `~/.var/app/<app_id>` whenever another branch or scope of the same app ID remains installed.
-  - **Scope-Aware Removal**: Added optional `scope` filtering to `Repository.get_application_by_id()`, `Repository.delete_application()`, and `Orchestrator.plan_removal()`, wired `source_scope` from `MainWindow.on_remove_clicked()`, and refreshed the Updates list/badge after GUI removals.
-  - **APT Hard Reverse-Dependency Check**: Filtered `apt-cache rdepends --installed` to hard dependencies (`--no-recommends`, `--no-suggests`, `--no-conflicts`, `--no-breaks`, `--no-replaces`, `--no-enhances`), ignored 4-space-indented alternative continuation lines, deduplicated results, and blocked unsafe plans consistently in both CLI and GUI.
+  - **Flatpak (`pkexec` & multi-branch safe)**: Removed `--delete-data` from `FlatpakAdapter` and `ulum-helper` (`flatpak-system-uninstall`) to avoid `Cannot autolaunch D-Bus without X11 $DISPLAY` under `pkexec` (`RemovalExecutor` cleans `~/.var/app/<app_id>` as the desktop user), added `--noninteractive`, disambiguated multi-branch refs (e.g. `//stable` when `master` is also installed), normalized `//stable` during shared-data comparison, and preserved `~/.var/app/<app_id>` whenever another branch/scope remains installed or `flatpak list` cannot verify installed branches.
+  - **Scope-Aware Removal**: Added validated, normalized optional `scope` filtering (`system`/`user`) to `Repository.get_application_by_id()`, `Repository.delete_application()`, `Orchestrator.plan_removal()`, and CLI `ulum remove --scope`, wired `source_scope` from `MainWindow.on_remove_clicked()`, and refreshed the Updates list/badge after GUI removals.
+  - **APT Hard Reverse-Dependency Check**: Extracted shared `_RDEPENDS_HARD_FLAGS` for `apt-cache rdepends --installed` (`--no-recommends`, `--no-suggests`, `--no-conflicts`, `--no-breaks`, `--no-replaces`, `--no-enhances`), ignored 4-space-indented alternative continuation lines, deduplicated results, and blocked unsafe plans consistently in both CLI and GUI.
   - **Accurate Audit & Clean-Kernel Behavior**: Returned empty `removed_items` on failed removals across APT/Flatpak/Snap, skipped `update_history`/`operation_history` writes when `dry_run=True` in `execute_updates()`, isolated `tests/integration/test_cli.py` from the live user DB/config, and treated clean systems with zero obsolete kernels as `is_safe=True` so `ulum cleanup --kernels` exits `0`.
 
 ## 8. CLI command specification
@@ -454,7 +454,7 @@ Executable: `ulum` (**19** implemented commands in `src/ulum/cli/app.py`, plus `
 | `ulum info <identifier>` | Show details for a source-qualified application |
 | `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with reboot reminders |
 | `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and display read-only native APT holds |
-| `ulum remove <identifier> [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with preview support |
+| `ulum remove <identifier> [--scope <system\|user>] [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with scope targeting and preview support |
 | `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers or manage the persistent ignore list |
 | `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT caches |
 | `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |

@@ -16,6 +16,16 @@ from ulum.core.models import (
 from ulum.utils.fs import parse_byte_size
 from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
+_RDEPENDS_HARD_FLAGS = (
+    "--installed",
+    "--no-recommends",
+    "--no-suggests",
+    "--no-conflicts",
+    "--no-breaks",
+    "--no-replaces",
+    "--no-enhances",
+)
+
 def parse_apt_upgradable_line(line: str) -> Optional[dict]:
     """Parse a single line from 'apt list --upgradable' for version and security origin pocket."""
     line = line.strip()
@@ -242,14 +252,7 @@ class AptAdapter(BaseAdapter):
         has_critical_rdeps = False
 
         # Check hard installed reverse dependencies only (ignore Suggests/Recommends/Enhances)
-        rdep_res = run_cmd(
-            [
-                "apt-cache", "rdepends", "--installed",
-                "--no-recommends", "--no-suggests", "--no-conflicts",
-                "--no-breaks", "--no-replaces", "--no-enhances",
-                target.package_id,
-            ]
-        )
+        rdep_res = run_cmd(["apt-cache", "rdepends", *_RDEPENDS_HARD_FLAGS, target.package_id])
         if rdep_res.returncode == 0:
             rdeps = self._parse_rdepends_output(rdep_res.stdout, target.package_id)
             if rdeps:
@@ -315,14 +318,7 @@ class AptAdapter(BaseAdapter):
                 if line.startswith("Depends:"):
                     deps.append(line.split("Depends:", 1)[1].strip())
 
-        res_rdep = run_cmd(
-            [
-                "apt-cache", "rdepends", "--installed",
-                "--no-recommends", "--no-suggests", "--no-conflicts",
-                "--no-breaks", "--no-replaces", "--no-enhances",
-                package_id,
-            ]
-        )
+        res_rdep = run_cmd(["apt-cache", "rdepends", *_RDEPENDS_HARD_FLAGS, package_id])
         if res_rdep.returncode == 0:
             rdeps = self._parse_rdepends_output(res_rdep.stdout, package_id)
 

@@ -277,3 +277,194 @@ def test_repository_and_orchestrator_scope_aware_removal(temp_db, monkeypatch):
     remaining_upds = repo.get_updates(source="flatpak")
     assert len(remaining_upds) == 1
     assert remaining_upds[0]["source_scope"] == "system"
+
+
+def test_flatpak_complete_removal_explicit_stable_single_install_cleans_data(tmp_path, monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    monkeypatch.setattr("ulum.adapters.flatpak.get_user_home", lambda: tmp_path)
+
+    var_app = tmp_path / ".var" / "app" / "org.example.App"
+    var_app.mkdir(parents=True)
+
+    import ulum.adapters.flatpak as flatpak_module
+    monkeypatch.setattr(
+        flatpak_module,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, "org.example.App\tExample\t1.0\tstable\tsystem\t11111111\n", ""
+        ),
+    )
+
+    target = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.App//stable", "Example", "1.0")
+    plan = adapter.build_removal_plan(target, complete=True)
+    assert [c.path for c in plan.cleanup_items] == [var_app]
+    assert plan.safety_warnings == []
+
+
+def test_flatpak_complete_removal_preserves_data_when_list_installed_fails(tmp_path, monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    monkeypatch.setattr("ulum.adapters.flatpak.get_user_home", lambda: tmp_path)
+
+    var_app = tmp_path / ".var" / "app" / "org.example.App"
+    var_app.mkdir(parents=True)
+
+    import ulum.adapters.flatpak as flatpak_module
+    monkeypatch.setattr(
+        flatpak_module,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "error: flatpak failed"),
+    )
+
+    target = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.App//master", "Example", "1.0")
+    plan = adapter.build_removal_plan(target, complete=True)
+    assert plan.cleanup_items == []
+    assert any(str(var_app) in p for p in plan.preserved_items)
+    assert any("could not verify" in w.lower() for w in plan.safety_warnings)
+
+
+def test_helper_rejects_flatpak_delete_data():
+    cmd, _env, err = resolve_helper_command(["flatpak-system-uninstall", "--delete-data", "org.example.App"])
+    assert cmd is None
+    assert err != ""
+    assert map_command_to_helper_args(
+        ["flatpak", "uninstall", "-y", "--noninteractive", "--system", "--delete-data", "org.example.App"]
+    ) is None
+
+
+def test_plan_removal_normalizes_and_validates_scope(temp_db, monkeypatch):
+    import pytest
+
+    repo, _ = temp_db
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["flatpak"]))
+    monkeypatch.setattr(orc.adapters["flatpak"], "is_available", lambda: True)
+    monkeypatch.setattr(
+        "ulum.adapters.flatpak.run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    app_rec, plan = orc.plan_removal("flatpak:org.example.New", complete=False, scope=" USER ")
+    assert app_rec.source_scope == ScopeType.USER
+    assert "--user" in plan.native_command
+
+    with pytest.raises(ValueError, match="Invalid scope"):
+        orc.plan_removal("flatpak:org.example.New", complete=False, scope="usr")
+
+
+def test_cli_remove_supports_scope_option(temp_db, tmp_path, monkeypatch):
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "cli_scope.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+
+    repo, _ = temp_db
+    sys_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.Dual", "Dual", "1.0")
+    usr_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.example.Dual", "Dual", "1.0")
+    repo.save_applications([sys_app, usr_app])
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["flatpak"]))
+    monkeypatch.setattr("ulum.cli.app.get_orchestrator", lambda: orc)
+    monkeypatch.setattr(
+        "ulum.adapters.flatpak.run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            (
+                "org.example.Dual\tDual\t1.0\tstable\tsystem\t11111111\n"
+                "org.example.Dual\tDual\t1.0\tstable\tuser\t22222222\n"
+            ),
+            "",
+        ),
+    )
+
+    res = runner.invoke(app, ["remove", "flatpak:org.example.Dual", "--scope", "user", "--dry-run"])
+    assert res.exit_code == 0
+    assert "--user" in res.stdout
+
+
+def test_gui_on_remove_clicked_blocks_unsafe_and_wires_scope_and_updates_reload(monkeypatch):
+    import pytest
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        class DummyItem:
+            qualified_id = "flatpak:org.example.Dual"
+            source_scope = "user"
+
+        seen_plan_calls = []
+        shown_errors = []
+        exec_calls = []
+        reloaded = []
+
+        unsafe_plan = RemovalPlan(
+            application=ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.example.Dual", "Dual", "1.0"),
+            complete=True,
+            native_command=["flatpak", "uninstall", "-y", "--noninteractive", "--user", "org.example.Dual"],
+            packages_to_remove=["org.example.Dual"],
+            dependencies_to_remove=[],
+            cleanup_items=[],
+            preserved_items=[],
+            is_safe=False,
+            safety_warnings=["Blocked by test rdep"],
+        )
+
+        monkeypatch.setattr(win.inst_selection, "get_selected_item", lambda: DummyItem())
+        monkeypatch.setattr(
+            win.orchestrator,
+            "plan_removal",
+            lambda qid, complete=False, scope=None: seen_plan_calls.append((qid, complete, scope)) or (unsafe_plan.application, unsafe_plan),
+        )
+        monkeypatch.setattr(win.orchestrator, "execute_removal", lambda *a, **kw: exec_calls.append(a))
+        monkeypatch.setattr("ulum.gui.window.show_error_dialog", lambda _p, title, body: shown_errors.append((title, body)))
+
+        win.on_remove_clicked(complete=True)
+        assert seen_plan_calls == [("flatpak:org.example.Dual", True, "user")]
+        assert exec_calls == []
+        assert len(shown_errors) == 1 and "Blocked" in shown_errors[0][0]
+
+        # Now test safe path calls execute_removal and reloads updates view
+        safe_plan = RemovalPlan(
+            application=unsafe_plan.application,
+            complete=True,
+            native_command=unsafe_plan.native_command,
+            packages_to_remove=unsafe_plan.packages_to_remove,
+            dependencies_to_remove=[],
+            cleanup_items=[],
+            preserved_items=[],
+            is_safe=True,
+        )
+        monkeypatch.setattr(
+            win.orchestrator,
+            "plan_removal",
+            lambda qid, complete=False, scope=None: (safe_plan.application, safe_plan),
+        )
+        monkeypatch.setattr(
+            "ulum.gui.window.show_removal_confirm_dialog",
+            lambda _p, _plan, on_confirm: on_confirm(),
+        )
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done(ExecutionResult(success=True, exit_code=0, removed_items=["org.example.Dual"]), None),
+        )
+        monkeypatch.setattr(win, "reload_installed_data", lambda: reloaded.append("installed"))
+        monkeypatch.setattr(win, "reload_updates_data", lambda **kw: reloaded.append(("updates", kw)))
+        monkeypatch.setattr(win, "reload_history_data", lambda: reloaded.append("history"))
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: reloaded.append("home"))
+        monkeypatch.setattr(win, "toast", lambda _msg: None)
+
+        win.on_remove_clicked(complete=True)
+        assert ("updates", {"run_home_diagnostics": False}) in reloaded
+        assert "installed" in reloaded and "history" in reloaded and "home" in reloaded
+    finally:
+        win.destroy()

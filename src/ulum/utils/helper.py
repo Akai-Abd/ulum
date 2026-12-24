@@ -134,16 +134,12 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         return ["flatpak", "update", "-y", "--noninteractive", "--system"] + rest, {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "flatpak-system-uninstall":
-        delete_data = False
-        if rest and rest[0] == "--delete-data":
-            delete_data = True
-            rest = rest[1:]
         if len(rest) != 1:
-            return None, {}, "flatpak-system-uninstall expects [--delete-data] <app-ref>."
+            return None, {}, "flatpak-system-uninstall expects <app-ref>."
         ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
         if not ok:
             return None, {}, err
-        cmd = ["flatpak", "uninstall", "-y", "--noninteractive", "--system"] + (["--delete-data"] if delete_data else []) + [rest[0]]
+        cmd = ["flatpak", "uninstall", "-y", "--noninteractive", "--system", rest[0]]
         return cmd, {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "kernel-purge":
@@ -249,14 +245,11 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             if all(_PKG_ID_RE.match(r) and not r.startswith("-") for r in refs):
                 return ["flatpak-system-update"] + refs
         if args[:1] == ["uninstall"]:
-            delete_data = "--delete-data" in args
-            refs = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system", "--delete-data")]
+            if "--delete-data" in args:
+                return None
+            refs = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system")]
             if len(refs) == 1 and _PKG_ID_RE.match(refs[0]) and not refs[0].startswith("-"):
-                return (
-                    ["flatpak-system-uninstall", "--delete-data", refs[0]]
-                    if delete_data
-                    else ["flatpak-system-uninstall", refs[0]]
-                )
+                return ["flatpak-system-uninstall", refs[0]]
 
     return None
 

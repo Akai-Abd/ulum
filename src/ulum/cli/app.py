@@ -296,6 +296,7 @@ def update_cmd(
 @app.command("remove")
 def remove_cmd(
     identifier: str = typer.Argument(..., help="Qualified ID of application to uninstall (e.g. apt:gimp)"),
+    scope: Optional[str] = typer.Option(None, "--scope", help="Filter removal to a specific scope (system or user)"),
     complete: bool = typer.Option(False, "--complete", "-c", help="Perform complete removal (purge config and verified data)"),
     dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Preview removal plan without changing system"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip interactive confirmation"),
@@ -303,7 +304,7 @@ def remove_cmd(
     """Safely uninstall an application using its native package manager."""
     orc = get_orchestrator()
     try:
-        app_rec, plan = orc.plan_removal(identifier, complete=complete)
+        app_rec, plan = orc.plan_removal(identifier, complete=complete, scope=scope)
     except Exception as e:
         console.print(f"[bold red]Error planning removal:[/bold red] {e}")
         raise typer.Exit(code=1)

@@ -283,28 +283,40 @@ class FlatpakAdapter(BaseAdapter):
         if complete:
             app_base_id = target.package_id.split("//")[0]
             var_app_dir = get_user_home() / ".var" / "app" / app_base_id
-            has_other_install = any(
-                a.package_id.split("//")[0] == app_base_id
-                and not (a.source_scope == target.source_scope and a.package_id == target.package_id)
-                for a in installed
-            )
             if var_app_dir.exists():
-                if has_other_install:
+                def _norm_ref(pid: str) -> str:
+                    return pid if "//" in pid else f"{pid}//stable"
+
+                target_norm = _norm_ref(target.package_id)
+                matching_base = [a for a in installed if a.package_id.split("//")[0] == app_base_id]
+                if not matching_base:
                     preserved_items.append(
-                        f"{var_app_dir} (shared with another installed branch or scope of '{app_base_id}')"
+                        f"{var_app_dir} (could not verify whether another branch or scope of '{app_base_id}' is installed)"
                     )
                     safety_warnings.append(
-                        f"Preserved shared Flatpak data directory '{var_app_dir}' because another branch or scope of '{app_base_id}' is still installed."
+                        f"Preserved Flatpak data directory '{var_app_dir}' because ULUM could not verify installed branches/scopes for '{app_base_id}'."
                     )
                 else:
-                    cleanup_items.append(
-                        CleanupCandidate(
-                            path=var_app_dir,
-                            candidate_type="data",
-                            evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
-                            confidence=ConfidenceLevel.VERIFIED,
-                        )
+                    has_other_install = any(
+                        not (a.source_scope == target.source_scope and _norm_ref(a.package_id) == target_norm)
+                        for a in matching_base
                     )
+                    if has_other_install:
+                        preserved_items.append(
+                            f"{var_app_dir} (shared with another installed branch or scope of '{app_base_id}')"
+                        )
+                        safety_warnings.append(
+                            f"Preserved shared Flatpak data directory '{var_app_dir}' because another branch or scope of '{app_base_id}' is still installed."
+                        )
+                    else:
+                        cleanup_items.append(
+                            CleanupCandidate(
+                                path=var_app_dir,
+                                candidate_type="data",
+                                evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
+                                confidence=ConfidenceLevel.VERIFIED,
+                            )
+                        )
 
         return RemovalPlan(
             application=target,
