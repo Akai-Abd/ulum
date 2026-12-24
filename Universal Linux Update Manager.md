@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.8.0  
-**Status:** Complete (v0.8.0 — Uninstall safety & selective cleanup, changelogs, snapshots, multi-select & per-row progress, polished Home dashboard, and Stable/Nightly OTA channels — 165/165 tests passing)  
+**Document version:** 0.8.0 (updated with unreleased UI/UX overhaul on `2026-12-25-ui-ux-overhaul`)  
+**Status:** Unreleased UI/UX overhaul on top of v0.8.0 baseline (Modular GTK4 + Libadwaita GUI overhaul — **201/201 tests passing**; `v0.8.0` remains the latest shipped release tag)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -454,6 +454,18 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **`pkexec`-Only Stale Lock Repair & Fallback Diagnostics (`doctor/health.py`, `utils/process.py`)**: Allowed `SystemDoctor.repair_stale_locks()` to proceed on `pkexec`-only systems (no `sudo` required) and added warning logs whenever `_prepare_cmd_and_env()` falls back to direct `pkexec` instead of `/usr/bin/ulum-helper`.
 - **Dashboard UI Polish (`gui/window.py`)**: Switched pill, badge, and table cell colors to Libadwaita theme-safe semantic tokens (`@error_color`, `@warning_color`, `@accent_color`, `@success_color`); added Home Hero **Check Updates** / **Update All (N)** actions, `"Checked … · Scanned …"` freshness readout, snapshot readiness badge, and clickable deduction fix chips; removed `set_homogeneous(True)` on the Home bento grid for balanced card heights and replaced the duplicate Leftovers quick action with **Clean Orphans & Cache**; added `Adw.StatusPage` empty states across Updates, Installed, and Leftovers; added status icons and relative timestamps to Recent Operations; and color-coded Updates `Urgency` and `Status` cells.
 - **Stable / Nightly Self-Update Channel (`core/config.py`, `utils/self_update.py`, `cli/app.py`, `gui/window.py`, `.github/workflows/release.yml`)**: Added persisted `update_channel` (`"stable"` | `"nightly"`), `--channel` on `ulum self-update`, an **Update Channel** `Adw.ComboRow` in Settings, and extended GitHub Actions CI to publish rolling `nightly` pre-releases on pushes to `main` (after `pytest` passes) with `make_latest: "false"` alongside normal `v*` tag releases.
+
+### 7.24 GTK4 + Libadwaita UI/UX overhaul (Unreleased on `2026-12-25-ui-ux-overhaul`, on top of v0.8.0)
+
+- **Modular GUI Views & Shared Widgets (`src/ulum/gui/widgets.py`, `src/ulum/gui/views/`)**: Split view construction and reusable builders out of `window.py` into `widgets.py` and `views/{home,updates,installed,leftovers,doctor,history,settings}.py`.
+- **Contextual HeaderBar Action & Primary Menu (`src/ulum/gui/window.py`)**: Added a view-contextual HeaderBar primary action button and a primary menu containing **View Last Log**, **Keyboard Shortcuts**, and **About ULUM**.
+- **Two-Line Compact Sortable Tables (`widgets.py`, `views/{updates,installed,leftovers,history}.py`)**: Migrated tabular views to compact two-line `Gtk.ColumnView` layouts backed by `Gtk.SortListModel` with lazy hover tooltips and recycle/sorter edge handling.
+- **Unified Filter Strips & Contextual Bottom `SelectionBar` (`widgets.py`, `views/{updates,installed,leftovers}.py`, `window.py`)**: Consolidated filtering controls into wrapping filter bars and moved multi-row bulk actions into a revealable bottom `SelectionBar` driven by current checkbox selections (with per-row checkbox accessible labels).
+- **View States, Failure Banner, Ignored Leftovers & Rollback Guard (`views/{updates,installed,leftovers,doctor,settings}.py`, `window.py`)**: Added `Gtk.Stack` state handling (`loading` / `empty` / `filtered_empty` / `list` on Updates and Installed; `loading` / `empty` / `list` on Leftovers; `empty` / `filtered_empty` / `list` on History), a source-failure `Adw.Banner` on Updates (switching the empty state to **Check Incomplete** on partial failure), an **Ignored Leftovers** `Adw.PreferencesGroup` with 1-click restore, and a rollback availability guard disabling **Restore Previous Rollback** when no rollback `.deb` archive exists.
+- **Balanced Responsive Home Dashboard (`views/home.py`, `window.py`)**: Replaced the Home layout with a balanced 2×2 `Gtk.Grid` collapsing cleanly to 1 column at the `max-width: 720sp` `Adw.Breakpoint`, plus busy-guard sync on the Home Check button and narrow-screen hardening across views.
+- **Keyboard Accelerators & Native Shortcuts Window (`src/ulum/gui/shortcuts.py`, `window.py`)**: Added `APP_ACCELERATORS` (`F5`/`<Control>r`, `<Control>f`, `<Control>1..7`, `<Control>question`, `<Control>q`, plus `Escape` handling) and a modal `Gtk.ShortcutsWindow` accessible from the primary menu and `Ctrl+?`.
+- **Operation Drawer, Changelog Copy & History Ergonomics (`drawer.py`, `dialogs.py`, `models.py`, `views/history.py`, `window.py`)**: Added **Copy Log**, `.error` progress bar styling, `.destructive-action` Cancel styling, smart scroll lock, and preserved last log (**View Last Log**) in `OperationDrawer`; added a **Copy** button in `show_changelog_dialog()`; and added History search, refresh, color-coded status column, and `show_history_error_dialog()` with **Copy**.
+- **Contrast, Dialog Layout & Markup Safety (`dialogs.py`, `window.py`)**: Refined semantic status contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, converted the orphan autoremove checkbox to an `Adw.ActionRow` prefix widget, enabled `set_use_markup(False)` on `Adw.Toast`, and updated stale schema copy.
 
 ## 8. CLI command specification
 

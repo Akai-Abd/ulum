@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### ✨ Added
+
+- **Contextual HeaderBar Action & Primary App Menu (`src/ulum/gui/window.py`)**: Added a view-contextual primary action button in the HeaderBar and a primary menu with **View Last Log**, **Keyboard Shortcuts**, and **About ULUM**.
+- **Two-Line Compact Sortable Tables (`src/ulum/gui/widgets.py`, `src/ulum/gui/views/{updates,installed,leftovers,history}.py`)**: Adopted compact two-line `Gtk.ColumnView` layouts backed by `Gtk.SortListModel` with lazy hover tooltips and recycle/sorter edge handling.
+- **Unified Filter Bars & Contextual Bottom `SelectionBar` (`src/ulum/gui/widgets.py`, `src/ulum/gui/views/{updates,installed,leftovers}.py`, `src/ulum/gui/window.py`)**: Unified wrapping filter strips and added a revealable bottom `SelectionBar` for multi-select bulk actions.
+- **Loading/Filtered View States, Failure Banner, Ignored Leftovers UI & Rollback Guard (`src/ulum/gui/views/{updates,installed,leftovers,doctor,settings}.py`, `src/ulum/gui/window.py`)**: Added `Gtk.Stack` states (`loading`/`empty`/`filtered_empty`/`list` on Updates and Installed; `loading`/`empty`/`list` on Leftovers; `empty`/`filtered_empty`/`list` on History), a source-failure `Adw.Banner` on Updates, an **Ignored Leftovers** `Adw.PreferencesGroup` with 1-click restore, and a guard disabling **Restore Previous Rollback** when no rollback `.deb` archive is available.
+- **Keyboard Accelerators & Native Shortcuts Window (`src/ulum/gui/shortcuts.py`, `src/ulum/gui/window.py`)**: Added global accelerators (`F5`/`Ctrl+R`, `Ctrl+F`, `Ctrl+1..7`, `Ctrl+?`, `Ctrl+Q`, plus `Escape` handling) and a native `Gtk.ShortcutsWindow`.
+- **Operation Drawer Copy/Scroll Ergonomics, Changelog Copy & History Search/Details (`src/ulum/gui/drawer.py`, `src/ulum/gui/dialogs.py`, `src/ulum/gui/models.py`, `src/ulum/gui/views/history.py`, `src/ulum/gui/window.py`)**: Added **Copy Log**, `.error` progress bar styling, `.destructive-action` Cancel styling, smart scroll lock, and preserved last log (**View Last Log**) in `OperationDrawer`; added a **Copy** button to `show_changelog_dialog()`; and added History search, refresh, color-coded status column, and `show_history_error_dialog()` with **Copy**.
+
+### 🔄 Changed
+
+- **Modular GUI Refactor (`src/ulum/gui/widgets.py`, `src/ulum/gui/views/`, `src/ulum/gui/window.py`)**: Split `window.py` into reusable widget builders (`widgets.py`) and 7 dedicated view modules (`views/{home,updates,installed,leftovers,doctor,history,settings}.py`).
+- **Balanced Home Bento Grid & Responsive Narrow-Screen Hardening (`src/ulum/gui/views/home.py`, `src/ulum/gui/views/{installed,leftovers,settings,updates}.py`, `src/ulum/gui/widgets.py`, `src/ulum/gui/window.py`)**: Replaced Home's card layout with a balanced 2×2 `Gtk.Grid` collapsing to 1 column under the `max-width: 720sp` `Adw.Breakpoint` and hardened narrow-screen layouts across views.
+
+### 🔧 Fixed
+
+- **Contrast, Dialog Layout & Stale Schema Copy (`src/ulum/gui/dialogs.py`, `src/ulum/gui/window.py`)**: Improved status pill contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, placed the orphan autoremove checkbox as an `Adw.ActionRow` prefix widget, and updated stale schema copy.
+- **Selection Sensitivity, Checkbox Accessibility, Home Deductions & History Empty State (`src/ulum/gui/window.py`)**: Fixed bulk selection button sensitivity, added per-row accessible labels on checkbox cells (cleared on unbind), improved Home deduction handling, and fixed the History empty state and status color mapping.
+- **Home Check Busy Guard, Incomplete State & Toast Markup Safety (`src/ulum/gui/window.py`)**: Synced busy sensitivity on `btn_home_check`, switched the Updates empty state to **Check Incomplete** when source failure banner is revealed, and set `set_use_markup(False)` on `Adw.Toast`.
+- Expanded test suite to **201 passed** (`PYTHONPATH=src xvfb-run -a pytest -v`, adding 36 GTK4 UI/UX overhaul tests in `tests/unit/test_ui_ux_overhaul.py`).
+
+---
+
 ## [0.8.0] - 2026-12-25
 
 ### ✨ Added
