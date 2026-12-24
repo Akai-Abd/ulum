@@ -105,6 +105,8 @@ class HistoryItem(GObject.Object):
         target: str,
         status: str,
         date: str,
+        error_summary: str = "",
+        exit_code: int = 0,
     ) -> None:
         super().__init__()
         self.row_id = row_id
@@ -112,3 +114,5 @@ class HistoryItem(GObject.Object):
         self.target = target
         self.status = status
         self.date = date
+        self.error_summary = error_summary
+        self.exit_code = exit_code

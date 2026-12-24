@@ -52,6 +52,7 @@ from ulum.gui.dialogs import (
     show_confirm_dialog,
     show_dependencies_dialog,
     show_error_dialog,
+    show_history_error_dialog,
     show_info_dialog,
     show_removal_confirm_dialog,
     show_update_confirm_dialog,
@@ -237,6 +238,12 @@ def _init_styles() -> None:
     }
     .selection-bar {
         padding: 8px 12px;
+    }
+    progressbar.error progress {
+        background-color: @error_bg_color;
+    }
+    progressbar.error trough {
+        border: 1px solid alpha(@error_bg_color, 0.55);
     }
     """
     display = Gdk.Display.get_default()
@@ -2429,6 +2436,53 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_history_view(self) -> None:
         build_history_view(self)
 
+    def _hist_filter_func(self, item: HistoryItem) -> bool:
+        query = (self.hist_search.get_text() or "").strip().lower() if hasattr(self, "hist_search") else ""
+        if not query:
+            return True
+        haystack = " ".join(
+            (
+                str(item.row_id or ""),
+                str(item.kind or ""),
+                str(item.target or ""),
+                str(item.status or ""),
+                str(item.date or ""),
+                str(getattr(item, "error_summary", "") or ""),
+            )
+        ).lower()
+        return query in haystack
+
+    def _sync_history_stack_state(self) -> None:
+        if not hasattr(self, "hist_stack"):
+            return
+        if hasattr(self, "hist_filter_model") and self.hist_filter_model.get_n_items() > 0:
+            self.hist_stack.set_visible_child_name("list")
+        elif self.hist_store.get_n_items() > 0:
+            self.hist_stack.set_visible_child_name("filtered_empty")
+        else:
+            self.hist_stack.set_visible_child_name("empty")
+
+    def _on_history_row_activated(self, _view: Gtk.ColumnView, position: int) -> None:
+        item = self.hist_sort_model.get_item(position)
+        if item is None:
+            return
+        status = str(getattr(item, "status", "") or "").strip().lower()
+        if status not in ("failed", "error", "partial"):
+            return
+        error_text = str(getattr(item, "error_summary", "") or "").strip()
+        exit_code = int(getattr(item, "exit_code", 0) or 0)
+        subtitle_parts = [f"{item.kind} · {item.target}", f"Status: {item.status}"]
+        if exit_code:
+            subtitle_parts.append(f"Exit code: {exit_code}")
+        if item.date:
+            subtitle_parts.append(item.date)
+        show_history_error_dialog(
+            self,
+            heading=f"Error Details — {item.target}",
+            details=error_text or "No error details were recorded for this operation.",
+            subtitle=" · ".join(subtitle_parts),
+        )
+
     def reload_history_data(self) -> None:
         items: List[HistoryItem] = []
         if self.btn_hist_all.get_active():
@@ -2440,6 +2494,8 @@ class MainWindow(Adw.ApplicationWindow):
                         target=str(row.get("target_id") or "-"),
                         status=str(row.get("status", "unknown")),
                         date=str(row.get("started_at", ""))[:19],
+                        error_summary=str(row.get("error_summary") or ""),
+                        exit_code=int(row.get("exit_code") or 0),
                     )
                 )
         elif self.btn_hist_upd.get_active():
@@ -2451,6 +2507,8 @@ class MainWindow(Adw.ApplicationWindow):
                         target=str(row["package_id"]),
                         status=str(row["status"]),
                         date=str(row["started_at"])[:19],
+                        error_summary=str(row.get("error_summary") or ""),
+                        exit_code=int(row.get("exit_code") or 0),
                     )
                 )
         else:
@@ -2462,10 +2520,14 @@ class MainWindow(Adw.ApplicationWindow):
                         target=str(row["package_id"]),
                         status=str(row["status"]),
                         date=str(row["started_at"])[:19],
+                        error_summary=str(row.get("error_summary") or ""),
+                        exit_code=int(row.get("exit_code") or 0),
                     )
                 )
         self.hist_store.splice(0, self.hist_store.get_n_items(), items)
-        self.hist_stack.set_visible_child_name("list" if items else "empty")
+        if hasattr(self, "hist_filter"):
+            self.hist_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._sync_history_stack_state()
 
     # ─────────────────────────────────────────────────────────────
     # VIEW 6: SETTINGS & ABOUT (Adw.PreferencesPage)

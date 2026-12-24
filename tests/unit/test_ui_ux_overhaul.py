@@ -1898,3 +1898,270 @@ def test_window_shortcut_actions_refresh_search_nav_and_escape(monkeypatch):
         assert win._on_key_pressed(None, Gdk.KEY_Escape, 0, 0) is False
     finally:
         win.destroy()
+
+
+def test_operation_drawer_copy_log_error_style_cancel_class_preserve_log_and_scroll_lock(monkeypatch):
+    from ulum.gui.drawer import OperationDrawer
+
+    Gtk, _Adw = _load_gtk()
+    drawer = OperationDrawer(on_cancel=lambda: None)
+    drawer.start("APT Upgrade")
+
+    # Copy Log button is exposed and labelled for screen readers.
+    assert hasattr(drawer, "btn_copy_log")
+    assert isinstance(drawer.btn_copy_log, Gtk.Button)
+    assert drawer.btn_copy_log.get_label() == "Copy Log" or any(
+        isinstance(w, Gtk.Label) and w.get_text() == "Copy Log"
+        for w in _walk_widgets(drawer.btn_copy_log)
+    )
+
+    # Cancel button carries destructive-action only while enabled.
+    assert drawer.btn_cancel.get_sensitive() is True
+    assert drawer.btn_cancel.has_css_class("destructive-action")
+    assert not drawer.progress.has_css_class("error")
+
+    # Smart scroll lock: skip auto-scroll when scrolled up above the bottom threshold.
+    scroll_calls = []
+    orig_scroll = drawer.log_view.scroll_to_iter
+    monkeypatch.setattr(
+        drawer.log_view,
+        "scroll_to_iter",
+        lambda *args: scroll_calls.append(args) or orig_scroll(*args),
+    )
+
+    class _FakeAdjustment:
+        def __init__(self, value, page_size, upper):
+            self._value = value
+            self._page_size = page_size
+            self._upper = upper
+
+        def get_value(self):
+            return self._value
+
+        def get_page_size(self):
+            return self._page_size
+
+        def get_upper(self):
+            return self._upper
+
+    assert hasattr(drawer, "scroller")
+    monkeypatch.setattr(
+        drawer.scroller,
+        "get_vadjustment",
+        lambda: _FakeAdjustment(value=10.0, page_size=100.0, upper=300.0),
+    )
+    drawer.append_line("Scrolled up line")
+    assert scroll_calls == [], "Must not auto-scroll when user scrolled up"
+
+    # Near bottom (within 24px threshold) should auto-scroll.
+    monkeypatch.setattr(
+        drawer.scroller,
+        "get_vadjustment",
+        lambda: _FakeAdjustment(value=180.0, page_size=100.0, upper=300.0),
+    )
+    drawer.append_line("Near bottom line")
+    assert len(scroll_calls) == 1, "Must auto-scroll when already near the bottom"
+
+    # Copy Log copies the buffered text safely (handles headless/mocked clipboard).
+    copied = []
+    from gi.repository import Gdk
+
+    class _FakeClipboard:
+        def set(self, text):
+            copied.append(text)
+
+    class _FakeDisplay:
+        def get_clipboard(self):
+            return _FakeClipboard()
+
+    monkeypatch.setattr(Gdk.Display, "get_default", lambda: _FakeDisplay())
+    drawer.btn_copy_log.emit("clicked")
+    assert len(copied) == 1
+    assert "Scrolled up line" in copied[0]
+    assert "Near bottom line" in copied[0]
+
+    # Gracefully handles headless None display.
+    monkeypatch.setattr(Gdk.Display, "get_default", lambda: None)
+    drawer.btn_copy_log.emit("clicked")
+
+    # Failure state adds .error on progress bar and strips .destructive-action from Cancel.
+    drawer.finish("error", "Failed")
+    assert drawer.progress.has_css_class("error")
+    assert drawer.btn_cancel.get_sensitive() is False
+    assert not drawer.btn_cancel.has_css_class("destructive-action")
+
+    # Cancelled state also adds .error and strips .destructive-action.
+    drawer.start("Retry")
+    assert not drawer.progress.has_css_class("error")
+    assert drawer.btn_cancel.has_css_class("destructive-action")
+    drawer.finish("cancelled", "Cancelled")
+    assert drawer.progress.has_css_class("error")
+    assert drawer.btn_cancel.get_sensitive() is False
+    assert not drawer.btn_cancel.has_css_class("destructive-action")
+
+    # Preserves last log after hide/dismiss and clears only on next start().
+    drawer.append_line("Final diagnostic line")
+    drawer.finish("ok", "Finished")
+    assert not drawer.progress.has_css_class("error")
+    drawer.btn_close.emit("clicked")
+    assert drawer.revealer.get_reveal_child() is False
+    start_it = drawer.log_buffer.get_start_iter()
+    end_it = drawer.log_buffer.get_end_iter()
+    assert "Final diagnostic line" in drawer.log_buffer.get_text(start_it, end_it, False)
+
+    # New operation clears the previous log.
+    drawer.start("Second Op")
+    assert drawer.log_buffer.get_char_count() == 0
+
+
+def test_changelog_dialog_has_copy_button_in_header_bar(monkeypatch):
+    from gi.repository import Gdk
+    from ulum.gui.dialogs import show_changelog_dialog
+
+    Gtk, Adw, win = _create_window()
+    try:
+        copied = []
+
+        class _FakeClipboard:
+            def set(self, text):
+                copied.append(text)
+
+        class _FakeDisplay:
+            def get_clipboard(self):
+                return _FakeClipboard()
+
+        monkeypatch.setattr(Gdk.Display, "get_default", lambda: _FakeDisplay())
+        monkeypatch.setattr(Adw.Dialog, "present", lambda *_a, **_kw: None)
+
+        sample = "1.2.3 - Fixed critical security bug\n- Improved performance"
+        dlg = show_changelog_dialog(win, "apt:curl", sample)
+        header_bars = [w for w in _walk_widgets(dlg.get_child()) if isinstance(w, Adw.HeaderBar)]
+        assert header_bars, "Changelog dialog must contain an Adw.HeaderBar"
+
+        copy_buttons = []
+        for hb in header_bars:
+            for w in _walk_widgets(hb):
+                if isinstance(w, Gtk.Button):
+                    tip = (w.get_tooltip_text() or "").lower()
+                    lbl = (w.get_label() or "").lower()
+                    child_labels = [
+                        (c.get_text() or "").lower()
+                        for c in _walk_widgets(w)
+                        if isinstance(c, Gtk.Label)
+                    ]
+                    if "copy" in tip or "copy" in lbl or any("copy" in cl for cl in child_labels):
+                        copy_buttons.append(w)
+
+        assert copy_buttons, "Changelog Adw.HeaderBar must contain a Copy button"
+        copy_buttons[0].emit("clicked")
+        assert copied == [sample]
+    finally:
+        win.destroy()
+
+
+def test_history_search_refresh_and_failed_row_error_dialog(temp_db, monkeypatch):
+    Gtk, Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+
+        # Search entry and Refresh button exist in History view.
+        assert hasattr(win, "hist_search")
+        assert isinstance(win.hist_search, Gtk.SearchEntry)
+        assert hasattr(win, "btn_hist_refresh")
+        assert isinstance(win.btn_hist_refresh, Gtk.Button)
+        assert isinstance(win.hist_filter_model, Gtk.FilterListModel)
+        assert win.hist_sort_model.get_model() is win.hist_filter_model
+
+        # Refresh button triggers reload_history_data.
+        reloads = []
+        orig_reload = win.reload_history_data
+        monkeypatch.setattr(win, "reload_history_data", lambda: reloads.append(True) or orig_reload())
+        win.btn_hist_refresh.emit("clicked")
+        assert reloads == [True]
+        monkeypatch.setattr(win, "reload_history_data", orig_reload)
+
+        # Populate one successful row and one failed row with error_summary.
+        repo.record_operation_history(
+            operation_type="update",
+            target_id="apt:vim",
+            source="apt",
+            status="success",
+            exit_code=0,
+        )
+        repo.record_operation_history(
+            operation_type="update",
+            target_id="apt:openssl",
+            source="apt",
+            status="failed",
+            exit_code=100,
+            error_summary="E: Could not resolve 'deb.example.invalid'",
+        )
+        win.reload_history_data()
+        assert win.hist_sort_model.get_n_items() == 2
+        assert win.hist_stack.get_visible_child_name() == "list"
+
+        # Searching filters rows and shows filtered_empty when no row matches.
+        win.hist_search.set_text("openssl")
+        win.hist_search.emit("search-changed")
+        assert win.hist_sort_model.get_n_items() == 1
+        assert win.hist_sort_model.get_item(0).target == "apt:openssl"
+        assert win.hist_stack.get_visible_child_name() == "list"
+
+        win.hist_search.set_text("no-such-package")
+        win.hist_search.emit("search-changed")
+        assert win.hist_sort_model.get_n_items() == 0
+        assert win.hist_stack.get_visible_child_name() == "filtered_empty"
+
+        # Clear Search button restores full list.
+        win.btn_hist_clear_search.emit("clicked")
+        win.hist_search.emit("search-changed")
+        assert win.hist_search.get_text() == ""
+        assert win.hist_sort_model.get_n_items() == 2
+        assert win.hist_stack.get_visible_child_name() == "list"
+
+        # Activating a failed row opens an error-detail dialog with the recorded error text and Copy button.
+        presented = []
+        monkeypatch.setattr(
+            Adw.Dialog,
+            "present",
+            lambda self_dlg, parent=None: presented.append((self_dlg, parent)),
+        )
+        failed_pos = next(
+            i
+            for i in range(win.hist_sort_model.get_n_items())
+            if win.hist_sort_model.get_item(i).target == "apt:openssl"
+        )
+        win.hist_view.emit("activate", failed_pos)
+        assert len(presented) == 1
+        dlg, parent = presented[0]
+        assert parent is win
+        tv_texts = [
+            w.get_buffer().get_text(
+                w.get_buffer().get_start_iter(),
+                w.get_buffer().get_end_iter(),
+                False,
+            )
+            for w in _walk_widgets(dlg.get_child())
+            if isinstance(w, Gtk.TextView)
+        ]
+        assert any("Could not resolve" in t for t in tv_texts)
+        err_headers = [w for w in _walk_widgets(dlg.get_child()) if isinstance(w, Adw.HeaderBar)]
+        assert err_headers
+        assert any(
+            isinstance(w, Gtk.Button) and "copy" in (w.get_tooltip_text() or "").lower()
+            for hb in err_headers
+            for w in _walk_widgets(hb)
+        )
+
+        # Activating a successful row does NOT open an error dialog.
+        presented.clear()
+        ok_pos = next(
+            i
+            for i in range(win.hist_sort_model.get_n_items())
+            if win.hist_sort_model.get_item(i).target == "apt:vim"
+        )
+        win.hist_view.emit("activate", ok_pos)
+        assert presented == []
+    finally:
+        win.destroy()

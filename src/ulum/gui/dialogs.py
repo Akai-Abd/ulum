@@ -4,11 +4,39 @@ from typing import Callable, Dict, List, Optional
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gdk, Gtk
 
 from ulum.cli.display import format_bytes
 from ulum.core.models import RemovalPlan
+
+
+def _copy_text_to_clipboard(text: str) -> bool:
+    """Safely copy text to the default clipboard, tolerating headless environments."""
+    display = Gdk.Display.get_default()
+    if display is None:
+        return False
+    try:
+        clipboard = display.get_clipboard()
+        if clipboard is None:
+            return False
+        clipboard.set(text)
+        return True
+    except Exception:
+        return False
+
+
+def _make_copy_button(text: str, tooltip: str) -> Gtk.Button:
+    btn = Gtk.Button()
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.append(Gtk.Image.new_from_icon_name("edit-copy-symbolic"))
+    box.append(Gtk.Label(label="Copy"))
+    btn.set_child(box)
+    btn.set_tooltip_text(tooltip)
+    btn.update_property([Gtk.AccessibleProperty.LABEL], [tooltip])
+    btn.connect("clicked", lambda _b: _copy_text_to_clipboard(text))
+    return btn
 
 
 def show_info_dialog(parent: Gtk.Window, title: str, message: str) -> Adw.AlertDialog:
@@ -296,12 +324,15 @@ def show_changelog_dialog(
     changelog_text: str,
 ) -> Adw.Dialog:
     """Shows package changelog or release notes in a scrollable monospace Adw.Dialog."""
+    text = changelog_text or "No changelog available."
     dlg = Adw.Dialog(title=f"Changelog — {qualified_id}")
     dlg.set_content_width(640)
     dlg.set_content_height(480)
 
     toolbar_view = Adw.ToolbarView()
-    toolbar_view.add_top_bar(Adw.HeaderBar())
+    header = Adw.HeaderBar()
+    header.pack_end(_make_copy_button(text, "Copy changelog"))
+    toolbar_view.add_top_bar(header)
 
     scroller = Gtk.ScrolledWindow()
     scroller.set_vexpand(True)
@@ -320,10 +351,65 @@ def show_changelog_dialog(
     tv.set_bottom_margin(8)
     tv.set_left_margin(8)
     tv.set_right_margin(8)
-    tv.get_buffer().set_text(changelog_text or "No changelog available.")
+    tv.get_buffer().set_text(text)
     scroller.set_child(tv)
 
     toolbar_view.set_content(scroller)
+    dlg.set_child(toolbar_view)
+    dlg.present(parent)
+    return dlg
+
+
+def show_history_error_dialog(
+    parent: Gtk.Window,
+    heading: str,
+    details: str,
+    subtitle: str = "",
+) -> Adw.Dialog:
+    """Shows recorded error details for a failed history entry with plain-text monospace output."""
+    text = details or "No error details were recorded for this operation."
+    dlg = Adw.Dialog(title=heading)
+    dlg.set_content_width(580)
+    dlg.set_content_height(360)
+
+    toolbar_view = Adw.ToolbarView()
+    header = Adw.HeaderBar()
+    header.pack_end(_make_copy_button(text, "Copy error details"))
+    toolbar_view.add_top_bar(header)
+
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    content.set_margin_top(12)
+    content.set_margin_bottom(12)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+
+    if subtitle:
+        lbl = Gtk.Label(label=subtitle)
+        lbl.set_use_markup(False)
+        lbl.set_xalign(0)
+        lbl.set_wrap(True)
+        lbl.add_css_class("dim-label")
+        content.append(lbl)
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_vexpand(True)
+    scroller.set_hexpand(True)
+    scroller.add_css_class("card")
+
+    tv = Gtk.TextView()
+    tv.set_editable(False)
+    tv.set_cursor_visible(False)
+    tv.set_monospace(True)
+    tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    tv.set_top_margin(8)
+    tv.set_bottom_margin(8)
+    tv.set_left_margin(8)
+    tv.set_right_margin(8)
+    tv.get_buffer().set_text(text)
+    scroller.set_child(tv)
+
+    content.append(scroller)
+    toolbar_view.set_content(content)
     dlg.set_child(toolbar_view)
     dlg.present(parent)
     return dlg

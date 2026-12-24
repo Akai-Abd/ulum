@@ -9,6 +9,8 @@ from gi.repository import Adw, Gio, Gtk
 
 from ulum.gui.models import HistoryItem
 from ulum.gui.widgets import (
+    _make_button,
+    _make_filter_bar,
     _make_history_status_column,
     _make_sorter,
     _make_text_column,
@@ -26,6 +28,8 @@ def build_history_view(win: "MainWindow") -> None:
     box.set_margin_start(14)
     box.set_margin_end(14)
 
+    win.hist_filter_bar = _make_filter_bar()
+
     linked = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
     linked.add_css_class("linked")
     linked.set_halign(Gtk.Align.START)
@@ -40,15 +44,37 @@ def build_history_view(win: "MainWindow") -> None:
     for btn in (win.btn_hist_all, win.btn_hist_upd, win.btn_hist_rem):
         btn.connect("toggled", lambda b: b.get_active() and win.reload_history_data())
         linked.append(btn)
-    box.append(linked)
+    win.hist_filter_bar.append(linked)
+
+    win.hist_search = Gtk.SearchEntry()
+    win.hist_search.set_placeholder_text("Search history...")
+    win.hist_search.set_hexpand(True)
+    win.hist_search.connect(
+        "search-changed",
+        lambda _e: (
+            win.hist_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_history_stack_state(),
+        ),
+    )
+    win.hist_filter_bar.append(win.hist_search)
+
+    win.btn_hist_refresh = _make_button("Refresh", "view-refresh-symbolic")
+    win.btn_hist_refresh.set_tooltip_text("Refresh history")
+    win.btn_hist_refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh history"])
+    win.btn_hist_refresh.connect("clicked", lambda _b: win.reload_history_data())
+    win.hist_filter_bar.append(win.btn_hist_refresh)
+    box.append(win.hist_filter_bar)
 
     win.hist_store = Gio.ListStore.new(HistoryItem)
-    win.hist_sort_model = Gtk.SortListModel.new(win.hist_store, None)
+    win.hist_filter = Gtk.CustomFilter.new(win._hist_filter_func)
+    win.hist_filter_model = Gtk.FilterListModel.new(win.hist_store, win.hist_filter)
+    win.hist_sort_model = Gtk.SortListModel.new(win.hist_filter_model, None)
     win.hist_selection = Gtk.SingleSelection.new(win.hist_sort_model)
 
     win.hist_view = Gtk.ColumnView.new(win.hist_selection)
     win.hist_view.set_show_column_separators(False)
     win.hist_view.set_show_row_separators(True)
+    win.hist_view.connect("activate", win._on_history_row_activated)
     win.hist_sort_model.set_sorter(win.hist_view.get_sorter())
 
     win.hist_view.append_column(
@@ -103,6 +129,18 @@ def build_history_view(win: "MainWindow") -> None:
         description="Completed updates, removals, and maintenance operations will appear here.",
     )
     win.hist_stack.add_named(hist_empty, "empty")
+
+    hist_filtered_empty = Adw.StatusPage(
+        icon_name="system-search-symbolic",
+        title="No Matching History",
+        description="Try clearing the search query or switching history tabs.",
+    )
+    win.btn_hist_clear_search = _make_button("Clear Search", "edit-clear-symbolic", suggested=True)
+    win.btn_hist_clear_search.set_halign(Gtk.Align.CENTER)
+    win.btn_hist_clear_search.connect("clicked", lambda _b: win.hist_search.set_text(""))
+    hist_filtered_empty.set_child(win.btn_hist_clear_search)
+    win.hist_stack.add_named(hist_filtered_empty, "filtered_empty")
+
     win.hist_stack.set_visible_child_name("empty")
     box.append(win.hist_stack)
 
