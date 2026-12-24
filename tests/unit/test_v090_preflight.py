@@ -811,3 +811,97 @@ def test_gui_home_preflight_chips_and_confirm_wiring(tmp_path, monkeypatch):
     finally:
         win.destroy()
 
+
+def test_update_skip_running_excludes_config_excluded_packages():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    fake_pf = {
+        "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [{"qualified_id": "snap:firefox", "pid": 42, "comm": "firefox"}],
+        "warnings": ["Running snap target snap:firefox (PID 42) may fail to refresh or close unexpectedly."],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf) as mock_pf, \
+         patch("ulum.cli.app.Confirm.ask") as mock_ask:
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False, excluded_packages=["apt:held-pkg"])
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 1024,
+            "formatted_size": "1.0 KB",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.repo.get_updates.return_value = [
+            {"source": "snap", "package_id": "firefox", "urgency": "Unknown"},
+            {"source": "apt", "package_id": "held-pkg", "urgency": "Feature"},
+            {"source": "apt", "package_id": "curl", "urgency": "Security"},
+        ]
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        res = runner.invoke(app, ["update", "--all", "--skip-running"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_not_called()
+    assert mock_pf.call_args.args[0] == ["snap:firefox", "apt:curl"]
+    assert orc.execute_updates.call_args.kwargs["targets"] == ["apt:curl"]
+
+
+def test_update_large_download_warning_deduplicated():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    large_summary = {
+        "total_bytes": 2 * 1024**3,
+        "formatted_size": "2.00 GB",
+        "is_large_download": True,
+        "warning": "Notice: Large download (2.00 GB) detected.",
+    }
+
+    # When preflight already emits a large-download warning, suppress the legacy duplicate
+    pf_with_large = {
+        "metered": {"metered": True, "source": "nmcli", "detail": "yes"},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [],
+        "warnings": ["Metered connection detected with large download (2.00 GB)."],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=pf_with_large):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = large_summary
+        orc.repo.get_updates.return_value = [{"source": "apt", "package_id": "curl", "urgency": "Unknown"}]
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        res_dedup = runner.invoke(app, ["update", "--all", "--yes"])
+    assert res_dedup.exit_code == 0, res_dedup.output
+    assert "Metered Connection Warning" not in res_dedup.stdout
+    assert "Metered connection detected with large download (2.00 GB)." in res_dedup.stdout
+    assert res_dedup.stdout.lower().count("large download") == 1
+
+    # When preflight does not emit a large-download warning, keep the legacy warning
+    pf_without_large = {
+        "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [],
+        "warnings": [],
+        "has_critical_warning": False,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=pf_without_large):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = large_summary
+        orc.repo.get_updates.return_value = [{"source": "apt", "package_id": "curl", "urgency": "Unknown"}]
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        res_legacy = runner.invoke(app, ["update", "--all", "--yes"])
+    assert res_legacy.exit_code == 0, res_legacy.output
+    assert "Metered Connection Warning" in res_legacy.stdout
+    assert "2.00 GB" in res_legacy.stdout
+

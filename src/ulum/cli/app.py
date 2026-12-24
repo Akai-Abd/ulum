@@ -77,6 +77,12 @@ def _resolve_update_targets(
         pending = []
     if security_only:
         pending = [u for u in pending if is_security_only(u.get("urgency", "Unknown"))]
+    raw_excluded = getattr(getattr(orc, "config", None), "excluded_packages", None)
+    excluded_lower = (
+        {str(pkg).lower() for pkg in raw_excluded}
+        if isinstance(raw_excluded, (list, tuple, set))
+        else set()
+    )
     resolved: list[str] = []
     seen: set[str] = set()
     for row in pending:
@@ -85,6 +91,8 @@ def _resolve_update_targets(
         if not src_name or not pkg_id:
             continue
         qid = f"{src_name}:{pkg_id}"
+        if qid.lower() in excluded_lower:
+            continue
         if qid not in seen:
             seen.add(qid)
             resolved.append(qid)
@@ -396,7 +404,6 @@ def update_cmd(
         dl_summary = orc.get_update_download_summary()
         if dl_summary["is_large_download"]:
             has_critical_warning = True
-            console.print(f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required.")
 
     skipped_targets: list[str] = []
     if not dry_run or skip_running:
@@ -442,6 +449,12 @@ def update_cmd(
         else:
             has_critical_warning = bool(
                 has_critical_warning or pf.get("has_critical_warning")
+            )
+        if dl_summary.get("is_large_download") and not any(
+            "large download" in w.lower() for w in effective_warnings
+        ):
+            console.print(
+                f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required."
             )
         for warning in effective_warnings:
             console.print(f"[bold yellow]⚠ {warning}[/bold yellow]")
