@@ -629,18 +629,46 @@ def test_compact_two_line_column_counts_and_headers():
 
 
 def test_two_line_column_formatting_tooltip_and_live_status(monkeypatch):
+    import inspect
     from gi.repository import Pango
     from ulum.gui.models import UpdateItem
     from ulum.gui import widgets as widgets_mod
 
     Gtk, _Adw = _load_gtk()
+    # Both new helpers must serve tooltips lazily via query-tooltip, never eager set_tooltip_text.
+    assert "set_tooltip_text" not in inspect.getsource(widgets_mod._make_two_line_column)
+    assert "set_tooltip_text" not in inspect.getsource(widgets_mod._make_size_status_column)
+
+    query_handlers = {}
+    orig_box_connect = Gtk.Box.connect
+
+    def _spy_box_connect(self, signal_name, callback, *args):
+        if signal_name == "query-tooltip":
+            query_handlers[self] = callback
+        return orig_box_connect(self, signal_name, callback, *args)
+
+    monkeypatch.setattr(Gtk.Box, "connect", _spy_box_connect)
+
+    class _StubTooltip:
+        def __init__(self):
+            self.text = None
+
+        def set_text(self, value):
+            self.text = value
+
+    def _query_tip(widget):
+        cb = query_handlers[widget]
+        tip = _StubTooltip()
+        shown = cb(widget, 0, 0, False, tip)
+        return shown, tip.text
+
     _col, handlers = _capture_factory_handlers(
         monkeypatch,
         Gtk,
         lambda: widgets_mod._make_two_line_column(
             "Package",
             lambda it: it.package_id,
-            lambda it: f"{it.source} · {it.source_scope}",
+            lambda it: f"{it.source} · {it.source_scope}" if it.source else "",
             expand=True,
             monospace_subtitle=True,
         ),
@@ -649,6 +677,8 @@ def test_two_line_column_formatting_tooltip_and_live_status(monkeypatch):
     handlers["setup"](None, list_item)
     cell = list_item.get_child()
     assert isinstance(cell, Gtk.Box)
+    assert cell.get_has_tooltip() is True
+    assert cell.get_tooltip_text() is None
     primary = cell.get_first_child()
     subtitle = cell.get_last_child()
     assert isinstance(primary, Gtk.Label)
@@ -677,15 +707,42 @@ def test_two_line_column_formatting_tooltip_and_live_status(monkeypatch):
     handlers["bind"](None, list_item)
     assert primary.get_text() == "org.gnome.Calculator"
     assert subtitle.get_text() == "flatpak · user"
-    assert cell.get_tooltip_text() == "org.gnome.Calculator\nflatpak · user"
+    assert subtitle.get_visible() is True
+    assert _query_tip(cell) == (True, "org.gnome.Calculator\nflatpak · user")
 
-    # Size & Status column updates live and applies semantic CSS classes.
+    # (a) Rebinding recycled two-line cell to an item with empty subtitle hides subtitle
+    # and updates lazy tooltip to primary-only; unbind clears lazy tooltip completely.
+    item_no_sub = UpdateItem(
+        source="",
+        source_scope="",
+        package_id="standalone-pkg",
+        qualified_id="standalone-pkg",
+        urgency="Unknown",
+        current_version="1.0",
+        available_version="1.1",
+        download_size_bytes=512 * 1024,
+        download_size_label="512.0 KB",
+        status_label="Pending",
+    )
+    list_item.set_item(item_no_sub)
+    handlers["bind"](None, list_item)
+    assert primary.get_text() == "standalone-pkg"
+    assert subtitle.get_text() == ""
+    assert subtitle.get_visible() is False
+    assert _query_tip(cell) == (True, "standalone-pkg")
+
+    handlers["unbind"](None, list_item)
+    assert _query_tip(cell) == (False, None)
+
+    # Size & Status column updates live, uses lazy tooltip, and applies semantic CSS classes.
     _scol, shandlers = _capture_factory_handlers(
         monkeypatch, Gtk, lambda: widgets_mod._make_size_status_column("Size & Status")
     )
     s_item = _StubListItem()
     shandlers["setup"](None, s_item)
     s_cell = s_item.get_child()
+    assert s_cell.get_has_tooltip() is True
+    assert s_cell.get_tooltip_text() is None
     size_lbl = s_cell.get_first_child()
     status_lbl = s_cell.get_last_child()
     s_item.set_item(item)
@@ -693,20 +750,43 @@ def test_two_line_column_formatting_tooltip_and_live_status(monkeypatch):
     assert size_lbl.get_text() == "2.0 MB"
     assert status_lbl.get_text() == "Pending"
     assert status_lbl.has_css_class("dim-label")
+    assert _query_tip(s_cell) == (True, "2.0 MB · Pending")
 
     item.status_label = "Updating..."
     assert status_lbl.get_text() == "Updating..."
     assert status_lbl.has_css_class("cell-accent")
+    assert _query_tip(s_cell) == (True, "2.0 MB · Updating...")
 
     item.status_label = "Done"
     assert status_lbl.get_text() == "Done"
     assert status_lbl.has_css_class("cell-success")
     assert not status_lbl.has_css_class("cell-accent")
+    assert _query_tip(s_cell) == (True, "2.0 MB · Done")
 
-    # Unbinding disconnects notifications so recycled cells never mutate on old items.
-    shandlers["unbind"](None, s_item)
+    # (b) Rebinding directly to a second item WITHOUT unbind disconnects the first item's
+    # notify::status-label handler so mutating the first item never leaks into the cell.
+    s_item.set_item(item_no_sub)
+    shandlers["bind"](None, s_item)
+    assert size_lbl.get_text() == "512.0 KB"
+    assert status_lbl.get_text() == "Pending"
+    assert _query_tip(s_cell) == (True, "512.0 KB · Pending")
+
     item.status_label = "Failed"
-    assert status_lbl.get_text() == "Done"
+    assert status_lbl.get_text() == "Pending"
+    assert status_lbl.has_css_class("dim-label")
+    assert not status_lbl.has_css_class("cell-danger")
+    assert _query_tip(s_cell) == (True, "512.0 KB · Pending")
+
+    item_no_sub.status_label = "Updating..."
+    assert status_lbl.get_text() == "Updating..."
+    assert status_lbl.has_css_class("cell-accent")
+    assert _query_tip(s_cell) == (True, "512.0 KB · Updating...")
+
+    # Unbinding disconnects notifications and clears the lazy tooltip.
+    shandlers["unbind"](None, s_item)
+    item_no_sub.status_label = "Failed"
+    assert status_lbl.get_text() == "Updating..."
+    assert _query_tip(s_cell) == (False, None)
 
 
 def test_all_four_views_use_sort_list_model_with_working_column_sorters():
@@ -722,59 +802,100 @@ def test_all_four_views_use_sort_list_model_with_working_column_sorters():
             assert selection.get_model() is sort_model
             assert sort_model.get_sorter() is view.get_sorter()
 
-        # 1. Updates: Package, Urgency (semantic rank), Size (numeric bytes)
+        # 1. Updates: Package, Version, Urgency (incl. None/unknown), Size (numeric bytes)
         win.upd_store.splice(0, win.upd_store.get_n_items(), [
             UpdateItem("apt", "system", "zlib1g", "apt:zlib1g", "Unknown", "1.2", "1.3", 100 * 1024, "100.0 KB"),
             UpdateItem("apt", "system", "curl", "apt:curl", "Security", "8.5", "8.6", 2 * 1024 * 1024, "2.0 MB"),
             UpdateItem("flatpak", "user", "gimp", "flatpak:gimp", "Feature", "2.10", "3.0", 512 * 1024, "512.0 KB"),
+            UpdateItem("snap", "system", "mystery", "snap:mystery", None, "0.9", "0.9.5", 64 * 1024, "64.0 KB"),
         ])
         win.upd_view.sort_by_column(_column_by_title(win.upd_view, "Package"), Gtk.SortType.ASCENDING)
-        assert [it.package_id for it in _model_items(win.upd_sort_model)] == ["curl", "gimp", "zlib1g"]
+        assert [it.package_id for it in _model_items(win.upd_sort_model)] == ["curl", "gimp", "mystery", "zlib1g"]
+
+        win.upd_view.sort_by_column(_column_by_title(win.upd_view, "Version"), Gtk.SortType.ASCENDING)
+        assert [it.available_version for it in _model_items(win.upd_sort_model)] == ["0.9.5", "1.3", "3.0", "8.6"]
 
         win.upd_view.sort_by_column(_column_by_title(win.upd_view, "Urgency"), Gtk.SortType.ASCENDING)
-        assert [it.urgency for it in _model_items(win.upd_sort_model)] == ["Security", "Feature", "Unknown"]
+        assert [it.urgency for it in _model_items(win.upd_sort_model)] == ["Security", "Feature", "Unknown", None]
 
         win.upd_view.sort_by_column(_column_by_title(win.upd_view, "Size & Status"), Gtk.SortType.DESCENDING)
-        assert [it.package_id for it in _model_items(win.upd_sort_model)] == ["curl", "gimp", "zlib1g"]
+        assert [it.package_id for it in _model_items(win.upd_sort_model)] == ["curl", "gimp", "zlib1g", "mystery"]
 
-        # 2. Installed: Package (display_name)
+        # 2. Installed: Package, Type, Source & Scope, Version
         win.inst_store.splice(0, win.inst_store.get_n_items(), [
-            InstalledAppItem("apt:vim", "Vim", "apt", "system", "9.0"),
-            InstalledAppItem("flatpak:org.blender.Blender", "Blender", "flatpak", "user", "4.2"),
-            InstalledAppItem("apt:curl", "curl", "apt", "system", "8.5"),
+            InstalledAppItem("apt:vim", "Vim", "apt", "system", "9.0", kind_label="App"),
+            InstalledAppItem("flatpak:org.blender.Blender", "Blender", "flatpak", "user", "4.2", is_runtime=False, kind_label="App"),
+            InstalledAppItem("snap:core22", "core22", "snap", "system", "22.0", is_runtime=True, kind_label="Base"),
+            InstalledAppItem("flatpak:org.gnome.Platform", "GNOME Platform", "flatpak", "system", "46.0", is_runtime=True, kind_label="Runtime"),
         ])
         win.inst_view.sort_by_column(_column_by_title(win.inst_view, "Package"), Gtk.SortType.ASCENDING)
-        assert [it.display_name for it in _model_items(win.inst_sort_model)] == ["Blender", "curl", "Vim"]
+        assert [it.display_name for it in _model_items(win.inst_sort_model)] == [
+            "Blender",
+            "core22",
+            "GNOME Platform",
+            "Vim",
+        ]
+        win.inst_view.sort_by_column(_column_by_title(win.inst_view, "Type"), Gtk.SortType.ASCENDING)
+        assert [it.kind_label for it in _model_items(win.inst_sort_model)] == ["App", "App", "Base", "Runtime"]
 
-        # 3. Leftovers: Path & Evidence, Size (numeric bytes)
+        win.inst_view.sort_by_column(_column_by_title(win.inst_view, "Source & Scope"), Gtk.SortType.ASCENDING)
+        assert [(it.source, it.source_scope) for it in _model_items(win.inst_sort_model)] == [
+            ("apt", "system"),
+            ("flatpak", "system"),
+            ("flatpak", "user"),
+            ("snap", "system"),
+        ]
+        win.inst_view.sort_by_column(_column_by_title(win.inst_view, "Version"), Gtk.SortType.ASCENDING)
+        assert [it.installed_version for it in _model_items(win.inst_sort_model)] == ["22.0", "4.2", "46.0", "9.0"]
+
+        # 3. Leftovers: Path & Evidence, Type, Size (numeric bytes), Confidence (incl. None/unknown)
         win.leftover_store.splice(0, win.leftover_store.get_n_items(), [
             LeftoverItem("/home/u/.config/zed", "config", "LOW", 500 * 1024, "500.0 KB", "unmatched"),
             LeftoverItem("/home/u/.cache/alpha", "cache", "VERIFIED", 10 * 1024 * 1024, "10.0 MB", "removed app"),
             LeftoverItem("/home/u/.local/share/mid", "data", "HIGH", 2 * 1024 * 1024, "2.0 MB", "orphan"),
+            LeftoverItem("/home/u/.local/state/unk", "state", None, 128 * 1024, "128.0 KB", "mystery"),
         ])
         win.leftover_view.sort_by_column(_column_by_title(win.leftover_view, "Path & Evidence"), Gtk.SortType.ASCENDING)
         assert [it.path for it in _model_items(win.leftover_sort_model)] == [
             "/home/u/.cache/alpha",
             "/home/u/.config/zed",
             "/home/u/.local/share/mid",
+            "/home/u/.local/state/unk",
+        ]
+        win.leftover_view.sort_by_column(_column_by_title(win.leftover_view, "Type"), Gtk.SortType.ASCENDING)
+        assert [it.candidate_type for it in _model_items(win.leftover_sort_model)] == [
+            "cache",
+            "config",
+            "data",
+            "state",
         ]
         win.leftover_view.sort_by_column(_column_by_title(win.leftover_view, "Size"), Gtk.SortType.DESCENDING)
         assert [it.estimated_size_bytes for it in _model_items(win.leftover_sort_model)] == [
             10 * 1024 * 1024,
             2 * 1024 * 1024,
             500 * 1024,
+            128 * 1024,
         ]
         win.leftover_view.sort_by_column(_column_by_title(win.leftover_view, "Confidence"), Gtk.SortType.ASCENDING)
-        assert [it.confidence for it in _model_items(win.leftover_sort_model)] == ["VERIFIED", "HIGH", "LOW"]
+        assert [it.confidence for it in _model_items(win.leftover_sort_model)] == ["VERIFIED", "HIGH", "LOW", None]
 
-        # 4. History: ID (numeric), Date
+        # 4. History: ID (numeric), Operation / Source, Target / Package, Status, Date
         win.hist_store.splice(0, win.hist_store.get_n_items(), [
             HistoryItem("10", "UPDATE", "apt:vim", "success", "2026-12-20 10:00:00"),
             HistoryItem("2", "REMOVE", "apt:nano", "failed", "2026-12-24 08:00:00"),
-            HistoryItem("3", "UPDATE", "apt:curl", "success", "2026-12-22 12:00:00"),
+            HistoryItem("3", "CLEAN", "apt:curl", "cancelled", "2026-12-22 12:00:00"),
         ])
         win.hist_view.sort_by_column(_column_by_title(win.hist_view, "ID"), Gtk.SortType.ASCENDING)
         assert [it.row_id for it in _model_items(win.hist_sort_model)] == ["2", "3", "10"]
+
+        win.hist_view.sort_by_column(_column_by_title(win.hist_view, "Operation / Source"), Gtk.SortType.ASCENDING)
+        assert [it.kind for it in _model_items(win.hist_sort_model)] == ["CLEAN", "REMOVE", "UPDATE"]
+
+        win.hist_view.sort_by_column(_column_by_title(win.hist_view, "Target / Package"), Gtk.SortType.ASCENDING)
+        assert [it.target for it in _model_items(win.hist_sort_model)] == ["apt:curl", "apt:nano", "apt:vim"]
+
+        win.hist_view.sort_by_column(_column_by_title(win.hist_view, "Status"), Gtk.SortType.ASCENDING)
+        assert [it.status for it in _model_items(win.hist_sort_model)] == ["cancelled", "failed", "success"]
 
         win.hist_view.sort_by_column(_column_by_title(win.hist_view, "Date"), Gtk.SortType.DESCENDING)
         assert [it.row_id for it in _model_items(win.hist_sort_model)] == ["2", "3", "10"]

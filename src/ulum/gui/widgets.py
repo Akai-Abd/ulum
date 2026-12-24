@@ -159,6 +159,21 @@ def _make_text_column(
     return col
 
 
+def _attach_lazy_tooltip(widget: Gtk.Widget) -> None:
+    """Serve tooltips lazily via query-tooltip to avoid eager tooltip allocation on bind."""
+    widget._lazy_tooltip = ""  # type: ignore[attr-defined]
+    widget.set_has_tooltip(True)
+
+    def _on_query_tooltip(w, _x, _y, _keyboard, tooltip) -> bool:
+        text = getattr(w, "_lazy_tooltip", "")
+        if not text:
+            return False
+        tooltip.set_text(text)
+        return True
+
+    widget.connect("query-tooltip", _on_query_tooltip)
+
+
 def _make_two_line_column(
     title: str,
     primary_fn: Callable[[Any], str],
@@ -195,6 +210,7 @@ def _make_two_line_column(
 
         box.append(primary_lbl)
         box.append(subtitle_lbl)
+        _attach_lazy_tooltip(box)
         list_item.set_child(box)
 
     def on_bind(_factory, list_item: Gtk.ListItem) -> None:
@@ -211,13 +227,12 @@ def _make_two_line_column(
         if subtitle_lbl is not None:
             subtitle_lbl.set_text(subtitle)
             subtitle_lbl.set_visible(bool(subtitle))
-        tip = f"{primary}\n{subtitle}" if subtitle else primary
-        box.set_tooltip_text(tip if tip else None)
+        box._lazy_tooltip = f"{primary}\n{subtitle}" if subtitle else primary  # type: ignore[attr-defined]
 
     def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
         box = list_item.get_child()
         if box is not None:
-            box.set_tooltip_text(None)
+            box._lazy_tooltip = ""  # type: ignore[attr-defined]
 
     factory.connect("setup", on_setup)
     factory.connect("bind", on_bind)
@@ -442,6 +457,7 @@ def _make_size_status_column(
         box.append(status_lbl)
         box._item_ref = None  # type: ignore[attr-defined]
         box._prop_handler = None  # type: ignore[attr-defined]
+        _attach_lazy_tooltip(box)
         list_item.set_child(box)
 
     def _disconnect(box: Gtk.Box) -> None:
@@ -470,7 +486,7 @@ def _make_size_status_column(
         if status_lbl is not None:
             status_lbl.set_text(status_text)
             _apply_status_style(status_lbl, status_text)
-        box.set_tooltip_text(f"{size_text} · {status_text}")
+        box._lazy_tooltip = f"{size_text} · {status_text}"  # type: ignore[attr-defined]
         box._item_ref = item  # type: ignore[attr-defined]
 
         def _on_status(obj, _p) -> None:
@@ -478,7 +494,7 @@ def _make_size_status_column(
             if status_lbl is not None:
                 status_lbl.set_text(cur)
                 _apply_status_style(status_lbl, cur)
-            box.set_tooltip_text(f"{size_text} · {cur}")
+            box._lazy_tooltip = f"{size_text} · {cur}"  # type: ignore[attr-defined]
 
         box._prop_handler = item.connect("notify::status-label", _on_status)  # type: ignore[attr-defined]
 
@@ -487,7 +503,7 @@ def _make_size_status_column(
         if box is None:
             return
         _disconnect(box)
-        box.set_tooltip_text(None)
+        box._lazy_tooltip = ""  # type: ignore[attr-defined]
 
     factory.connect("setup", on_setup)
     factory.connect("bind", on_bind)
