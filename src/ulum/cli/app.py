@@ -247,11 +247,12 @@ def update_cmd(
         console.print("[bold yellow]Running in DRY-RUN mode. No changes will be made.[/bold yellow]")
 
     if security_only:
-        console.print("[bold cyan]Filtering exclusively to Security and Critical updates (APT-only in v0.4)...[/bold cyan]")
+        console.print("[bold cyan]Filtering exclusively to Security and Critical updates (APT-only)...[/bold cyan]")
 
-    dl_summary = orc.get_update_download_summary()
-    if dl_summary["is_large_download"]:
-        console.print(f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required.")
+    if not identifier and not dry_run:
+        dl_summary = orc.get_update_download_summary()
+        if dl_summary["is_large_download"]:
+            console.print(f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required.")
 
     if not yes and not dry_run:
         if security_only:
@@ -413,7 +414,7 @@ def cleanup_cmd(
         if plan["apt_orphans"]:
             console.print(f"  • APT Orphans ({len(plan['apt_orphans'])}): [red]{', '.join(plan['apt_orphans'][:10])}{'...' if len(plan['apt_orphans']) > 10 else ''}[/red]")
         if plan["apt_cache_bytes"] > 0:
-            console.print(f"  • APT Archive Cache: [yellow]{plan['apt_cache_formatted']}[/yellow] (apt-get autoclean)")
+            console.print(f"  • APT Archive Cache: [yellow]{plan['apt_cache_formatted']}[/yellow] total .deb files (autoclean removes obsolete files only)")
         if plan["flatpak_unused"]:
             refs = ", ".join(f"{u['ref']} ({u['scope']})" for u in plan["flatpak_unused"][:8])
             console.print(f"  • Unused Flatpak Runtimes ({len(plan['flatpak_unused'])}): [magenta]{refs}[/magenta]")

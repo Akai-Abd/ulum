@@ -268,6 +268,7 @@ class AptAdapter(BaseAdapter):
                 (home / ".config" / target.package_id, "config"),
                 (home / ".cache" / target.package_id, "cache"),
                 (home / ".local" / "share" / target.package_id, "data"),
+                (home / ".local" / "state" / target.package_id, "state"),
             ]
             for path, ctype in user_candidates:
                 if path.exists():
@@ -293,7 +294,11 @@ class AptAdapter(BaseAdapter):
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        res = run_cmd(plan.native_command, require_root=True, env={"LC_ALL": "C.UTF-8"})
+        res = run_cmd(
+            plan.native_command,
+            require_root=True,
+            env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
+        )
         err_summary = (
             (res.stderr or "").strip() or (res.stdout or "").strip() or f"APT removal failed (exit {res.returncode})"
             if res.returncode != 0

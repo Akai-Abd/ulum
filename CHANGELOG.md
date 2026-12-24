@@ -34,7 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated `AptAdapter` reverse-dependency parsing (`_parse_rdepends_output()`) with shared `_RDEPENDS_HARD_FLAGS` (`--installed --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances`), ignored 4-space-indented multi-arch/virtual alternative lines, and deduplicated entries; enforced `plan.is_safe` in GUI `on_remove_clicked()` to match CLI behavior.
   - Returned empty `removed_items` on failed native removals across `AptAdapter`, `FlatpakAdapter`, and `SnapAdapter`.
   - Added optional, normalized/validated `scope` (`system`/`user`) filtering to `Repository.get_application_by_id()`, `Repository.delete_application()`, `Orchestrator.plan_removal()`, and CLI `ulum remove --scope`; passed `item.source_scope` from `MainWindow.on_remove_clicked()` and refreshed the GUI Updates list/badge after successful removals.
-- Expanded test suite to **139/139 passing tests** (added `tests/unit/test_uninstall_and_db_fixes.py`, `tests/unit/test_v070_features.py`, `tests/unit/test_system_cleanup.py`, and `tests/unit/test_review_regressions.py`, plus new widget assertions in `tests/unit/test_gui.py`).
+- **Audit Hardening Items 9–18 (`self_update.py`, `helper.py`, `window.py`, `apt.py`, `snap.py`, `flatpak.py`, `leftovers.py`, `cli/app.py`)**:
+  - Handled unwritable/root-owned `~/.local/share/ulum/rollback` gracefully in `SelfUpdater.archive_current_package()` and `apply_update()` with a clear `chown` warning instead of crashing self-updates.
+  - Added strictly allow-listed `rm-stale-lock` (exact 4 APT/dpkg lock files) and `repo-copy` (non-symlink `/etc/apt/sources.list` and `/etc/apt/sources.list.d/*.list|*.sources` or `.ulum-backup-*` targets) actions to `ulum-helper` and `map_command_to_helper_args()`.
+  - Updated GUI `on_remove_clicked()` to plan removals asynchronously (`run_in_background()`) and execute confirmed removals via `run_operation_stream()` inside the Live Operation Drawer.
+  - Added `DEBIAN_FRONTEND=noninteractive` to `AptAdapter.execute_native_removal()`.
+  - Added `~/.local/state/<pkg>` cleanup support to `AptAdapter.build_removal_plan()` and `~/.local/state` scanning to `LeftoverScanner`, while expanding `GENERIC_SYSTEM_DIRS` (`gtk-2.0`, `glib-2.0`, `pipewire`, `wireplumber`, `session`, `fcitx5`, `xdg-desktop-portal`, `goa-1.0`, `tracker3`, `gvfs`, `enchant`, `vulkan`, `nvidia`, `opencl`).
+  - Clarified CLI and GUI APT cache labels to state total `.deb` archive size (`autoclean` removes obsolete files only).
+  - Normalized Home urgency pill matching with `.strip().capitalize()` to match `calculate_health_score()`.
+  - Removed outdated `"in v0.4"` strings from `cli/app.py` and `utils/self_update.py`.
+  - Fixed `SnapAdapter` `preserved_items` text when `complete=True` and added warnings for removing Snap base/core packages (`snapd`, `bare`, `core*`) and Flatpak runtimes/platforms/themes.
+  - Skipped full cross-source `get_update_download_summary()` scans in `ulum update` for single-target or `--dry-run` invocations.
+- Expanded test suite to **148/148 passing tests** (added `tests/unit/test_audit_fixes_9_to_18.py`, `tests/unit/test_uninstall_and_db_fixes.py`, `tests/unit/test_v070_features.py`, `tests/unit/test_system_cleanup.py`, and `tests/unit/test_review_regressions.py`, plus new widget assertions in `tests/unit/test_gui.py`).
 
 ---
 

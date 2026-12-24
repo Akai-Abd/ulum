@@ -280,6 +280,17 @@ class FlatpakAdapter(BaseAdapter):
         cleanup_items: List[CleanupCandidate] = []
         preserved_items = ["Unused runtimes (run 'flatpak uninstall --unused' separately)"]
         safety_warnings: List[str] = []
+        app_base_id = target.package_id.split("//")[0]
+        is_runtime = (
+            (target.install_location is not None and "/runtime/" in target.install_location)
+            or app_base_id.endswith((".Platform", ".Locale", ".Debug", ".Sources"))
+            or ".Platform." in app_base_id
+            or app_base_id.startswith("org.gtk.Gtk3theme.")
+        )
+        if is_runtime:
+            safety_warnings.append(
+                f"Warning: '{ref}' is a Flatpak runtime/extension. Removing it may affect apps that depend on it."
+            )
         if complete:
             app_base_id = target.package_id.split("//")[0]
             var_app_dir = get_user_home() / ".var" / "app" / app_base_id

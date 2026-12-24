@@ -426,13 +426,14 @@ def test_gui_on_remove_clicked_blocks_unsafe_and_wires_scope_and_updates_reload(
         )
         monkeypatch.setattr(win.orchestrator, "execute_removal", lambda *a, **kw: exec_calls.append(a))
         monkeypatch.setattr("ulum.gui.window.show_error_dialog", lambda _p, title, body: shown_errors.append((title, body)))
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
 
         win.on_remove_clicked(complete=True)
         assert seen_plan_calls == [("flatpak:org.example.Dual", True, "user")]
         assert exec_calls == []
         assert len(shown_errors) == 1 and "Blocked" in shown_errors[0][0]
 
-        # Now test safe path calls execute_removal and reloads updates view
+        # Now test safe path calls run_operation_stream and reloads updates view
         safe_plan = RemovalPlan(
             application=unsafe_plan.application,
             complete=True,
@@ -454,8 +455,8 @@ def test_gui_on_remove_clicked_blocks_unsafe_and_wires_scope_and_updates_reload(
         )
         monkeypatch.setattr(
             win,
-            "run_in_background",
-            lambda task, done: done(ExecutionResult(success=True, exit_code=0, removed_items=["org.example.Dual"]), None),
+            "run_operation_stream",
+            lambda _title, _task, done: done(ExecutionResult(success=True, exit_code=0, removed_items=["org.example.Dual"]), None),
         )
         monkeypatch.setattr(win, "reload_installed_data", lambda: reloaded.append("installed"))
         monkeypatch.setattr(win, "reload_updates_data", lambda **kw: reloaded.append(("updates", kw)))

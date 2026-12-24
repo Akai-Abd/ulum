@@ -140,7 +140,23 @@ class SelfUpdater:
             return None
 
         target_dir = rollback_dir or cls.get_rollback_dir()
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.warning(
+                "Rollback directory '%s' is not writable (%s). Run 'sudo chown -R $USER:$USER \"%s\"' to enable rollback archives.",
+                target_dir,
+                e,
+                target_dir,
+            )
+            return None
+        if not os.access(target_dir, os.W_OK):
+            logger.warning(
+                "Rollback directory '%s' is not writable (often owned by root from older releases). Run 'sudo chown -R $USER:$USER \"%s\"' to enable rollback archives.",
+                target_dir,
+                target_dir,
+            )
+            return None
         ver = current_version or __version__
         dest = target_dir / f"ulum_{ver}_all.deb"
 
@@ -245,7 +261,7 @@ class SelfUpdater:
             return ExecutionResult(
                 success=False,
                 exit_code=1,
-                stderr="SHA256 checksum is mandatory in v0.4. Refusing to install unverified package.",
+                stderr="SHA256 checksum is mandatory. Refusing to install unverified package.",
                 error_summary="Unverified package: SHA256 missing",
             )
 
@@ -301,10 +317,11 @@ class SelfUpdater:
 
             # Archive current installed .deb for real rollback when dpkg-repack is available
             rollback_dir = cls.get_rollback_dir()
-            rollback_dir.mkdir(parents=True, exist_ok=True)
             archived_deb = cls.archive_current_package(rollback_dir=rollback_dir)
             if archived_deb and on_line:
                 on_line(f"Archived rollback package: {archived_deb.name}")
+            elif not archived_deb and on_line:
+                on_line(f"Warning: skipped rollback archive (check write permissions on {rollback_dir} or install dpkg-repack).")
 
             logger.info("Installing new package: %s", target_deb)
             install_cmd = ["apt-get", "install", "--reinstall", "-y", str(target_deb)]

@@ -16,6 +16,42 @@ _PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
 _DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 _ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+_ALLOWED_LOCK_FILES = frozenset({
+    "/var/lib/dpkg/lock-frontend",
+    "/var/lib/dpkg/lock",
+    "/var/lib/apt/lists/lock",
+    "/var/cache/apt/archives/lock",
+})
+_APT_SOURCES_LIST = Path("/etc/apt/sources.list")
+_APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
+_BACKUP_SUFFIX_RE = re.compile(r"\.ulum-backup-\d{8}-\d{6}(?:-\d+)?$")
+
+
+def _is_allowed_apt_source_target(path_str: str) -> bool:
+    if not path_str or "\x00" in path_str:
+        return False
+    p = Path(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        return False
+    if p.exists() and p.is_symlink():
+        return False
+    base_name = _BACKUP_SUFFIX_RE.sub("", p.name)
+    if p.parent == Path("/etc/apt"):
+        return base_name == _APT_SOURCES_LIST.name
+    if p.parent == _APT_SOURCES_DIR:
+        return base_name.endswith(".list") or base_name.endswith(".sources")
+    return False
+
+
+def _validate_repo_copy(src_str: str, dst_str: str) -> Tuple[bool, str]:
+    if not _is_allowed_apt_source_target(dst_str):
+        return False, f"Refusing non-APT destination path in repo-copy: {dst_str!r}"
+    if not src_str or "\x00" in src_str:
+        return False, f"Invalid source path in repo-copy: {src_str!r}"
+    src = Path(src_str)
+    if not src.is_absolute() or ".." in src.parts or src.is_symlink() or not src.is_file():
+        return False, f"Source must be an existing non-symlink file: {src_str!r}"
+    return True, ""
 
 
 def _validate_pkg_tokens(tokens: Sequence[str], require_non_empty: bool = False) -> Tuple[bool, str]:
@@ -87,6 +123,19 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         if rest:
             return None, {}, "apt-autoclean accepts no extra arguments."
         return ["apt-get", "autoclean"], dict(_ENV_SAFE), ""
+
+    if action == "rm-stale-lock":
+        if len(rest) != 1 or rest[0] not in _ALLOWED_LOCK_FILES:
+            return None, {}, f"Refusing unsupported lock path: {rest!r}"
+        return ["rm", "-f", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "repo-copy":
+        if len(rest) != 2:
+            return None, {}, "repo-copy expects <src-file> <apt-source-dst>."
+        ok, err = _validate_repo_copy(rest[0], rest[1])
+        if not ok:
+            return None, {}, err
+        return ["cp", rest[0], rest[1]], {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "dpkg-configure":
         if rest:
@@ -220,6 +269,12 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
 
     if prog == "dpkg" and args == ["--configure", "-a"]:
         return ["dpkg-configure"]
+
+    if prog == "rm" and len(args) == 2 and args[0] == "-f" and args[1] in _ALLOWED_LOCK_FILES:
+        return ["rm-stale-lock", args[1]]
+
+    if prog == "cp" and len(args) == 2 and _is_allowed_apt_source_target(args[1]):
+        return ["repo-copy", args[0], args[1]]
 
     if prog == "snap":
         if args and args[0] == "refresh":

@@ -830,10 +830,13 @@ class MainWindow(Adw.ApplicationWindow):
             u for u in self.repo.get_updates()
             if f"{u['source']}:{u['package_id']}" not in excluded
         ]
-        sec = sum(1 for u in updates if u.get("urgency") == "Security")
-        crit = sum(1 for u in updates if u.get("urgency") == "Critical")
-        feat = sum(1 for u in updates if u.get("urgency") == "Feature")
-        unk = sum(1 for u in updates if u.get("urgency") not in ("Security", "Critical", "Feature"))
+        sec = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Security")
+        crit = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Critical")
+        feat = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Feature")
+        unk = sum(
+            1 for u in updates
+            if str(u.get("urgency", "")).strip().capitalize() not in ("Security", "Critical", "Feature")
+        )
 
         self.btn_pill_sec.set_label(f"Security: {sec}")
         self.btn_pill_crit.set_label(f"Critical: {crit}")
@@ -1432,41 +1435,55 @@ class MainWindow(Adw.ApplicationWindow):
             return
         qualified_id = item.qualified_id
         target_scope = item.source_scope
-        try:
-            _app_rec, plan = self.orchestrator.plan_removal(
+
+        def plan_task():
+            return self.orchestrator.plan_removal(
                 qualified_id, complete=complete, scope=target_scope
             )
-        except Exception as e:
-            show_error_dialog(self, "Plan Error", str(e))
-            return
 
-        if not plan.is_safe:
-            details = "\n".join(plan.safety_warnings) or "Critical reverse dependencies or unsafe paths detected."
-            show_error_dialog(
-                self,
-                f"Removal Blocked — {qualified_id}",
-                f"ULUM blocked this removal for safety:\n\n{details}",
-            )
-            return
+        def on_plan_ready(result, error):
+            if error or result is None:
+                show_error_dialog(self, "Plan Error", str(error or "Could not build removal plan."))
+                return
+            _app_rec, plan = result
+            if not plan.is_safe:
+                details = "\n".join(plan.safety_warnings) or "Critical reverse dependencies or unsafe paths detected."
+                show_error_dialog(
+                    self,
+                    f"Removal Blocked — {qualified_id}",
+                    f"ULUM blocked this removal for safety:\n\n{details}",
+                )
+                return
 
-        def execute_removal() -> None:
-            def task():
-                return self.orchestrator.execute_removal(plan, dry_run=False)
+            def execute_removal() -> None:
+                def task(on_line, _cancel_event):
+                    on_line(f"Executing: {' '.join(plan.native_command)}")
+                    res = self.orchestrator.execute_removal(plan, dry_run=False)
+                    if res.stdout:
+                        for line in res.stdout.splitlines():
+                            on_line(line)
+                    if res.stderr:
+                        for line in res.stderr.splitlines():
+                            on_line(line)
+                    return res
 
-            def done(res, error):
-                if error or (res and not res.success):
-                    err = error or (res.error_summary if res else "Unknown removal failure")
-                    show_error_dialog(self, "Removal Failed", str(err))
-                else:
-                    self.reload_installed_data()
-                    self.reload_updates_data(run_home_diagnostics=False)
-                    self.reload_history_data()
-                    self._refresh_home_async()
-                    self.toast(f"Removed {qualified_id}.")
+                def done(res, err):
+                    if err or (res and not res.success):
+                        msg = err or (res.error_summary if res else "Unknown removal failure")
+                        show_error_dialog(self, "Removal Failed", str(msg))
+                    else:
+                        self.reload_installed_data()
+                        self.reload_updates_data(run_home_diagnostics=False)
+                        self.reload_history_data()
+                        self._refresh_home_async()
+                        self.toast(f"Removed {qualified_id}.")
 
-            self.run_in_background(task, done)
+                mode_label = "Complete Removal" if complete else "Uninstall"
+                self.run_operation_stream(f"{mode_label}: {qualified_id}", task, done)
 
-        show_removal_confirm_dialog(self, plan, on_confirm=execute_removal)
+            show_removal_confirm_dialog(self, plan, on_confirm=execute_removal)
+
+        self.run_in_background(plan_task, on_plan_ready)
 
     def on_inspect_deps_clicked(self) -> None:
         item = self.inst_selection.get_selected_item()
@@ -1691,7 +1708,7 @@ class MainWindow(Adw.ApplicationWindow):
             if plan.get("apt_orphans"):
                 lines.append(f"• APT orphans: {len(plan['apt_orphans'])} package(s)")
             if plan.get("apt_cache_bytes", 0) > 0:
-                lines.append(f"• APT cache (autoclean): {plan['apt_cache_formatted']}")
+                lines.append(f"• APT cache (total .deb files; autoclean removes obsolete only): {plan['apt_cache_formatted']}")
             if plan.get("flatpak_unused"):
                 lines.append(f"• Unused Flatpak runtimes: {len(plan['flatpak_unused'])}")
             if plan.get("snap_disabled"):

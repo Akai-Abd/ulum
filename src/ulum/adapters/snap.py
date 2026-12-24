@@ -125,6 +125,17 @@ class SnapAdapter(BaseAdapter):
                     )
                 )
 
+        preserved_items = (
+            ["None — snap snapshot revisions are purged with --purge"]
+            if complete
+            else ["Snap snapshot revisions (use complete removal to purge)"]
+        )
+        safety_warnings: List[str] = []
+        if target.package_id in ("snapd", "bare") or target.package_id.startswith("core"):
+            safety_warnings.append(
+                f"Warning: '{target.package_id}' is a base/core Snap package. Removing it may break other installed snaps."
+            )
+
         return RemovalPlan(
             application=target,
             complete=complete,
@@ -132,8 +143,9 @@ class SnapAdapter(BaseAdapter):
             packages_to_remove=[target.package_id],
             dependencies_to_remove=[],
             cleanup_items=cleanup_items,
-            preserved_items=["Snap snapshot revisions (unless purged)"],
+            preserved_items=preserved_items,
             is_safe=True,
+            safety_warnings=safety_warnings,
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:

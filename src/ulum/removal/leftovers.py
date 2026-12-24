@@ -104,15 +104,21 @@ class LeftoverScanner:
                                 )
                             )
 
-        # 3. Check ~/.config and ~/.cache
+        # 3. Check ~/.config, ~/.cache, and ~/.local/state
         GENERIC_SYSTEM_DIRS = {
-            "dconf", "gtk-3.0", "gtk-4.0", "pulse", "systemd", "autostart",
-            "ibus", "fontconfig", "mimeapps.list", "user-dirs.dirs", "menus",
+            "dconf", "gtk-2.0", "gtk-3.0", "gtk-4.0", "glib-2.0", "pulse", "pipewire",
+            "wireplumber", "systemd", "autostart", "session", "ibus", "fcitx5",
+            "fontconfig", "mimeapps.list", "user-dirs.dirs", "menus", "xdg-desktop-portal",
             "cinnamon", "cinnamon-session", "gnome-session", "mate", "xfce4",
             "thumbnails", "pip", "mesa_shader_cache", "evolution", "sounds",
-            "nemo", "nautilus", "trash", "gstreamer-1.0", "upower"
+            "nemo", "nautilus", "trash", "gstreamer-1.0", "upower",
+            "goa-1.0", "tracker3", "gvfs", "enchant", "vulkan", "nvidia", "opencl",
         }
-        for base, ctype in [(home / ".config", "config"), (home / ".cache", "cache")]:
+        for base, ctype in [
+            (home / ".config", "config"),
+            (home / ".cache", "cache"),
+            (home / ".local" / "state", "state"),
+        ]:
             if base.exists():
                 try:
                     entries = list(base.iterdir())

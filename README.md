@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-0.7.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.7.0)
-[![Tests](https://img.shields.io/badge/tests-139%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Tests](https://img.shields.io/badge/tests-148%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -35,12 +35,12 @@ Seamlessly orchestrate software updates and clean removals across **APT**, **Fla
 - **Selective Leftover Management**: Delete or permanently ignore (`ignored_leftovers` in `config.toml`) individual residual candidates in addition to bulk verified cleanup (`ulum leftovers --ignore/--unignore`).
 - **Structured `--json` Output**: Machine-readable JSON output across `check`, `list`, `leftovers`, `hold`, `cleanup --orphans/--cache`, and `doctor` (also used by the systemd background timer).
 - **In-App Self-Updater & Real Rollback Archive**: Check GitHub releases, preview release notes, archive the installed `.deb` via `dpkg-repack`, upgrade ULUM directly from the GUI Settings dashboard or CLI (`ulum self-update`), and roll back to previous archived versions (`ulum self-update --rollback` or GUI **Restore Previous Rollback**).
-- **Unprivileged GUI + Narrow PolicyKit Helper (`ulum-helper`)**: Runs the desktop GUI directly as the normal user (native Wayland/theme compatibility, user-owned DB/config) and elevates **only** allow-listed package operations through `pkexec /usr/bin/ulum-helper` — no root GUI or `xhost +SI:localuser:root`.
+- **Unprivileged GUI + Narrow PolicyKit Helper (`ulum-helper`)**: Runs the desktop GUI directly as the normal user (native Wayland/theme compatibility, user-owned DB/config) and elevates **only** allow-listed package operations — including APT repo backups/updates (`repo-copy`) and the four exact APT/dpkg lock files (`rm-stale-lock`) — through `pkexec /usr/bin/ulum-helper`, with no root GUI or `xhost +SI:localuser:root`.
 - **Live Streaming Operation Drawer**: Real-time `run_cmd_stream()` output streaming with a pulsing progress bar, expandable monospace console, and **Cancel** button without freezing tabs.
 - **Automated Health Repair**: Interrupted APT lock and dpkg state auto-repair with `ulum doctor --fix`.
 - **Scheduled Background Updates**: Native user-level systemd timer and desktop notifications (`ulum schedule --install`).
-- **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with hard reverse-dependency protection (APT `Depends:`/`PreDepends:` only, deduplicated, enforced consistently in CLI and GUI), branch-disambiguated non-interactive Flatpak uninstalls (without D-Bus-dependent `--delete-data` under `pkexec`, preserving shared `~/.var/app/<id>` when another branch or scope remains installed), scope-aware dual-install removal targeting, and accurate failure logging (`removed_items` stays empty on failed removals).
-- **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, and `~/.cache` for orphaned folders and configuration files left behind after uninstalls, with built-in system directory protection.
+- **Safe Application Removal**: Complete and standard uninstallation workflows powered by native package managers with hard reverse-dependency protection (APT `Depends:`/`PreDepends:` only, deduplicated, enforced consistently in CLI and GUI, with `DEBIAN_FRONTEND=noninteractive`), branch-disambiguated non-interactive Flatpak uninstalls (without D-Bus-dependent `--delete-data` under `pkexec`, preserving shared `~/.var/app/<id>` when another branch or scope remains installed), Snap base/core and Flatpak runtime removal warnings, `~/.local/state/<pkg>` cleanup support, scope-aware dual-install removal targeting, and accurate failure logging (`removed_items` stays empty on failed removals).
+- **Residual Leftover Detection**: Scans `~/.var/app`, `~/snap`, `~/.config`, `~/.cache`, and `~/.local/state` for orphaned folders and configuration files left behind after uninstalls, with expanded desktop/system directory protection.
 - **Native GTK4 + Libadwaita Desktop GUI (Phase 3)**: Modular GTK 4.14 + Libadwaita 1.5 interface (`Adw.NavigationSplitView`, 7 sidebar views, `Adw.Breakpoint` mobile/narrow collapse, `Adw.PreferencesGroup`/`ActionRow`/`SwitchRow` cards, `Gtk.ColumnView` + batched `Gio.ListStore.splice()` tables, async `Adw.AlertDialog` confirmations, `Adw.ToastOverlay` notifications, transparent Health Score breakdown 0–100, automatic legacy NVIDIA `GSK_RENDERER=gl` workaround, and zero WebKit2/HTTP server dependencies).
 - **P0 Safety Hardening**: Pre-modification repo backups with 1-click restore (`ulum doctor --restore-repos`), strict 2-kernel minimum check with exact DKMS release boundary matching & snapshot warnings, GitHub-host-pinned SHA256 checksum verification with streaming size caps on self-updates, AppImage path-traversal protection and XDG desktop entry escaping (`ulum integrate --remove <id>`), `EPERM`-safe lock detection, and complete removal of the legacy local HTTP API server / WebKit2 attack surface (v0.6.0).
 - **Comprehensive 8-Point Health Diagnostics (`ulum doctor [--json]`)**: Full-system health audit inspecting OS distribution, package managers, repository health, `/boot` partition, SQLite schema integrity, stale lock resolution, inventory scan freshness, and release updates.
@@ -166,7 +166,7 @@ ulum gui
 - **Responsive Split-View Shell**: Built on `Adw.Application` + `Adw.ApplicationWindow` with `Adw.NavigationSplitView` (7 sidebar views with live update/leftover badges), automatic `Adw.Breakpoint` collapse (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay` feedback pills, and a collapsible bottom **Live Operation Drawer** (`Gtk.Revealer`).
 - **Home (Bento Dashboard)**: Dismissible **Reboot Required** `Adw.Banner` when `/var/run/reboot-required` is active, Hero Health Score (`Gtk.LevelBar` 0-100 with status chip and deduction breakdown), interactive urgency metric pills (`Security`, `Critical`, `Feature`, `Other`) that navigate directly to filtered Updates, `/boot` partition storage gauge (`Gtk.ProgressBar`) with `< 100 MB` low-space warnings, Quick Actions `Adw.PreferencesGroup`, repository health card, and recent operations list.
 - **Updates View**: `Gtk.ColumnView` backed by `Gio.ListStore` + `Gtk.CustomFilter` with dual **Source** and **Urgency** `Gtk.DropDown` filters, **Hold** button to exclude packages, pre-flight `Adw.AlertDialog` confirmation (package count, download size, metered warning, kernel/reboot notice), held count indicator, and non-blocking streaming updates (`Check Updates`, `Security Only`, `Update Selected`, `Update All`).
-- **Installed Software View**: Searchable, source-filtered `Gtk.ColumnView` with async `Adw.Dialog` dependency inspection, `Adw.AlertDialog` standard/complete removal confirmations (scope-aware, blocking unsafe plans to match CLI, and refreshing the Updates view/badge on success), and 1-click **Integrate AppImages**.
+- **Installed Software View**: Searchable, source-filtered `Gtk.ColumnView` with async `Adw.Dialog` dependency inspection, async removal planning + live-streaming **Operation Drawer** execution with `Adw.AlertDialog` standard/complete confirmations (scope-aware, blocking unsafe plans to match CLI, and refreshing the Updates view/badge on success), and 1-click **Integrate AppImages**.
 - **Leftovers & Cleanup View**: Residual candidates table with confidence badges and `Adw.AlertDialog`-confirmed **Clean Verified Leftovers**, **Delete Selected**, **Ignore Selected**, **Clean Orphans & Cache**, and **Clean Old Kernels**.
 - **Diagnostics View (System Doctor)**: Native `Adw.ActionRow` 8-point checklist with 1-click **Run Diagnostics**, **Fix 404 Repos**, **Restore Repo Backups**, and **Repair Stale Locks**.
 - **Operation History View**: Linked toggle filter bar (`All Operations`, `Updates Only`, `Removals Only`) over a `Gtk.ColumnView` audit table.
@@ -203,6 +203,7 @@ pytest -v
 ```text
 tests/integration/test_cli.py ......
 tests/unit/test_adapters.py .................
+tests/unit/test_audit_fixes_9_to_18.py .........
 tests/unit/test_db.py .........
 tests/unit/test_doctor.py ............
 tests/unit/test_executor.py ............
@@ -219,7 +220,7 @@ tests/unit/test_system_cleanup.py ....
 tests/unit/test_uninstall_and_db_fixes.py ..............
 tests/unit/test_v070_features.py ......
 
-============================== 139 passed ==============================
+============================== 148 passed ==============================
 ```
 
 ---

@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.7.0  
-**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup, selective leftovers & uninstall hardening — 139/139 tests passing)  
+**Status:** Complete (v0.7.0 — Reboot detection, pre-flight GUI confirmation, JSON CLI, holds, orphan/cache cleanup, selective leftovers & audit hardening — 148/148 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -438,6 +438,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - **Scope-Aware Removal**: Added validated, normalized optional `scope` filtering (`system`/`user`) to `Repository.get_application_by_id()`, `Repository.delete_application()`, `Orchestrator.plan_removal()`, and CLI `ulum remove --scope`, wired `source_scope` from `MainWindow.on_remove_clicked()`, and refreshed the Updates list/badge after GUI removals.
   - **APT Hard Reverse-Dependency Check**: Extracted shared `_RDEPENDS_HARD_FLAGS` for `apt-cache rdepends --installed` (`--no-recommends`, `--no-suggests`, `--no-conflicts`, `--no-breaks`, `--no-replaces`, `--no-enhances`), ignored 4-space-indented alternative continuation lines, deduplicated results, and blocked unsafe plans consistently in both CLI and GUI.
   - **Accurate Audit & Clean-Kernel Behavior**: Returned empty `removed_items` on failed removals across APT/Flatpak/Snap, skipped `update_history`/`operation_history` writes when `dry_run=True` in `execute_updates()`, isolated `tests/integration/test_cli.py` from the live user DB/config, and treated clean systems with zero obsolete kernels as `is_safe=True` so `ulum cleanup --kernels` exits `0`.
+  - **Helper, GUI & Hygiene Hardening (`helper.py`, `self_update.py`, `window.py`, `apt.py`, `snap.py`, `flatpak.py`, `leftovers.py`, `cli/app.py`)**: Added strictly allow-listed `rm-stale-lock` (exact 4 APT/dpkg lock files) and `repo-copy` (non-symlink APT sources and `.ulum-backup-*` targets) actions to `ulum-helper`; made `SelfUpdater` handle unwritable/root-owned rollback directories gracefully without crashing upgrades; ran GUI `on_remove_clicked()` planning asynchronously and execution via `run_operation_stream()`; added `DEBIAN_FRONTEND=noninteractive` to `AptAdapter.execute_native_removal()`; extended `AptAdapter` and `LeftoverScanner` to cover `~/.local/state` and expanded `GENERIC_SYSTEM_DIRS` (e.g. `pipewire`, `wireplumber`, `xdg-desktop-portal`, `gvfs`); clarified that APT cache size reflects total `.deb` files (`autoclean` removes obsolete files only); normalized Home urgency pill case matching; removed stale `"in v0.4"` strings; added Snap base/core and Flatpak runtime removal warnings (and fixed Snap `preserved_items` text when `--purge` is active); and skipped full-system download-size scans during single-target or dry-run `ulum update`.
 
 ## 8. CLI command specification
 
