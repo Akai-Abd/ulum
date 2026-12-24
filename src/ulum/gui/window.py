@@ -223,6 +223,9 @@ def _init_styles() -> None:
     .action-flowbox > flowboxchild:hover {
         background: transparent;
     }
+    .selection-bar {
+        padding: 8px 12px;
+    }
     """
     display = Gdk.Display.get_default()
     if display is None:
@@ -1095,20 +1098,15 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _update_selected_count_label(self) -> None:
         checked = self._get_checked_update_items()
-        if checked:
-            self.btn_update_selected.set_sensitive(True)
-            label_widget = self.btn_update_selected.get_child()
-            if isinstance(label_widget, Gtk.Box):
-                child = label_widget.get_last_child()
-                if isinstance(child, Gtk.Label):
-                    child.set_text(f"Update Selected ({len(checked)})")
-        else:
-            self.btn_update_selected.set_sensitive(False)
-            label_widget = self.btn_update_selected.get_child()
-            if isinstance(label_widget, Gtk.Box):
-                child = label_widget.get_last_child()
-                if isinstance(child, Gtk.Label):
-                    child.set_text("Update Selected")
+        count = len(checked)
+        if hasattr(self, "upd_selection_bar"):
+            self.upd_selection_bar.set_count(count)
+        self.btn_update_selected.set_sensitive(count > 0)
+        label_widget = self.btn_update_selected.get_child()
+        if isinstance(label_widget, Gtk.Box):
+            child = label_widget.get_last_child()
+            if isinstance(child, Gtk.Label):
+                child.set_text(f"Update Selected ({count})" if count else "Update Selected")
 
     def _set_update_row_status(self, qualified_ids: List[str], status: str) -> bool:
         wanted = set(qualified_ids)
@@ -1449,6 +1447,13 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             )
         self.inst_store.splice(0, self.inst_store.get_n_items(), items)
+        self._update_installed_selected_state()
+
+    def _update_installed_selected_state(self) -> None:
+        item = self.inst_selection.get_selected_item() if hasattr(self, "inst_selection") else None
+        count = 1 if item is not None else 0
+        if hasattr(self, "inst_selection_bar"):
+            self.inst_selection_bar.set_count(count)
 
     def on_scan_clicked(self) -> None:
         def task():
@@ -1603,6 +1608,8 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             )
         self.leftover_store.splice(0, self.leftover_store.get_n_items(), items)
+        if hasattr(self, "_update_leftover_selected_count_label"):
+            self._update_leftover_selected_count_label()
         if hasattr(self, "chk_leftover_select_all") and self.chk_leftover_select_all.get_active():
             self.chk_leftover_select_all.set_active(False)
         self._update_badge("leftovers", verified_count)
@@ -1629,16 +1636,24 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.run_in_background(task, done)
 
-    def _get_target_leftover_items(self) -> List[LeftoverItem]:
-        checked = [
+    def _get_checked_leftover_items(self) -> List[LeftoverItem]:
+        return [
             self.leftover_store.get_item(i)
             for i in range(self.leftover_store.get_n_items())
             if getattr(self.leftover_store.get_item(i), "selected", False)
         ]
+
+    def _get_target_leftover_items(self) -> List[LeftoverItem]:
+        checked = self._get_checked_leftover_items()
         if checked:
             return checked
         sel = self.leftover_selection.get_selected_item()
         return [sel] if sel is not None else []
+
+    def _update_leftover_selected_count_label(self) -> None:
+        checked = self._get_checked_leftover_items()
+        if hasattr(self, "leftover_selection_bar"):
+            self.leftover_selection_bar.set_count(len(checked))
 
     def _on_leftover_select_all_toggled(self, btn: Gtk.CheckButton) -> None:
         state = bool(btn.get_active())
@@ -1646,6 +1661,7 @@ class MainWindow(Adw.ApplicationWindow):
             it = self.leftover_store.get_item(i)
             if it is not None:
                 it.selected = state
+        self._update_leftover_selected_count_label()
 
     def on_ignore_selected_leftover_clicked(self) -> None:
         items = self._get_target_leftover_items()

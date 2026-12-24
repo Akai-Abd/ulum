@@ -116,6 +116,55 @@ def _make_action_bar() -> Gtk.FlowBox:
     return bar
 
 
+class SelectionBar(Gtk.Revealer):
+    """Contextual bottom bar showing selection count and selection-dependent actions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.set_reveal_child(False)
+        self.update_property([Gtk.AccessibleProperty.LABEL], ["Selection actions"])
+        self._actions: list[Gtk.Widget] = []
+        self._count = 0
+
+        container = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        container.add_css_class("selection-bar")
+        container.add_css_class("card")
+        container.set_valign(Gtk.Align.CENTER)
+
+        self.count_label = Gtk.Label(label="0 selected")
+        self.count_label.add_css_class("heading")
+        self.count_label.set_xalign(0)
+        self.count_label.set_valign(Gtk.Align.CENTER)
+        container.append(self.count_label)
+
+        self.actions_box = _make_action_bar()
+        self.actions_box.set_hexpand(True)
+        self.actions_box.set_valign(Gtk.Align.CENTER)
+        self.actions_box.set_halign(Gtk.Align.END)
+        container.append(self.actions_box)
+
+        self.set_child(container)
+
+    def add_action(self, widget: Gtk.Widget) -> None:
+        """Register a selection-dependent action widget and pack it into the bar."""
+        self._actions.append(widget)
+        widget.set_sensitive(self._count > 0)
+        self.actions_box.append(widget)
+
+    def set_count(self, count: int) -> None:
+        """Update the displayed count, revealer visibility, and action sensitivity."""
+        self._count = max(0, int(count))
+        self.count_label.set_text(f"{self._count} selected")
+        has_selection = self._count > 0
+        for widget in self._actions:
+            widget.set_sensitive(has_selection)
+        self.set_reveal_child(has_selection)
+
+    def get_count(self) -> int:
+        return self._count
+
+
 def _make_text_column(
     title: str,
     attr: str,

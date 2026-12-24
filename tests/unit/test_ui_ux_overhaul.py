@@ -903,3 +903,250 @@ def test_all_four_views_use_sort_list_model_with_working_column_sorters():
         assert [it.row_id for it in _model_items(win.hist_sort_model)] == ["10", "3", "2"]
     finally:
         win.destroy()
+
+
+def _is_descendant(widget, ancestor) -> bool:
+    cur = widget.get_parent()
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = cur.get_parent()
+    return False
+
+
+def test_filter_strip_contains_select_all_and_actions_move_to_selection_bar():
+    Gtk, _Adw, win = _create_window()
+    try:
+        from ulum.gui.widgets import SelectionBar
+
+        # Filter strips hold Select all on both Updates and Leftovers
+        assert hasattr(win, "upd_filter_bar")
+        assert _is_descendant(win.chk_upd_select_all, win.upd_filter_bar)
+        assert _is_descendant(win.upd_source_dropdown, win.upd_filter_bar)
+        assert _is_descendant(win.upd_urgency_dropdown, win.upd_filter_bar)
+
+        assert hasattr(win, "leftover_filter_bar")
+        assert _is_descendant(win.chk_leftover_select_all, win.leftover_filter_bar)
+
+        # Bottom contextual SelectionBars exist and are Gtk.Revealer subclasses
+        for attr in ("upd_selection_bar", "inst_selection_bar", "leftover_selection_bar"):
+            bar = getattr(win, attr)
+            assert isinstance(bar, SelectionBar)
+            assert isinstance(bar, Gtk.Revealer)
+            assert bar.get_transition_type() == Gtk.RevealerTransitionType.SLIDE_UP
+            assert bar.get_reveal_child() is False
+
+        # Selection-dependent actions live inside each view's SelectionBar
+        for btn in (win.btn_update_selected, win.btn_hold_selected, win.btn_changelog):
+            assert _is_descendant(btn, win.upd_selection_bar)
+            assert btn.get_sensitive() is False
+
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert _is_descendant(btn, win.inst_selection_bar)
+            assert btn.get_sensitive() is False
+
+        for btn in (win.btn_delete_leftovers, win.btn_ignore_leftovers):
+            assert _is_descendant(btn, win.leftover_selection_bar)
+            assert btn.get_sensitive() is False
+    finally:
+        win.destroy()
+
+
+def test_selection_bar_reveals_hides_and_updates_sensitivity(temp_db):
+    from ulum.core.models import (
+        ApplicationRecord,
+        CleanupCandidate,
+        ConfidenceLevel,
+        ScopeType,
+        SourceType,
+        UpdateRecord,
+    )
+
+    _Gtk, _Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+
+        # Updates view
+        repo.save_updates(
+            [
+                UpdateRecord(
+                    ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "pkg-a", "pkg-a", "1.0"),
+                    "2.0",
+                ),
+                UpdateRecord(
+                    ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "pkg-b", "pkg-b", "1.0"),
+                    "2.0",
+                ),
+            ]
+        )
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert win.upd_selection_bar.get_reveal_child() is False
+        assert win.upd_selection_bar.count_label.get_text() == "0 selected"
+
+        win.upd_store.get_item(0).selected = True
+        win._update_selected_count_label()
+        assert win.upd_selection_bar.get_reveal_child() is True
+        assert win.upd_selection_bar.count_label.get_text() == "1 selected"
+        for btn in (win.btn_update_selected, win.btn_hold_selected, win.btn_changelog):
+            assert btn.get_sensitive() is True
+
+        win.chk_upd_select_all.set_active(True)
+        assert win.upd_selection_bar.count_label.get_text() == "2 selected"
+
+        win.chk_upd_select_all.set_active(False)
+        assert win.upd_selection_bar.get_reveal_child() is False
+        assert win.upd_selection_bar.count_label.get_text() == "0 selected"
+        for btn in (win.btn_update_selected, win.btn_hold_selected, win.btn_changelog):
+            assert btn.get_sensitive() is False
+
+        # Leftovers view
+        repo.save_cleanup_candidates(
+            [
+                CleanupCandidate(
+                    path="/tmp/ulum-t5-leftover-1",
+                    candidate_type="cache",
+                    evidence="orphan",
+                    confidence=ConfidenceLevel.VERIFIED,
+                    estimated_size_bytes=1024,
+                ),
+                CleanupCandidate(
+                    path="/tmp/ulum-t5-leftover-2",
+                    candidate_type="config",
+                    evidence="orphan",
+                    confidence=ConfidenceLevel.PROBABLE,
+                    estimated_size_bytes=2048,
+                ),
+            ],
+            source="system",
+            package_id="<residual>",
+        )
+        win.reload_leftovers_from_db()
+        assert win.leftover_selection_bar.get_reveal_child() is False
+        assert win.leftover_selection_bar.count_label.get_text() == "0 selected"
+        assert win.btn_delete_leftovers.get_sensitive() is False
+        assert win.btn_ignore_leftovers.get_sensitive() is False
+
+        win.chk_leftover_select_all.set_active(True)
+        assert win.leftover_selection_bar.get_reveal_child() is True
+        assert win.leftover_selection_bar.count_label.get_text() == "2 selected"
+        assert win.btn_delete_leftovers.get_sensitive() is True
+        assert win.btn_ignore_leftovers.get_sensitive() is True
+
+        win.chk_leftover_select_all.set_active(False)
+        assert win.leftover_selection_bar.get_reveal_child() is False
+        assert win.leftover_selection_bar.count_label.get_text() == "0 selected"
+        assert win.btn_delete_leftovers.get_sensitive() is False
+        assert win.btn_ignore_leftovers.get_sensitive() is False
+    finally:
+        win.destroy()
+
+
+def test_filtering_out_last_checked_update_hides_selection_bar(temp_db):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+    _Gtk, _Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+        repo.save_updates(
+            [
+                UpdateRecord(
+                    ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0"),
+                    "8.1",
+                    urgency="Security",
+                ),
+                UpdateRecord(
+                    ApplicationRecord(
+                        SourceType.FLATPAK, ScopeType.USER, "org.gimp.GIMP", "GIMP", "2.10"
+                    ),
+                    "3.0",
+                    urgency="Feature",
+                ),
+            ]
+        )
+        win.reload_updates_data(run_home_diagnostics=False)
+
+        # Check only the APT Security update
+        apt_item = next(
+            win.upd_store.get_item(i)
+            for i in range(win.upd_store.get_n_items())
+            if win.upd_store.get_item(i).source == "apt"
+        )
+        apt_item.selected = True
+        win._update_selected_count_label()
+        assert win.upd_selection_bar.get_reveal_child() is True
+        assert win.btn_update_selected.get_sensitive() is True
+
+        # Source filter hides the checked row -> bar hides and buttons disable immediately
+        win.upd_source_dropdown.set_selected(2)  # "flatpak"
+        assert win.upd_selection_bar.get_reveal_child() is False
+        assert win.upd_selection_bar.count_label.get_text() == "0 selected"
+        assert win.btn_update_selected.get_sensitive() is False
+
+        # Restore source filter -> checked row returns and bar reveals again
+        win.upd_source_dropdown.set_selected(0)  # "All Sources"
+        assert win.upd_selection_bar.get_reveal_child() is True
+        assert win.upd_selection_bar.count_label.get_text() == "1 selected"
+        assert win.btn_update_selected.get_sensitive() is True
+
+        # Urgency filter hides the checked row -> bar hides and buttons disable immediately
+        win.upd_urgency_dropdown.set_selected(3)  # "Feature"
+        assert win.upd_selection_bar.get_reveal_child() is False
+        assert win.upd_selection_bar.count_label.get_text() == "0 selected"
+        assert win.btn_update_selected.get_sensitive() is False
+    finally:
+        win.destroy()
+
+
+def test_installed_selection_bar_tracks_row_selection(temp_db):
+    from ulum.gui.models import InstalledAppItem
+
+    _Gtk, _Adw, win = _create_window()
+    try:
+        win.inst_store.splice(0, win.inst_store.get_n_items(), [])
+        assert win.inst_selection_bar.get_reveal_child() is False
+        assert win.inst_selection_bar.count_label.get_text() == "0 selected"
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert btn.get_sensitive() is False
+
+        win.inst_store.splice(
+            0,
+            0,
+            [InstalledAppItem("apt:vim", "Vim", "apt", "system", "9.0", kind_label="App")],
+        )
+        # Nothing auto-selected until the user selects a row
+        assert win.inst_selection.get_selected_item() is None
+        assert win.inst_selection_bar.get_reveal_child() is False
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert btn.get_sensitive() is False
+
+        win.inst_selection.set_selected(0)
+        assert win.inst_selection_bar.get_reveal_child() is True
+        assert win.inst_selection_bar.count_label.get_text() == "1 selected"
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert btn.get_sensitive() is True
+
+        # Filtering out all rows clears selection and hides/disables single-row actions
+        win.search_entry.set_text("nonexistent-package-xyz")
+        win.search_entry.emit("search-changed")
+        assert win.inst_selection.get_selected_item() is None
+        assert win.inst_selection_bar.get_reveal_child() is False
+        assert win.inst_selection_bar.count_label.get_text() == "0 selected"
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert btn.get_sensitive() is False
+
+        win.search_entry.set_text("")
+        win.search_entry.emit("search-changed")
+        assert win.inst_sort_model.get_n_items() == 1
+        assert win.inst_selection_bar.get_reveal_child() is False
+
+        win.inst_selection.set_selected(0)
+        assert win.inst_selection.get_selected_item() is not None
+        assert win.inst_selection_bar.get_reveal_child() is True
+        for btn in (win.btn_uninstall, win.btn_complete_uninstall, win.btn_inspect_deps):
+            assert btn.get_sensitive() is True
+    finally:
+        win.destroy()

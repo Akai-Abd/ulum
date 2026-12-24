@@ -11,6 +11,7 @@ from ulum.gui.models import InstalledAppItem
 from ulum.gui.widgets import (
     KIND_OPTIONS,
     SOURCE_OPTIONS,
+    SelectionBar,
     _make_action_bar,
     _make_button,
     _make_sorter,
@@ -29,33 +30,43 @@ def build_installed_view(win: "MainWindow") -> None:
     box.set_margin_start(14)
     box.set_margin_end(14)
 
-    filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    tbar = _make_action_bar()
+    win.btn_integrate_appimages = _make_button(
+        "Integrate AppImages", "list-add-symbolic", suggested=True
+    )
+    win.btn_integrate_appimages.connect("clicked", lambda _b: win.on_integrate_appimages_clicked())
+    tbar.append(win.btn_integrate_appimages)
+    box.append(tbar)
+
+    win.inst_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     win.search_entry = Gtk.SearchEntry()
     win.search_entry.set_placeholder_text("Search installed software...")
     win.search_entry.set_hexpand(True)
     win.search_entry.connect(
         "search-changed", lambda _e: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
     )
-    filter_bar.append(win.search_entry)
+    win.inst_filter_bar.append(win.search_entry)
 
     win.source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
     win.source_dropdown.connect(
         "notify::selected", lambda *_a: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
     )
-    filter_bar.append(win.source_dropdown)
+    win.inst_filter_bar.append(win.source_dropdown)
 
     win.kind_dropdown = Gtk.DropDown.new(Gtk.StringList.new(KIND_OPTIONS), None)
     win.kind_dropdown.connect(
         "notify::selected", lambda *_a: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
     )
-    filter_bar.append(win.kind_dropdown)
-    box.append(filter_bar)
+    win.inst_filter_bar.append(win.kind_dropdown)
+    box.append(win.inst_filter_bar)
 
     win.inst_store = Gio.ListStore.new(InstalledAppItem)
     win.inst_filter = Gtk.CustomFilter.new(win._inst_filter_func)
     win.inst_filter_model = Gtk.FilterListModel.new(win.inst_store, win.inst_filter)
     win.inst_sort_model = Gtk.SortListModel.new(win.inst_filter_model, None)
     win.inst_selection = Gtk.SingleSelection.new(win.inst_sort_model)
+    win.inst_selection.set_autoselect(False)
+    win.inst_selection.set_can_unselect(True)
 
     win.inst_view = Gtk.ColumnView.new(win.inst_selection)
     win.inst_view.set_show_column_separators(False)
@@ -117,24 +128,25 @@ def build_installed_view(win: "MainWindow") -> None:
     win.inst_stack.set_visible_child_name("empty")
     box.append(win.inst_stack)
 
-    act_bar = _make_action_bar()
-    btn_uninstall = _make_button("Standard Uninstall", "user-trash-symbolic")
-    btn_uninstall.connect("clicked", lambda _b: win.on_remove_clicked(complete=False))
-    act_bar.append(btn_uninstall)
+    win.inst_selection_bar = SelectionBar()
+    win.btn_uninstall = _make_button("Standard Uninstall", "user-trash-symbolic")
+    win.btn_uninstall.connect("clicked", lambda _b: win.on_remove_clicked(complete=False))
+    win.inst_selection_bar.add_action(win.btn_uninstall)
 
-    btn_complete = _make_button(
+    win.btn_complete_uninstall = _make_button(
         "Complete Uninstall", "edit-delete-symbolic", destructive=True
     )
-    btn_complete.connect("clicked", lambda _b: win.on_remove_clicked(complete=True))
-    act_bar.append(btn_complete)
+    win.btn_complete_uninstall.connect("clicked", lambda _b: win.on_remove_clicked(complete=True))
+    win.inst_selection_bar.add_action(win.btn_complete_uninstall)
 
-    btn_deps = _make_button("Inspect Dependencies", "dialog-information-symbolic")
-    btn_deps.connect("clicked", lambda _b: win.on_inspect_deps_clicked())
-    act_bar.append(btn_deps)
+    win.btn_inspect_deps = _make_button("Inspect Dependencies", "dialog-information-symbolic")
+    win.btn_inspect_deps.connect("clicked", lambda _b: win.on_inspect_deps_clicked())
+    win.inst_selection_bar.add_action(win.btn_inspect_deps)
+    box.append(win.inst_selection_bar)
 
-    btn_integrate = _make_button("Integrate AppImages", "list-add-symbolic", suggested=True)
-    btn_integrate.connect("clicked", lambda _b: win.on_integrate_appimages_clicked())
-    act_bar.append(btn_integrate)
-    box.append(act_bar)
+    win.inst_selection.connect(
+        "notify::selected-item", lambda *_a: win._update_installed_selected_state()
+    )
+    win._update_installed_selected_state()
 
     win.view_stack.add_named(box, "installed")

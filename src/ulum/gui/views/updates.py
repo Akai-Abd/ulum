@@ -11,6 +11,7 @@ from ulum.gui.models import UpdateItem
 from ulum.gui.widgets import (
     SOURCE_OPTIONS,
     URGENCY_OPTIONS,
+    SelectionBar,
     _make_action_bar,
     _make_button,
     _make_check_column,
@@ -41,19 +42,6 @@ def build_updates_view(win: "MainWindow") -> None:
     win.btn_sec_only.connect("clicked", lambda _b: win.on_update_security_only_clicked())
     tbar.append(win.btn_sec_only)
 
-    win.btn_update_selected = _make_button("Update Selected", "emblem-default-symbolic")
-    win.btn_update_selected.set_sensitive(False)
-    win.btn_update_selected.connect("clicked", lambda _b: win.on_update_selected_clicked())
-    tbar.append(win.btn_update_selected)
-
-    win.btn_hold_selected = _make_button("Hold", "changes-prevent-symbolic")
-    win.btn_hold_selected.connect("clicked", lambda _b: win.on_hold_selected_clicked())
-    tbar.append(win.btn_hold_selected)
-
-    win.btn_changelog = _make_button("Inspect Changelog", "text-x-generic-symbolic")
-    win.btn_changelog.connect("clicked", lambda _b: win.on_inspect_changelog_clicked())
-    tbar.append(win.btn_changelog)
-
     win.btn_update_all = _make_button(
         "Update All", "software-update-available-symbolic", suggested=True
     )
@@ -61,23 +49,23 @@ def build_updates_view(win: "MainWindow") -> None:
     tbar.append(win.btn_update_all)
     box.append(tbar)
 
-    upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    win.upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     win.chk_upd_select_all = Gtk.CheckButton(label="Select all")
     win.chk_upd_select_all.connect("toggled", win._on_upd_select_all_toggled)
-    upd_filter_bar.append(win.chk_upd_select_all)
+    win.upd_filter_bar.append(win.chk_upd_select_all)
+
+    def _on_upd_filter_changed(*_args) -> None:
+        win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        win._update_selected_count_label()
 
     win.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
-    win.upd_source_dropdown.connect(
-        "notify::selected", lambda *_a: win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
-    )
-    upd_filter_bar.append(win.upd_source_dropdown)
+    win.upd_source_dropdown.connect("notify::selected", _on_upd_filter_changed)
+    win.upd_filter_bar.append(win.upd_source_dropdown)
 
     win.upd_urgency_dropdown = Gtk.DropDown.new(Gtk.StringList.new(URGENCY_OPTIONS), None)
-    win.upd_urgency_dropdown.connect(
-        "notify::selected", lambda *_a: win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
-    )
-    upd_filter_bar.append(win.upd_urgency_dropdown)
-    box.append(upd_filter_bar)
+    win.upd_urgency_dropdown.connect("notify::selected", _on_upd_filter_changed)
+    win.upd_filter_bar.append(win.upd_urgency_dropdown)
+    box.append(win.upd_filter_bar)
 
     win.upd_store = Gio.ListStore.new(UpdateItem)
     win.upd_filter = Gtk.CustomFilter.new(win._upd_filter_func)
@@ -152,5 +140,21 @@ def build_updates_view(win: "MainWindow") -> None:
     win.lbl_upd_summary.add_css_class("dim-label")
     win.lbl_upd_summary.set_xalign(0)
     box.append(win.lbl_upd_summary)
+
+    win.upd_selection_bar = SelectionBar()
+    win.btn_update_selected = _make_button(
+        "Update Selected", "emblem-default-symbolic", suggested=True
+    )
+    win.btn_update_selected.connect("clicked", lambda _b: win.on_update_selected_clicked())
+    win.upd_selection_bar.add_action(win.btn_update_selected)
+
+    win.btn_hold_selected = _make_button("Hold", "changes-prevent-symbolic")
+    win.btn_hold_selected.connect("clicked", lambda _b: win.on_hold_selected_clicked())
+    win.upd_selection_bar.add_action(win.btn_hold_selected)
+
+    win.btn_changelog = _make_button("Inspect Changelog", "text-x-generic-symbolic")
+    win.btn_changelog.connect("clicked", lambda _b: win.on_inspect_changelog_clicked())
+    win.upd_selection_bar.add_action(win.btn_changelog)
+    box.append(win.upd_selection_bar)
 
     win.view_stack.add_named(box, "updates")
