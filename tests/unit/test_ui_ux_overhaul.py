@@ -35,11 +35,19 @@ def _css_block(css: str, selector: str) -> str:
 
 
 def _create_window():
+    from unittest.mock import patch
+
     Gtk, Adw = _load_gtk()
     from ulum.gui.window import MainWindow
 
     try:
-        win = MainWindow()
+        # Prevent ~40 headless tests from leaking unjoined startup daemon threads
+        # (live SystemDoctor/sqlite3 workers that triggered SIGSEGV in Python 3.14 CI).
+        with (
+            patch.object(MainWindow, "_refresh_home_async", return_value=None),
+            patch.object(MainWindow, "_auto_check_updates_async", return_value=None),
+        ):
+            win = MainWindow()
     except Exception as exc:
         pytest.skip(f"GTK4 display not available: {exc}")
     return Gtk, Adw, win
