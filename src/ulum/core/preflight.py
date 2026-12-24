@@ -21,6 +21,7 @@ LINUX_COMM_MAX_LEN = 15
 _YES_RE = re.compile(r"\byes\b", re.IGNORECASE)
 _NO_RE = re.compile(r"\bno\b", re.IGNORECASE)
 _UINT32_RE = re.compile(r"<uint32\s+(\d+)>")
+_UPOWER_POWER_SUPPLY_RE = re.compile(r"^\s*power\s+supply:\s*(yes|no)\b", re.IGNORECASE)
 _UPOWER_ONLINE_RE = re.compile(r"^\s*online:\s*(yes|no)\b", re.IGNORECASE)
 _UPOWER_PERCENT_RE = re.compile(r"^\s*percentage:\s*(\d+)%", re.IGNORECASE)
 
@@ -40,6 +41,7 @@ def check_metered_connection() -> dict[str, Any]:
             result = run_cmd(
                 ["nmcli", "-t", "-f", "GENERAL.METERED", "dev", "show"],
                 timeout=5,
+                env={"LC_ALL": "C"},
             )
             if result.returncode == 0:
                 lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
@@ -95,15 +97,30 @@ def _parse_upower_output(output: str) -> tuple[Optional[bool], Optional[int]]:
     battery_percents: list[int] = []
     section: Optional[str] = None
     skip_device = False
+    device_power_supply: Optional[bool] = None
+    device_battery_percents: list[int] = []
+
+    def _flush_device() -> None:
+        if device_battery_percents and device_power_supply is not False:
+            battery_percents.extend(device_battery_percents)
 
     for raw_line in output.splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("Device:"):
+            _flush_device()
             section = None
             skip_device = "DisplayDevice" in stripped
+            device_power_supply = None
+            device_battery_percents = []
             continue
         if skip_device:
             continue
+
+        ps_match = _UPOWER_POWER_SUPPLY_RE.match(raw_line)
+        if ps_match:
+            device_power_supply = ps_match.group(1).lower() == "yes"
+            continue
+
         if stripped == "line-power":
             section = "line-power"
             continue
@@ -120,7 +137,9 @@ def _parse_upower_output(output: str) -> tuple[Optional[bool], Optional[int]]:
             if match:
                 pct = int(match.group(1))
                 if 0 <= pct <= 100:
-                    battery_percents.append(pct)
+                    device_battery_percents.append(pct)
+
+    _flush_device()
 
     on_ac: Optional[bool] = None
     if mains_online:
@@ -156,6 +175,12 @@ def check_power_state(power_supply_dir: Path = DEFAULT_POWER_SUPPLY_DIR) -> dict
                 mains_online.append(False)
         elif supply_type == "battery":
             try:
+                scope = (entry / "scope").read_text(encoding="utf-8").strip().lower()
+            except (OSError, UnicodeDecodeError):
+                scope = ""
+            if scope == "device":
+                continue
+            try:
                 raw_capacity = (entry / "capacity").read_text(encoding="utf-8").strip()
                 capacity = int(raw_capacity)
             except (OSError, UnicodeDecodeError, ValueError):
@@ -170,7 +195,7 @@ def check_power_state(power_supply_dir: Path = DEFAULT_POWER_SUPPLY_DIR) -> dict
 
     if power_supply_dir == DEFAULT_POWER_SUPPLY_DIR and command_exists("upower"):
         try:
-            result = run_cmd(["upower", "-d"], timeout=5)
+            result = run_cmd(["upower", "-d"], timeout=5, env={"LC_ALL": "C"})
             if result.returncode == 0:
                 on_ac, battery_percent = _parse_upower_output(result.stdout)
                 if on_ac is not None or battery_percent is not None:

@@ -389,3 +389,74 @@ def test_evaluate_preflight_running_apt_and_flatpak_are_informational():
         report = evaluate_preflight(["apt:firefox", "flatpak:org.gimp.GIMP"], total_download_bytes=1024)
     assert len(report["warnings"]) == 2
     assert report["has_critical_warning"] is False
+
+
+def test_check_power_state_skips_sysfs_device_scope_batteries(tmp_path: Path):
+    ac = tmp_path / "AC"
+    ac.mkdir()
+    (ac / "type").write_text("Mains\n", encoding="utf-8")
+    (ac / "online").write_text("0\n", encoding="utf-8")
+
+    mouse = tmp_path / "hidpp_battery_0"
+    mouse.mkdir()
+    (mouse / "type").write_text("Battery\n", encoding="utf-8")
+    (mouse / "scope").write_text("Device\n", encoding="utf-8")
+    (mouse / "capacity").write_text("5\n", encoding="utf-8")
+
+    sys_bat = tmp_path / "BAT0"
+    sys_bat.mkdir()
+    (sys_bat / "type").write_text("Battery\n", encoding="utf-8")
+    (sys_bat / "scope").write_text("System\n", encoding="utf-8")
+    (sys_bat / "capacity").write_text("72\n", encoding="utf-8")
+
+    legacy_bat = tmp_path / "BAT1"
+    legacy_bat.mkdir()
+    (legacy_bat / "type").write_text("Battery\n", encoding="utf-8")
+    (legacy_bat / "capacity").write_text("60\n", encoding="utf-8")
+
+    state = check_power_state(power_supply_dir=tmp_path)
+    assert state["on_ac"] is False
+    assert state["battery_percent"] == 60
+    assert state["source"] == "sysfs"
+
+
+def test_check_power_state_upower_skips_non_power_supply_batteries():
+    upower_output = (
+        "Device: /org/freedesktop/UPower/devices/line_power_AC\n"
+        "  power supply:         yes\n"
+        "  line-power\n"
+        "    online:              no\n"
+        "Device: /org/freedesktop/UPower/devices/mouse_hidpp_battery_0\n"
+        "  power supply:         no\n"
+        "  battery\n"
+        "    percentage:          10%\n"
+        "Device: /org/freedesktop/UPower/devices/battery_BAT0\n"
+        "  power supply:         yes\n"
+        "  battery\n"
+        "    percentage:          68%\n"
+    )
+    with patch("ulum.core.preflight.Path.exists", return_value=False), \
+         patch("ulum.core.preflight.command_exists", return_value=True), \
+         patch(
+             "ulum.core.preflight.run_cmd",
+             return_value=subprocess.CompletedProcess(["upower"], 0, upower_output, ""),
+         ) as mock_run:
+        state = check_power_state()
+
+    assert state["on_ac"] is False
+    assert state["battery_percent"] == 68
+    assert state["source"] == "upower"
+    assert mock_run.call_args.kwargs.get("env") == {"LC_ALL": "C"}
+
+
+def test_check_metered_connection_pins_lc_all_c_for_nmcli():
+    with patch("ulum.core.preflight.command_exists", return_value=True), \
+         patch(
+             "ulum.core.preflight.run_cmd",
+             return_value=subprocess.CompletedProcess(["nmcli"], 0, "yes\n", ""),
+         ) as mock_run:
+        res = check_metered_connection()
+
+    assert res["metered"] is True
+    assert mock_run.call_args.kwargs.get("env") == {"LC_ALL": "C"}
+
