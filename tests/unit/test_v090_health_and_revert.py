@@ -986,30 +986,138 @@ def test_gui_history_version_transition_can_revert_and_health_diff_alert(tmp_pat
             win.reload_history_data()
             assert win.btn_hist_revert.get_sensitive() is False
 
-            # Verify health-diff alert surfaces new failed units
+            # Verify health-diff warning formatting and stale reset
             win.orchestrator._last_health_diff = {
                 "new_failed_units": ["docker.service", "caddy.service"],
                 "resolved_units": [],
                 "kernel_changed": False,
                 "has_regression": True,
             }
-            with patch("ulum.gui.window.show_info_dialog") as mock_info:
-                win._maybe_show_health_diff_alert()
+            consumed = win._consume_health_diff()
+            assert win.orchestrator._last_health_diff is None
+            warning_txt = win._format_health_diff_warning(consumed)
+            assert "Health Warning" in warning_txt
+            assert "docker.service" in warning_txt and "caddy.service" in warning_txt
+
+            # Subsequent consume without new regression produces no warning
+            assert win._consume_health_diff() is None
+            assert win._format_health_diff_warning(None) == ""
+            assert (
+                win._format_health_diff_warning(
+                    {
+                        "new_failed_units": [],
+                        "resolved_units": [],
+                        "kernel_changed": False,
+                        "has_regression": False,
+                    }
+                )
+                == ""
+            )
+        finally:
+            win.destroy()
+    except Exception as e:
+        if "display" in str(e).lower():
+            pytest.skip(f"GTK4 display not available: {e}")
+        raise
+
+
+def test_gui_update_selected_aggregates_health_diff_single_dialog_and_clears_stale():
+    import threading
+    import pytest
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.core.models import ExecutionResult
+        from ulum.gui.models import UpdateItem
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        with (
+            patch.object(MainWindow, "_refresh_home_async"),
+            patch.object(MainWindow, "_auto_check_updates_async"),
+        ):
+            win = MainWindow()
+        try:
+            items = [
+                UpdateItem("snap", "system", "pkg1", "snap:pkg1", "Normal", "1.0", "1.1", selected=True),
+                UpdateItem("snap", "system", "pkg2", "snap:pkg2", "Normal", "2.0", "2.1", selected=True),
+            ]
+            # Seed stale regression BEFORE running updates
+            win.orchestrator._last_health_diff = {
+                "has_regression": True,
+                "new_failed_units": ["stale.service"],
+            }
+
+            diffs_by_target = {
+                "snap:pkg1": {"has_regression": True, "new_failed_units": ["nginx.service", "alpha.timer"]},
+                "snap:pkg2": {"has_regression": False, "new_failed_units": []},
+            }
+
+            def fake_execute(targets, **_kwargs):
+                qid = targets[0]
+                win.orchestrator._last_health_diff = diffs_by_target[qid]
+                return [("snap", ExecutionResult(True, 0, f"updated {qid}"))]
+
+            def run_stream_sync(_label, task, done):
+                res = task(lambda _l: None, threading.Event())
+                done(res, None)
+
+            with (
+                patch.object(win, "_get_target_update_items", return_value=items),
+                patch.object(win, "_preflight_info", return_value=(0, False, False)),
+                patch.object(win, "_snapshot_preflight_tool", return_value=None),
+                patch.object(win, "_confirm_or_proceed_update", side_effect=lambda **kw: kw["on_confirm_options"](False)),
+                patch.object(win, "_sync_after_update", side_effect=lambda r: r),
+                patch.object(win, "reload_updates_data"),
+                patch.object(win, "reload_installed_data"),
+                patch.object(win, "reload_history_data"),
+                patch.object(win, "run_operation_stream", side_effect=run_stream_sync),
+                patch.object(win.orchestrator, "execute_updates", side_effect=fake_execute),
+                patch("ulum.gui.window.get_reboot_status", return_value={"required": False, "packages": []}),
+                patch("ulum.gui.window.show_info_dialog") as mock_info,
+                patch("ulum.gui.window.show_error_dialog") as mock_err,
+            ):
+                win.on_update_selected_clicked()
+
+            # Single combined dialog containing both completion summary AND pkg1's regression units (no stale.service!)
+            mock_err.assert_not_called()
             mock_info.assert_called_once()
             _, heading, body = mock_info.call_args.args
-            assert "Health" in heading
-            assert "docker.service" in body and "caddy.service" in body
+            assert heading == "Update Complete"
+            assert "Successfully updated 2 package(s)." in body
+            assert "alpha.timer" in body and "nginx.service" in body
+            assert "stale.service" not in body
+            assert win.orchestrator._last_health_diff is None
 
-            # No regression -> no dialog
+            # Subsequent clean run must NOT re-alert stale regression
             win.orchestrator._last_health_diff = {
-                "new_failed_units": [],
-                "resolved_units": [],
-                "kernel_changed": False,
-                "has_regression": False,
+                "has_regression": True,
+                "new_failed_units": ["stale-before-snap.service"],
             }
-            with patch("ulum.gui.window.show_info_dialog") as mock_info:
-                assert win._maybe_show_health_diff_alert() is None
-            mock_info.assert_not_called()
+            with (
+                patch.object(win, "_get_target_update_items", return_value=[items[0]]),
+                patch.object(win, "_preflight_info", return_value=(0, False, False)),
+                patch.object(win, "_snapshot_preflight_tool", return_value="timeshift"),
+                patch.object(win, "_confirm_or_proceed_update", side_effect=lambda **kw: kw["on_confirm_options"](True)),
+                patch.object(win, "reload_updates_data"),
+                patch.object(win, "reload_installed_data"),
+                patch.object(win, "reload_history_data"),
+                patch.object(win, "run_operation_stream", side_effect=run_stream_sync),
+                patch("ulum.gui.window.KernelCleaner.create_snapshot", return_value=ExecutionResult(False, 1, stderr="snap failed", error_summary="snap failed")),
+                patch("ulum.gui.window.show_info_dialog") as mock_info2,
+                patch("ulum.gui.window.show_error_dialog") as mock_err2,
+            ):
+                win.on_update_selected_clicked()
+
+            mock_info2.assert_not_called()
+            mock_err2.assert_called_once()
+            _, _, err_body = mock_err2.call_args.args
+            assert "stale-before-snap.service" not in err_body
+            assert win.orchestrator._last_health_diff is None
         finally:
             win.destroy()
     except Exception as e:

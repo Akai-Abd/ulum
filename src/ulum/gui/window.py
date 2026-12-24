@@ -1691,41 +1691,56 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
         def proceed() -> None:
+            run_health_diff: List[Optional[Dict[str, Any]]] = [None]
+
             def task(on_line, cancel_event):
-                return self._sync_after_update(
-                    self.orchestrator.execute_updates(
-                        targets=sec_targets,
-                        dry_run=False,
-                        on_line=on_line,
-                        cancel_event=cancel_event,
-                        target_scopes=sec_scopes,
+                self.orchestrator._last_health_diff = None
+                try:
+                    return self._sync_after_update(
+                        self.orchestrator.execute_updates(
+                            targets=sec_targets,
+                            dry_run=False,
+                            on_line=on_line,
+                            cancel_event=cancel_event,
+                            target_scopes=sec_scopes,
+                        )
                     )
-                )
+                finally:
+                    run_health_diff[0] = self._consume_health_diff()
 
             def done(results, error):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
+                health_diff = self._consume_health_diff(run_health_diff[0])
+                health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Security update cancelled.")
-                elif error:
-                    show_error_dialog(self, "Update Failed", str(error))
+                    return
+                if health_warning:
+                    self.toast("New failed systemd unit(s) detected after update.")
+                if error:
+                    body = str(error)
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
                     err_msg = "\n".join(
                         f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
                         for r in failed
                     )
-                    show_error_dialog(
-                        self, "Update Failed", err_msg or "No security updates were applied."
-                    )
+                    body = err_msg or "No security updates were applied."
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 else:
                     msg = f"Processed {len(sec_targets)} security update(s)."
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
+                    if health_warning:
+                        msg = f"{msg}\n\n{health_warning}"
                     show_info_dialog(self, "Security Updates Complete", msg)
-                if not self._is_cancelled_result(results):
-                    self._maybe_show_health_diff_alert()
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
@@ -1759,7 +1774,10 @@ class MainWindow(Adw.ApplicationWindow):
         snap_tool = self._snapshot_preflight_tool()
 
         def proceed(take_snapshot: bool = False) -> None:
+            run_health_diff: List[Optional[Dict[str, Any]]] = [None]
+
             def task(on_line, cancel_event):
+                self.orchestrator._last_health_diff = None
                 if take_snapshot and snap_tool:
                     snap_res = KernelCleaner.create_snapshot(
                         tool=snap_tool,
@@ -1771,49 +1789,78 @@ class MainWindow(Adw.ApplicationWindow):
                         return [("snapshot", snap_res)]
 
                 all_results = []
-                for it in items:
-                    if cancel_event.is_set():
-                        break
-                    qid = it.qualified_id
-                    GLib.idle_add(self._set_update_row_status, [qid], "Updating...")
-                    res_list = self.orchestrator.execute_updates(
-                        targets=[qid],
-                        dry_run=False,
-                        on_line=on_line,
-                        cancel_event=cancel_event,
-                        target_scopes={qid: it.source_scope},
-                    )
-                    ok = bool(res_list) and all(r[1].success for r in res_list)
-                    GLib.idle_add(
-                        self._set_update_row_status,
-                        [qid],
-                        "Done" if ok else "Failed",
-                    )
-                    all_results.extend(res_list)
+                aggregated_failed_units: set[str] = set()
+                had_regression = False
+                try:
+                    for it in items:
+                        if cancel_event.is_set():
+                            break
+                        qid = it.qualified_id
+                        GLib.idle_add(self._set_update_row_status, [qid], "Updating...")
+                        self.orchestrator._last_health_diff = None
+                        try:
+                            res_list = self.orchestrator.execute_updates(
+                                targets=[qid],
+                                dry_run=False,
+                                on_line=on_line,
+                                cancel_event=cancel_event,
+                                target_scopes={qid: it.source_scope},
+                            )
+                        finally:
+                            iter_diff = self._consume_health_diff()
+                            if isinstance(iter_diff, dict) and iter_diff.get("has_regression"):
+                                had_regression = True
+                                aggregated_failed_units.update(
+                                    str(u) for u in (iter_diff.get("new_failed_units") or [])
+                                )
+                        ok = bool(res_list) and all(r[1].success for r in res_list)
+                        GLib.idle_add(
+                            self._set_update_row_status,
+                            [qid],
+                            "Done" if ok else "Failed",
+                        )
+                        all_results.extend(res_list)
+                finally:
+                    if had_regression:
+                        run_health_diff[0] = {
+                            "has_regression": True,
+                            "new_failed_units": sorted(aggregated_failed_units),
+                        }
                 return self._sync_after_update(all_results)
 
             def done(results, error):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
+                health_diff = self._consume_health_diff(run_health_diff[0])
+                health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Update cancelled.")
-                elif error:
-                    show_error_dialog(self, "Update Failed", str(error))
+                    return
+                if health_warning:
+                    self.toast("New failed systemd unit(s) detected after update.")
+                if error:
+                    body = str(error)
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
                     err_msg = "\n".join(
                         f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
                         for r in failed
                     )
-                    show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
+                    body = err_msg or "No updates were applied."
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 else:
                     msg = f"Successfully updated {len(target_ids)} package(s)."
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
+                    if health_warning:
+                        msg = f"{msg}\n\n{health_warning}"
                     show_info_dialog(self, "Update Complete", msg)
-                if not self._is_cancelled_result(results):
-                    self._maybe_show_health_diff_alert()
 
             label = (
                 f"Updating {target_ids[0]}"
@@ -1856,7 +1903,10 @@ class MainWindow(Adw.ApplicationWindow):
         snap_tool = self._snapshot_preflight_tool()
 
         def proceed(take_snapshot: bool = False) -> None:
+            run_health_diff: List[Optional[Dict[str, Any]]] = [None]
+
             def task(on_line, cancel_event):
+                self.orchestrator._last_health_diff = None
                 if take_snapshot and snap_tool:
                     snap_res = KernelCleaner.create_snapshot(
                         tool=snap_tool,
@@ -1867,37 +1917,49 @@ class MainWindow(Adw.ApplicationWindow):
                     if not snap_res.success:
                         return [("snapshot", snap_res)]
                 GLib.idle_add(self._set_update_row_status, all_ids, "Updating...")
-                results = self._sync_after_update(
-                    self.orchestrator.execute_updates(
-                        dry_run=False, on_line=on_line, cancel_event=cancel_event
+                try:
+                    results = self._sync_after_update(
+                        self.orchestrator.execute_updates(
+                            dry_run=False, on_line=on_line, cancel_event=cancel_event
+                        )
                     )
-                )
+                finally:
+                    run_health_diff[0] = self._consume_health_diff()
                 return results
 
             def done(results, error):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
+                health_diff = self._consume_health_diff(run_health_diff[0])
+                health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Update cancelled.")
-                elif error:
-                    show_error_dialog(self, "Update Failed", str(error))
+                    return
+                if health_warning:
+                    self.toast("New failed systemd unit(s) detected after update.")
+                if error:
+                    body = str(error)
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
                     err_msg = "\n".join(
                         f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update failed'}"
                         for r in failed
                     )
-                    show_error_dialog(
-                        self, "Update Failed", err_msg or "No updates were processed."
-                    )
+                    body = err_msg or "No updates were processed."
+                    if health_warning:
+                        body = f"{body}\n\n{health_warning}"
+                    show_error_dialog(self, "Update Failed", body)
                 else:
                     msg = "All pending updates finished successfully."
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
+                    if health_warning:
+                        msg = f"{msg}\n\n{health_warning}"
                     show_info_dialog(self, "Updates Complete", msg)
-                if not self._is_cancelled_result(results):
-                    self._maybe_show_health_diff_alert()
 
             self.run_operation_stream("Updating All Software", task, done)
 
@@ -2729,19 +2791,25 @@ class MainWindow(Adw.ApplicationWindow):
             return isinstance(prev_commit, str) and bool(_COMMIT_SHA_RE.fullmatch(prev_commit))
         return False
 
-    def _maybe_show_health_diff_alert(self) -> Optional[Adw.AlertDialog]:
-        diff = getattr(self.orchestrator, "_last_health_diff", None)
-        if not (isinstance(diff, dict) and diff.get("has_regression")):
-            return None
-        units = [str(u) for u in (diff.get("new_failed_units") or [])]
+    def _consume_health_diff(
+        self, override: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        diff = override if override is not None else getattr(self.orchestrator, "_last_health_diff", None)
+        self.orchestrator._last_health_diff = None
+        return diff if isinstance(diff, dict) else None
+
+    @staticmethod
+    def _format_health_diff_warning(health_diff: Optional[Dict[str, Any]]) -> str:
+        if not (isinstance(health_diff, dict) and health_diff.get("has_regression")):
+            return ""
+        units = [str(u) for u in (health_diff.get("new_failed_units") or [])]
         units_txt = "\n".join(f"• {u}" for u in units) if units else "• Unknown unit"
-        msg = (
-            "Systemd reported new failed unit(s) after updating:\n\n"
+        return (
+            "Post-Update Health Warning:\n"
+            "Systemd reported new failed unit(s) after updating:\n"
             f"{units_txt}\n\n"
             "Check History to revert supported Snap/Flatpak updates if needed."
         )
-        self.toast("New failed systemd unit(s) detected after update.")
-        return show_info_dialog(self, "Post-Update Health Warning", msg)
 
     def _sync_history_revert_button(self) -> None:
         if not hasattr(self, "btn_hist_revert"):
