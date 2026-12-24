@@ -1,0 +1,101 @@
+"""View 3: Leftovers & Cleanup view builder."""
+from typing import TYPE_CHECKING
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, Gtk
+
+from ulum.gui.models import LeftoverItem
+from ulum.gui.widgets import (
+    _make_action_bar,
+    _make_button,
+    _make_check_column,
+    _make_text_column,
+)
+
+if TYPE_CHECKING:
+    from ulum.gui.window import MainWindow
+
+
+def build_leftovers_view(win: "MainWindow") -> None:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.set_margin_top(12)
+    box.set_margin_bottom(12)
+    box.set_margin_start(14)
+    box.set_margin_end(14)
+
+    tbar = _make_action_bar()
+    btn_scan = _make_button("Find Residual Files", "system-search-symbolic")
+    btn_scan.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
+    tbar.append(btn_scan)
+
+    btn_clean = _make_button(
+        "Clean Verified Leftovers", "user-trash-symbolic", destructive=True
+    )
+    btn_clean.connect("clicked", lambda _b: win.on_clean_leftovers_clicked())
+    tbar.append(btn_clean)
+
+    btn_clean_sel = _make_button("Delete Selected", "edit-delete-symbolic")
+    btn_clean_sel.connect("clicked", lambda _b: win.on_clean_selected_leftover_clicked())
+    tbar.append(btn_clean_sel)
+
+    btn_ignore_sel = _make_button("Ignore Selected", "action-unavailable-symbolic")
+    btn_ignore_sel.connect("clicked", lambda _b: win.on_ignore_selected_leftover_clicked())
+    tbar.append(btn_ignore_sel)
+
+    btn_orphans = _make_button("Clean Orphans & Cache", "edit-clear-all-symbolic")
+    btn_orphans.connect("clicked", lambda _b: win.on_clean_system_clicked())
+    tbar.append(btn_orphans)
+
+    btn_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
+    btn_kernels.connect("clicked", lambda _b: win.on_clean_kernels_clicked())
+    tbar.append(btn_kernels)
+    box.append(tbar)
+
+    win.leftover_store = Gio.ListStore.new(LeftoverItem)
+    win.leftover_selection = Gtk.SingleSelection.new(win.leftover_store)
+
+    win.leftover_view = Gtk.ColumnView.new(win.leftover_selection)
+    win.leftover_view.set_show_column_separators(False)
+    win.leftover_view.set_show_row_separators(True)
+    win.leftover_view.append_column(_make_check_column())
+    win.leftover_view.append_column(
+        _make_text_column("Residual Path", "path", expand=True, monospace=True)
+    )
+    win.leftover_view.append_column(_make_text_column("Type", "candidate_type"))
+    win.leftover_view.append_column(_make_text_column("Confidence", "confidence"))
+    win.leftover_view.append_column(_make_text_column("Est. Size", "size_label"))
+    win.leftover_view.append_column(_make_text_column("Evidence", "evidence", expand=True))
+
+    win.chk_leftover_select_all = Gtk.CheckButton(label="Select all leftovers")
+    win.chk_leftover_select_all.connect("toggled", win._on_leftover_select_all_toggled)
+    box.append(win.chk_leftover_select_all)
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_vexpand(True)
+    scroller.add_css_class("card")
+    scroller.set_child(win.leftover_view)
+
+    win.leftover_stack = Gtk.Stack()
+    win.leftover_stack.set_vexpand(True)
+    win.leftover_stack.add_named(scroller, "list")
+    left_empty = Adw.StatusPage(
+        icon_name="user-trash-symbolic",
+        title="No Leftovers Found",
+        description="Scan your system to discover orphaned config, cache, and data folders.",
+    )
+    btn_empty_scan = _make_button("Find Residual Files", "system-search-symbolic", suggested=True)
+    btn_empty_scan.set_halign(Gtk.Align.CENTER)
+    btn_empty_scan.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
+    left_empty.set_child(btn_empty_scan)
+    win.leftover_stack.add_named(left_empty, "empty")
+    win.leftover_store.connect(
+        "items-changed",
+        lambda m, *_: win.leftover_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+    )
+    win.leftover_stack.set_visible_child_name("empty")
+    box.append(win.leftover_stack)
+
+    win.view_stack.add_named(box, "leftovers")

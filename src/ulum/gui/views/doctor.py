@@ -1,0 +1,50 @@
+"""View 4: Diagnostics (System Doctor) view builder."""
+from typing import TYPE_CHECKING
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw
+
+from ulum.db.migrations import CURRENT_SCHEMA_VERSION
+from ulum.gui.widgets import _make_action_bar, _make_button
+
+if TYPE_CHECKING:
+    from ulum.gui.window import MainWindow
+
+
+def build_doctor_view(win: "MainWindow") -> None:
+    page = Adw.PreferencesPage()
+
+    actions_group = Adw.PreferencesGroup(title="Repair Actions")
+    act_bar = _make_action_bar()
+    btn_run = _make_button("Run Diagnostics", "view-refresh-symbolic", suggested=True)
+    btn_run.connect("clicked", lambda _b: win.reload_doctor_data())
+    act_bar.append(btn_run)
+
+    btn_fix = _make_button("Fix 404 Repos", "tools-check-symbolic")
+    btn_fix.connect("clicked", lambda _b: win.on_fix_repos_clicked())
+    act_bar.append(btn_fix)
+
+    btn_restore = _make_button("Restore Repo Backups", "edit-undo-symbolic")
+    btn_restore.connect("clicked", lambda _b: win.on_restore_repos_clicked())
+    act_bar.append(btn_restore)
+
+    btn_locks = _make_button("Repair Stale Locks", "system-lock-screen-symbolic")
+    btn_locks.connect("clicked", lambda _b: win.on_repair_locks_clicked())
+    act_bar.append(btn_locks)
+    actions_group.add(act_bar)
+    page.add(actions_group)
+
+    win.doctor_group = Adw.PreferencesGroup(title="8-Point System Health Checklist")
+    placeholder = Adw.ActionRow(
+        use_markup=False,
+        title="Click 'Run Diagnostics' to inspect system health",
+        subtitle=f"Checks distro, package managers, repos, /boot, SQLite v{CURRENT_SCHEMA_VERSION}, locks, freshness, and updates.",
+    )
+    win.doctor_group.add(placeholder)
+    win._doctor_rows.append(placeholder)
+    page.add(win.doctor_group)
+
+    win.view_stack.add_named(page, "doctor")

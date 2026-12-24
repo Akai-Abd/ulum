@@ -1,0 +1,135 @@
+"""View 1: Updates view builder."""
+from typing import TYPE_CHECKING
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, Gtk
+
+from ulum.gui.models import UpdateItem
+from ulum.gui.widgets import (
+    SOURCE_OPTIONS,
+    URGENCY_OPTIONS,
+    _make_action_bar,
+    _make_button,
+    _make_check_column,
+    _make_status_column,
+    _make_text_column,
+    _make_urgency_column,
+)
+
+if TYPE_CHECKING:
+    from ulum.gui.window import MainWindow
+
+
+def build_updates_view(win: "MainWindow") -> None:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.set_margin_top(12)
+    box.set_margin_bottom(12)
+    box.set_margin_start(14)
+    box.set_margin_end(14)
+
+    tbar = _make_action_bar()
+    win.btn_check_upd = _make_button("Check Updates", "view-refresh-symbolic")
+    win.btn_check_upd.connect("clicked", lambda _b: win.on_check_updates_clicked())
+    tbar.append(win.btn_check_upd)
+
+    win.btn_sec_only = _make_button("Security Only", "security-high-symbolic")
+    win.btn_sec_only.connect("clicked", lambda _b: win.on_update_security_only_clicked())
+    tbar.append(win.btn_sec_only)
+
+    win.btn_update_selected = _make_button("Update Selected", "emblem-default-symbolic")
+    win.btn_update_selected.set_sensitive(False)
+    win.btn_update_selected.connect("clicked", lambda _b: win.on_update_selected_clicked())
+    tbar.append(win.btn_update_selected)
+
+    win.btn_hold_selected = _make_button("Hold", "changes-prevent-symbolic")
+    win.btn_hold_selected.connect("clicked", lambda _b: win.on_hold_selected_clicked())
+    tbar.append(win.btn_hold_selected)
+
+    win.btn_changelog = _make_button("Inspect Changelog", "text-x-generic-symbolic")
+    win.btn_changelog.connect("clicked", lambda _b: win.on_inspect_changelog_clicked())
+    tbar.append(win.btn_changelog)
+
+    win.btn_update_all = _make_button(
+        "Update All", "software-update-available-symbolic", suggested=True
+    )
+    win.btn_update_all.connect("clicked", lambda _b: win.on_update_all_clicked())
+    tbar.append(win.btn_update_all)
+    box.append(tbar)
+
+    upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    win.chk_upd_select_all = Gtk.CheckButton(label="Select all")
+    win.chk_upd_select_all.connect("toggled", win._on_upd_select_all_toggled)
+    upd_filter_bar.append(win.chk_upd_select_all)
+
+    win.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
+    win.upd_source_dropdown.connect(
+        "notify::selected", lambda *_a: win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+    )
+    upd_filter_bar.append(win.upd_source_dropdown)
+
+    win.upd_urgency_dropdown = Gtk.DropDown.new(Gtk.StringList.new(URGENCY_OPTIONS), None)
+    win.upd_urgency_dropdown.connect(
+        "notify::selected", lambda *_a: win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+    )
+    upd_filter_bar.append(win.upd_urgency_dropdown)
+    box.append(upd_filter_bar)
+
+    win.upd_store = Gio.ListStore.new(UpdateItem)
+    win.upd_filter = Gtk.CustomFilter.new(win._upd_filter_func)
+    win.upd_filter_model = Gtk.FilterListModel.new(win.upd_store, win.upd_filter)
+    win.upd_selection = Gtk.SingleSelection.new(win.upd_filter_model)
+
+    win.upd_view = Gtk.ColumnView.new(win.upd_selection)
+    win.upd_view.set_show_column_separators(False)
+    win.upd_view.set_show_row_separators(True)
+    win.upd_view.append_column(_make_check_column(win._update_selected_count_label))
+    win.upd_view.append_column(_make_text_column("Source", "source"))
+    win.upd_view.append_column(_make_text_column("Scope", "source_scope"))
+    win.upd_view.append_column(
+        _make_text_column("Package ID", "qualified_id", expand=True)
+    )
+    win.upd_view.append_column(_make_urgency_column("Urgency"))
+    win.upd_view.append_column(
+        _make_text_column("Current", "current_version", monospace=True)
+    )
+    win.upd_view.append_column(
+        _make_text_column("Available", "available_version", monospace=True)
+    )
+    win.upd_view.append_column(_make_text_column("Size", "download_size_label"))
+    win.upd_view.append_column(_make_status_column("Status"))
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_vexpand(True)
+    scroller.add_css_class("card")
+    scroller.set_child(win.upd_view)
+
+    win.upd_stack = Gtk.Stack()
+    win.upd_stack.set_vexpand(True)
+    win.upd_stack.add_named(scroller, "list")
+    upd_empty = Adw.StatusPage(
+        icon_name="emblem-ok-symbolic",
+        title="All Caught Up",
+        description="No pending updates match your current filters.",
+    )
+    btn_empty_check = _make_button("Check Updates", "view-refresh-symbolic", suggested=True)
+    btn_empty_check.set_halign(Gtk.Align.CENTER)
+    btn_empty_check.connect("clicked", lambda _b: win.on_check_updates_clicked())
+    upd_empty.set_child(btn_empty_check)
+    win.upd_stack.add_named(upd_empty, "empty")
+    win.upd_filter_model.connect(
+        "items-changed",
+        lambda m, *_: win.upd_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+    )
+    win.upd_stack.set_visible_child_name("empty")
+    box.append(win.upd_stack)
+
+    win.lbl_upd_summary = Gtk.Label(label="0 pending updates")
+    win.lbl_upd_summary.add_css_class("caption")
+    win.lbl_upd_summary.add_css_class("dim-label")
+    win.lbl_upd_summary.set_xalign(0)
+    box.append(win.lbl_upd_summary)
+
+    win.view_stack.add_named(box, "updates")
