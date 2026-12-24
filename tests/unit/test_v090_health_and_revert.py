@@ -145,3 +145,457 @@ def test_compute_health_diff_handles_empty_and_missing_keys():
         "kernel_changed": False,
         "has_regression": False,
     }
+
+
+# ---------------------------------------------------------------------------
+# Task 9: Allow-listed revert actions, adapter hooks, and Orchestrator.revert_update()
+# ---------------------------------------------------------------------------
+
+
+def test_helper_validates_snap_revert_and_flatpak_commit():
+    from ulum.utils.helper import map_command_to_helper_args, resolve_helper_command
+
+    # snap-revert resolve
+    cmd, env, err = resolve_helper_command(["snap-revert", "firefox"])
+    assert err == "" and cmd == ["snap", "revert", "firefox"]
+    assert env == {"LC_ALL": "C.UTF-8"}
+
+    for bad_args in (
+        ["snap-revert"],
+        ["snap-revert", "--bad"],
+        ["snap-revert", "-r"],
+        ["snap-revert", "firefox", "extra"],
+        ["snap-revert", ""],
+    ):
+        bad_cmd, _, bad_err = resolve_helper_command(bad_args)
+        assert bad_cmd is None and bad_err
+
+    # snap-revert mapping
+    assert map_command_to_helper_args(["snap", "revert", "firefox"]) == ["snap-revert", "firefox"]
+    assert map_command_to_helper_args(["snap", "revert", "--bad"]) is None
+    assert map_command_to_helper_args(["snap", "revert"]) is None
+    assert map_command_to_helper_args(["snap", "revert", "a", "b"]) is None
+
+    # flatpak-system-update-commit resolve (40-char and 64-char lowercase hex)
+    for sha in ("a" * 40, "0123456789abcdef" * 4):
+        fcmd, fenv, ferr = resolve_helper_command(
+            ["flatpak-system-update-commit", "org.mozilla.firefox", sha]
+        )
+        assert ferr == ""
+        assert fcmd == [
+            "flatpak",
+            "update",
+            "-y",
+            "--noninteractive",
+            "--system",
+            f"--commit={sha}",
+            "org.mozilla.firefox",
+        ]
+        assert fenv == {"LC_ALL": "C.UTF-8"}
+
+    # Rejected flatpak-system-update-commit cases
+    valid_sha = "a" * 64
+    for bad_fp in (
+        ["flatpak-system-update-commit"],
+        ["flatpak-system-update-commit", "org.mozilla.firefox"],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", valid_sha, "extra"],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", "not-a-sha"],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", "a" * 39],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", "a" * 65],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", "A" * 64],
+        ["flatpak-system-update-commit", "org.mozilla.firefox", f"-{valid_sha}"],
+        ["flatpak-system-update-commit", "-foo", valid_sha],
+        ["flatpak-system-update-commit", "org.bad..ref", valid_sha],
+        ["flatpak-system-update-commit", "org.bad\x00ref", valid_sha],
+    ):
+        bad_cmd, _, bad_err = resolve_helper_command(bad_fp)
+        assert bad_cmd is None and bad_err, f"Expected rejection for {bad_fp!r}"
+
+    # flatpak-system-update-commit mapping
+    assert map_command_to_helper_args(
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "org.mozilla.firefox"]
+    ) == ["flatpak-system-update-commit", "org.mozilla.firefox", valid_sha]
+    assert map_command_to_helper_args(
+        ["flatpak", "update", "--system", f"--commit={'b' * 40}", "org.mozilla.firefox"]
+    ) == ["flatpak-system-update-commit", "org.mozilla.firefox", "b" * 40]
+
+    # Rejected mappings
+    for bad_native in (
+        ["flatpak", "update", "-y", "--noninteractive", "--system", "--commit=short", "org.mozilla.firefox"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={'A' * 64}", "org.mozilla.firefox"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "--extra", "org.mozilla.firefox"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "-foo"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", f"--commit={valid_sha}", "org.mozilla.firefox"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "org.a", "org.b"],
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={valid_sha}", "org.bad..ref"],
+    ):
+        assert map_command_to_helper_args(bad_native) is None, f"Expected None for {bad_native!r}"
+
+
+def test_snap_adapter_get_active_revision_and_revert_package():
+    from ulum.adapters.snap import SnapAdapter
+
+    adapter = SnapAdapter()
+    snap_list_out = (
+        "Name     Version  Rev   Tracking       Publisher  Notes\n"
+        "firefox  133.0    5437  latest/stable  mozilla**  -\n"
+    )
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch(
+            "ulum.adapters.snap.run_cmd",
+            return_value=subprocess.CompletedProcess(["snap"], 0, snap_list_out, ""),
+        ) as mock_run,
+    ):
+        assert adapter.get_active_revision("firefox") == "5437"
+    mock_run.assert_called_once_with(["snap", "list", "firefox"], env={"LC_ALL": "C.UTF-8"}, timeout=15)
+
+    # Non-numeric revision or error fails open to None
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch(
+            "ulum.adapters.snap.run_cmd",
+            return_value=subprocess.CompletedProcess(["snap"], 0, "Name Version Rev\nfirefox 133.0 x1\n", ""),
+        ),
+    ):
+        assert adapter.get_active_revision("firefox") is None
+
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch("ulum.adapters.snap.run_cmd", side_effect=OSError("boom")),
+    ):
+        assert adapter.get_active_revision("firefox") is None
+
+    with patch.object(adapter, "is_available", return_value=False):
+        assert adapter.get_active_revision("firefox") is None
+
+    # revert_package executes with require_root=True
+    with patch(
+        "ulum.adapters.snap.run_cmd",
+        return_value=subprocess.CompletedProcess(["snap"], 0, "firefox reverted to 132.0\n", ""),
+    ) as mock_revert:
+        res = adapter.revert_package("firefox")
+    assert res.success is True and res.exit_code == 0
+    assert "reverted" in res.stdout
+    mock_revert.assert_called_once_with(
+        ["snap", "revert", "firefox"],
+        require_root=True,
+        timeout=600,
+        env={"LC_ALL": "C.UTF-8"},
+    )
+
+    with patch(
+        "ulum.adapters.snap.run_cmd",
+        return_value=subprocess.CompletedProcess(["snap"], 1, "", "no previous revision"),
+    ):
+        fail = adapter.revert_package("firefox")
+    assert fail.success is False and fail.exit_code == 1
+    assert "no previous revision" in (fail.error_summary or "")
+
+
+def test_flatpak_adapter_get_active_commit_and_revert_to_commit():
+    from ulum.adapters.flatpak import FlatpakAdapter
+
+    adapter = FlatpakAdapter()
+    sha = "c" * 64
+
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch(
+            "ulum.adapters.flatpak.run_cmd",
+            return_value=subprocess.CompletedProcess(["flatpak"], 0, f"{sha}\n", ""),
+        ) as mock_sys,
+    ):
+        assert adapter.get_active_commit("org.mozilla.firefox", scope="system") == sha
+    mock_sys.assert_called_once_with(
+        ["flatpak", "info", "--show-commit", "--system", "org.mozilla.firefox"],
+        env=adapter._flatpak_env(),
+        timeout=15,
+    )
+
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch.object(
+            adapter,
+            "_run_user_flatpak",
+            return_value=subprocess.CompletedProcess(["flatpak"], 0, f"{sha}\n", ""),
+        ) as mock_user,
+    ):
+        assert adapter.get_active_commit("org.mozilla.firefox", scope="user") == sha
+    mock_user.assert_called_once_with(
+        ["flatpak", "info", "--show-commit", "--user", "org.mozilla.firefox"],
+        timeout=15,
+    )
+
+    # Invalid output or errors fail open to None
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch(
+            "ulum.adapters.flatpak.run_cmd",
+            return_value=subprocess.CompletedProcess(["flatpak"], 0, "not-a-commit\n", ""),
+        ),
+    ):
+        assert adapter.get_active_commit("org.mozilla.firefox") is None
+
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch("ulum.adapters.flatpak.run_cmd", side_effect=RuntimeError("boom")),
+    ):
+        assert adapter.get_active_commit("org.mozilla.firefox") is None
+
+    # revert_to_commit rejects invalid SHA or flag-like package ID without running any command
+    with (
+        patch("ulum.adapters.flatpak.run_cmd") as mock_cmd,
+        patch.object(adapter, "_run_user_flatpak") as mock_user_cmd,
+    ):
+        bad_sha = adapter.revert_to_commit("org.mozilla.firefox", "bad-sha", scope="system")
+        assert bad_sha.success is False and bad_sha.exit_code == 2
+        bad_pkg = adapter.revert_to_commit("-bad", sha, scope="system")
+        assert bad_pkg.success is False and bad_pkg.exit_code == 2
+        bad_upper = adapter.revert_to_commit("org.mozilla.firefox", "C" * 64, scope="user")
+        assert bad_upper.success is False and bad_upper.exit_code == 2
+        mock_cmd.assert_not_called()
+        mock_user_cmd.assert_not_called()
+
+    # Valid system scope revert
+    with patch(
+        "ulum.adapters.flatpak.run_cmd",
+        return_value=subprocess.CompletedProcess(["flatpak"], 0, "updated\n", ""),
+    ) as mock_sys_rev:
+        res_sys = adapter.revert_to_commit("org.mozilla.firefox", sha, scope="system")
+    assert res_sys.success is True
+    mock_sys_rev.assert_called_once_with(
+        ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={sha}", "org.mozilla.firefox"],
+        require_root=True,
+        timeout=1800,
+        env=adapter._flatpak_env(),
+    )
+
+    # Valid user scope revert
+    with patch.object(
+        adapter,
+        "_run_user_flatpak",
+        return_value=subprocess.CompletedProcess(["flatpak"], 0, "updated\n", ""),
+    ) as mock_user_rev:
+        res_user = adapter.revert_to_commit("org.mozilla.firefox", sha, scope="user")
+    assert res_user.success is True
+    mock_user_rev.assert_called_once_with(
+        ["flatpak", "update", "-y", "--noninteractive", "--user", f"--commit={sha}", "org.mozilla.firefox"],
+        timeout=1800,
+    )
+
+
+def test_orchestrator_execute_updates_records_rollback_meta_and_health_diff(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "test.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    sha = "d" * 64
+    repo.save_updates(
+        [
+            UpdateRecord(
+                application=ApplicationRecord(SourceType.SNAP, ScopeType.SYSTEM, "firefox", "Firefox", "132"),
+                available_version="133",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.test.App", "Test App", "1.0"),
+                available_version="1.1",
+            ),
+        ]
+    )
+
+    orc.adapters["snap"].is_available = MagicMock(return_value=True)
+    orc.adapters["snap"].get_active_revision = MagicMock(return_value="4001")
+    orc.adapters["snap"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "ok"))
+
+    orc.adapters["flatpak"].is_available = MagicMock(return_value=True)
+    orc.adapters["flatpak"].get_active_commit = MagicMock(return_value=sha)
+    orc.adapters["flatpak"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "ok"))
+
+    baselines = [
+        {"failed_units": ["old.service"], "running_kernel": "6.8.0-49-generic"},
+        {"failed_units": ["old.service", "broken.service"], "running_kernel": "6.8.0-49-generic"},
+    ]
+    with patch("ulum.core.orchestrator.capture_system_baseline", side_effect=baselines):
+        orc.execute_updates(
+            targets=["snap:firefox", "flatpak:org.test.App"],
+            target_scopes={"flatpak:org.test.App": "user"},
+            dry_run=False,
+        )
+
+    assert orc._last_health_diff == {
+        "new_failed_units": ["broken.service"],
+        "resolved_units": [],
+        "kernel_changed": False,
+        "has_regression": True,
+    }
+    orc.adapters["flatpak"].get_active_commit.assert_called_once_with("org.test.App", scope="user")
+
+    hist = repo.get_update_history(limit=10)
+    by_pkg = {row["package_id"]: json.loads(row["metadata_json"]) for row in hist}
+    assert by_pkg["firefox"]["prev_revision"] == "4001"
+    assert by_pkg["org.test.App"]["prev_commit"] == sha
+    assert by_pkg["org.test.App"]["source_scope"] == "user"
+
+    # Dry-run resets _last_health_diff to None and does not capture baseline
+    with patch("ulum.core.orchestrator.capture_system_baseline") as mock_base:
+        orc.execute_updates(targets=["snap:firefox"], dry_run=True)
+    assert orc._last_health_diff is None
+    mock_base.assert_not_called()
+
+
+def test_orchestrator_revert_update_snap_flatpak_and_apt_guidance(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "test.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    # Snap revert
+    snap_id = repo.record_update_history(
+        "snap",
+        "firefox",
+        "124",
+        "125",
+        "success",
+        0,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+        metadata_json=json.dumps({"prev_revision": "4001"}),
+    )
+    orc.adapters["snap"].is_available = MagicMock(return_value=True)
+    orc.adapters["snap"].revert_package = MagicMock(return_value=ExecutionResult(True, 0, "reverted"))
+
+    dry_snap = orc.revert_update(snap_id, dry_run=True)
+    assert dry_snap.success is True and "snap revert firefox" in dry_snap.stdout
+    orc.adapters["snap"].revert_package.assert_not_called()
+
+    res_snap = orc.revert_update(snap_id, dry_run=False)
+    assert res_snap.success is True
+    orc.adapters["snap"].revert_package.assert_called_once_with("firefox")
+
+    # Flatpak revert (with prev_commit)
+    sha = "b" * 64
+    fp_id = repo.record_update_history(
+        "flatpak",
+        "org.mozilla.firefox",
+        "124",
+        "125",
+        "success",
+        0,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+        metadata_json=json.dumps({"source_scope": "user", "prev_commit": sha}),
+    )
+    orc.adapters["flatpak"].is_available = MagicMock(return_value=True)
+    orc.adapters["flatpak"].revert_to_commit = MagicMock(return_value=ExecutionResult(True, 0, "pinned"))
+
+    dry_fp = orc.revert_update(fp_id, dry_run=True)
+    assert dry_fp.success is True and f"--commit={sha}" in dry_fp.stdout and "--user" in dry_fp.stdout
+    orc.adapters["flatpak"].revert_to_commit.assert_not_called()
+
+    res_fp = orc.revert_update(fp_id, dry_run=False)
+    assert res_fp.success is True
+    orc.adapters["flatpak"].revert_to_commit.assert_called_once_with("org.mozilla.firefox", sha, scope="user")
+
+    # Flatpak revert without prev_commit
+    fp_missing_id = repo.record_update_history(
+        "flatpak",
+        "org.mozilla.firefox",
+        "124",
+        "125",
+        "success",
+        0,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+    )
+    res_fp_missing = orc.revert_update(fp_missing_id, dry_run=False)
+    assert res_fp_missing.success is False and res_fp_missing.exit_code == 1
+    assert "commit" in (res_fp_missing.error_summary or "").lower()
+
+    # APT advisory guidance (cached .deb + snapshot tool)
+    cache_dir = tmp_path / "apt_cache"
+    cache_dir.mkdir()
+    cached_deb = cache_dir / "curl_8.5.0-1_amd64.deb"
+    cached_deb.write_bytes(b"deb")
+    apt_id = repo.record_update_history(
+        "apt",
+        "curl:amd64",
+        "8.5.0-1",
+        "8.6.0-1",
+        "success",
+        0,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+    )
+    with (
+        patch("ulum.core.orchestrator._APT_CACHE_DIR", cache_dir),
+        patch("ulum.core.orchestrator.KernelCleaner.detect_snapshot_tool", return_value="timeshift"),
+    ):
+        res_apt = orc.revert_update(apt_id, dry_run=False)
+    assert res_apt.success is False and res_apt.exit_code == 0
+    assert "8.5.0-1" in res_apt.stdout
+    assert str(cached_deb) in res_apt.stdout
+    assert "timeshift" in res_apt.stdout.lower()
+    assert res_apt.error_summary == "Manual APT downgrade required"
+
+    # Missing ID, non-success status, unsupported source
+    res_missing = orc.revert_update(99999, dry_run=False)
+    assert res_missing.success is False and res_missing.exit_code == 1
+    assert "not found" in (res_missing.error_summary or "").lower()
+
+    failed_id = repo.record_update_history(
+        "snap",
+        "vlc",
+        "3.0",
+        "3.1",
+        "failed",
+        1,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+    )
+    res_non_ok = orc.revert_update(failed_id, dry_run=False)
+    assert res_non_ok.success is False and res_non_ok.exit_code == 1
+    assert "failed" in (res_non_ok.error_summary or "").lower()
+
+    appimage_id = repo.record_update_history(
+        "appimage",
+        "obsidian",
+        "1.6",
+        "1.7",
+        "success",
+        0,
+        "2026-12-25T00:00:00Z",
+        "2026-12-25T00:01:00Z",
+    )
+    res_unsup = orc.revert_update(appimage_id, dry_run=False)
+    assert res_unsup.success is False and res_unsup.exit_code == 1
+
+    # Verify operation_history rows recorded with operation_type="revert" (dry-runs NOT recorded)
+    ops = repo.conn.execute(
+        "SELECT operation_type, target_id, source, status FROM operation_history WHERE operation_type = 'revert' ORDER BY id ASC"
+    ).fetchall()
+    assert [(r["operation_type"], r["target_id"], r["source"], r["status"]) for r in ops] == [
+        ("revert", "snap:firefox", "snap", "success"),
+        ("revert", "flatpak:org.mozilla.firefox", "flatpak", "success"),
+        ("revert", "flatpak:org.mozilla.firefox", "flatpak", "failed"),
+        ("revert", "apt:curl:amd64", "apt", "failed"),
+        ("revert", "appimage:obsidian", "appimage", "failed"),
+    ]

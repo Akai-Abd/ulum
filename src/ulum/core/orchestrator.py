@@ -12,6 +12,7 @@ from ulum.adapters.base import BaseAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
 from ulum.adapters.snap import SnapAdapter
 from ulum.core.config import UlumConfig, normalize_qualified_id, save_config
+from ulum.core.health_diff import capture_system_baseline, compute_health_diff
 from ulum.core.models import (
     ApplicationRecord,
     ExecutionResult,
@@ -23,10 +24,13 @@ from ulum.core.models import (
 )
 from ulum.db.repository import Repository
 from ulum.removal.executor import RemovalExecutor
+from ulum.removal.kernels import KernelCleaner
 from ulum.removal.planner import RemovalPlanner
+from ulum.utils.helper import _COMMIT_SHA_RE
 from ulum.utils.logging import logger
 
 _DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
+_APT_CACHE_DIR = Path("/var/cache/apt/archives")
 
 
 def _normalize_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -73,6 +77,7 @@ class Orchestrator:
             "appimage": AppImageAdapter(),
         }
         self._last_download_summary: Optional[Dict[str, Any]] = None
+        self._last_health_diff: Optional[Dict[str, Any]] = None
 
     def get_available_adapters(self) -> Dict[str, BaseAdapter]:
         return {
@@ -516,13 +521,36 @@ class Orchestrator:
         def _build_update_metadata(
             pkg_scope: Optional[str],
             pending_row: Optional[dict],
+            rollback_meta: Optional[Dict[str, Any]] = None,
         ) -> Optional[str]:
             meta: Dict[str, Any] = {}
             if pkg_scope:
                 meta["source_scope"] = pkg_scope
             if pending_row and pending_row.get("urgency"):
                 meta["urgency"] = pending_row["urgency"]
+            if rollback_meta:
+                meta.update(rollback_meta)
             return json.dumps(meta) if meta else None
+
+        def _capture_rollback_meta(
+            adapter: BaseAdapter,
+            src: str,
+            pkg: str,
+            pkg_scope: Optional[str],
+        ) -> Dict[str, Any]:
+            extra: Dict[str, Any] = {}
+            try:
+                if src == "snap" and hasattr(adapter, "get_active_revision"):
+                    rev = adapter.get_active_revision(pkg)
+                    if rev:
+                        extra["prev_revision"] = rev
+                elif src == "flatpak" and hasattr(adapter, "get_active_commit"):
+                    commit = adapter.get_active_commit(pkg, scope=pkg_scope or "system")
+                    if commit:
+                        extra["prev_commit"] = commit
+            except Exception as exc:
+                logger.debug("Failed capturing rollback metadata for %s:%s: %s", src, pkg, exc)
+            return extra
 
         def _invoke_execute(adapter: BaseAdapter, pkgs):
             sig = inspect.signature(adapter.execute_update)
@@ -532,6 +560,9 @@ class Orchestrator:
             if "cancel_event" in sig.parameters and cancel_event is not None:
                 kwargs["cancel_event"] = cancel_event
             return adapter.execute_update(pkgs, **kwargs)
+        self._last_health_diff = None
+        baseline: Optional[Dict[str, Any]] = None
+        ran_any_live = False
         results: List[Tuple[str, ExecutionResult]] = []
         active_adapters = self.get_available_adapters()
         resolved_scopes: Dict[str, str] = dict(target_scopes or {})
@@ -607,12 +638,22 @@ class Orchestrator:
                     pending_snap = _snapshot_pending(src)
                     resolved_pkg_scopes = {pkg: _resolve_scope(src, pkg) for pkg in pkgs}
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    rollback_by_pkg: Dict[str, Dict[str, Any]] = {}
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)
                         res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                     else:
+                        if baseline is None:
+                            baseline = capture_system_baseline()
+                        for pkg in pkgs:
+                            pkg_scope = resolved_pkg_scopes.get(pkg)
+                            pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
+                            if not pkg_scope and pending_row:
+                                pkg_scope = pending_row.get("source_scope")
+                            rollback_by_pkg[pkg] = _capture_rollback_meta(adapter, src, pkg, pkg_scope)
                         if on_line:
                             on_line(f"[{src.upper()}] Updating {', '.join(pkgs)}...")
+                        ran_any_live = True
                         res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if not dry_run:
@@ -645,7 +686,11 @@ class Orchestrator:
                                 started_at=started,
                                 finished_at=finished,
                                 error_summary=res.error_summary,
-                                metadata_json=_build_update_metadata(pkg_scope, pending_row),
+                                metadata_json=_build_update_metadata(
+                                    pkg_scope,
+                                    pending_row,
+                                    rollback_meta=rollback_by_pkg.get(pkg),
+                                ),
                             )
                             self.repo.record_operation_history(
                                 operation_type="update",
@@ -715,12 +760,20 @@ class Orchestrator:
                         pkgs = None
                         bulk_rows = [] if cache_stale else list(_snapshot_pending(src).values())
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    bulk_rollback: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)
                         res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                     else:
+                        if baseline is None:
+                            baseline = capture_system_baseline()
+                        for row in bulk_rows:
+                            r_scope = row.get("source_scope")
+                            r_pkg = row["package_id"]
+                            bulk_rollback[(r_scope, r_pkg)] = _capture_rollback_meta(adapter, src, r_pkg, r_scope)
                         if on_line:
                             on_line(f"[{src.upper()}] Running bulk update...")
+                        ran_any_live = True
                         res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if not dry_run:
@@ -732,9 +785,11 @@ class Orchestrator:
                                 self.repo.delete_updates_by_source(src, update_status="available")
                         if bulk_rows:
                             for row in bulk_rows:
+                                r_scope = row.get("source_scope")
+                                r_pkg = row["package_id"]
                                 self.repo.record_update_history(
                                     source=src,
-                                    package_id=row["package_id"],
+                                    package_id=r_pkg,
                                     previous_version=row.get("current_version"),
                                     new_version=row.get("available_version"),
                                     status="success" if res.success else "failed",
@@ -742,7 +797,11 @@ class Orchestrator:
                                     started_at=started,
                                     finished_at=finished,
                                     error_summary=res.error_summary,
-                                    metadata_json=_build_update_metadata(row.get("source_scope"), row),
+                                    metadata_json=_build_update_metadata(
+                                        r_scope,
+                                        row,
+                                        rollback_meta=bulk_rollback.get((r_scope, r_pkg)),
+                                    ),
                                 )
                         else:
                             self.repo.record_update_history(
@@ -769,7 +828,134 @@ class Orchestrator:
                         )
                     results.append((src, res))
 
+        if ran_any_live and baseline is not None:
+            self._last_health_diff = compute_health_diff(baseline, capture_system_baseline())
+
         return results
+
+    def revert_update(self, history_id: int, dry_run: bool = False) -> ExecutionResult:
+        """Revert a previously recorded successful update when supported by the source."""
+        row = self.repo.get_update_history_by_id(history_id)
+        if not row:
+            msg = f"Update history record #{history_id} not found."
+            return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+
+        status = row.get("status")
+        if status != "success":
+            msg = f"Cannot revert history #{history_id} with status '{status}'."
+            return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+
+        source = str(row.get("source") or "")
+        pkg = str(row.get("package_id") or "")
+        prev_ver = str(row.get("previous_version") or "")
+        meta: Dict[str, Any] = {}
+        raw_meta = row.get("metadata_json")
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, ValueError):
+                meta = {}
+
+        if not pkg or pkg == "<bulk>":
+            msg = f"Cannot revert bulk or unnamed history record #{history_id}."
+            return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+
+        started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        res: ExecutionResult
+
+        if source == "snap":
+            if dry_run:
+                return ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: snap revert {pkg}")
+            adapter = self.adapters.get("snap")
+            if not adapter or not adapter.is_available():
+                msg = "Adapter 'snap' is not available on this system."
+                res = ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+            else:
+                res = adapter.revert_package(pkg)
+        elif source == "flatpak":
+            prev_commit = meta.get("prev_commit")
+            scope = str(meta.get("source_scope") or "system")
+            scope_flag = "--user" if scope.lower() == "user" else "--system"
+            if not prev_commit or not _COMMIT_SHA_RE.match(str(prev_commit)):
+                msg = f"No valid previous commit SHA recorded for Flatpak '{pkg}' (history #{history_id})."
+                res = ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+                if dry_run:
+                    return res
+            elif dry_run:
+                return ExecutionResult(
+                    success=True,
+                    exit_code=0,
+                    stdout=f"Dry-run command: flatpak update -y --noninteractive {scope_flag} --commit={prev_commit} {pkg}",
+                )
+            else:
+                adapter = self.adapters.get("flatpak")
+                if not adapter or not adapter.is_available():
+                    msg = "Adapter 'flatpak' is not available on this system."
+                    res = ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+                else:
+                    res = adapter.revert_to_commit(pkg, str(prev_commit), scope=scope)
+        elif source == "apt":
+            pkg_base = pkg.split(":", 1)[0]
+            cached_debs: List[Path] = []
+            if prev_ver:
+                prefix = f"{pkg_base}_{prev_ver}"
+                try:
+                    cached_debs = sorted(
+                        entry
+                        for entry in _APT_CACHE_DIR.iterdir()
+                        if entry.name.startswith(prefix) and entry.name.endswith(".deb")
+                    )
+                except OSError:
+                    cached_debs = []
+
+            lines = [
+                f"Automatic APT downgrade is disabled for safety ({pkg} -> {prev_ver or 'unknown'}).",
+            ]
+            if cached_debs:
+                lines.append(f"Cached package found: {cached_debs[0]}")
+                lines.append(f"Manual command: sudo apt-get install --allow-downgrades {cached_debs[0]}")
+            elif prev_ver:
+                lines.append(f"Manual command: sudo apt-get install {pkg}={prev_ver}")
+            else:
+                lines.append(f"No previous version recorded for '{pkg}'.")
+
+            snapshot_tool = KernelCleaner.detect_snapshot_tool()
+            if snapshot_tool == "timeshift":
+                lines.append("Snapshot tool detected (Timeshift): run 'sudo timeshift --list' and restore a pre-update snapshot.")
+            elif snapshot_tool == "snapper":
+                lines.append("Snapshot tool detected (Snapper): run 'sudo snapper list' and undo/rollback the pre-update snapshot.")
+            elif snapshot_tool == "btrfs":
+                lines.append("Btrfs detected: restore from an existing pre-update subvolume snapshot if configured.")
+
+            res = ExecutionResult(
+                success=False,
+                exit_code=0,
+                stdout="\n".join(lines),
+                error_summary="Manual APT downgrade required",
+            )
+            if dry_run:
+                return res
+        else:
+            msg = f"Revert is not supported for source '{source}'."
+            res = ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+            if dry_run:
+                return res
+
+        finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.repo.record_operation_history(
+            operation_type="revert",
+            target_id=f"{source}:{pkg}",
+            source=source,
+            status="success" if res.success else "failed",
+            exit_code=res.exit_code,
+            approved_plan_summary=f"Revert #{history_id} ({source}:{pkg})",
+            started_at=started,
+            finished_at=finished,
+            error_summary=res.error_summary,
+        )
+        return res
 
     def plan_removal(
         self,

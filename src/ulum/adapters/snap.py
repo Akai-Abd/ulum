@@ -179,6 +179,56 @@ class SnapAdapter(BaseAdapter):
                     deps.append(line.split("base:", 1)[1].strip())
         return {"base": deps}
 
+    def get_active_revision(self, package_id: str) -> Optional[str]:
+        """Return the currently active numeric revision for a Snap package, or None."""
+        if not self.is_available() or not package_id:
+            return None
+        try:
+            res = run_cmd(["snap", "list", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=15)
+        except Exception:
+            return None
+        if getattr(res, "returncode", 1) != 0:
+            return None
+        lines = (getattr(res, "stdout", "") or "").splitlines()
+        if len(lines) <= 1:
+            return None
+        first_data: Optional[List[str]] = None
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            if first_data is None:
+                first_data = parts
+            if parts[0] == package_id:
+                return parts[2] if parts[2].isdigit() else None
+        if first_data is not None:
+            return first_data[2] if first_data[2].isdigit() else None
+        return None
+
+    def revert_package(self, package_id: str) -> ExecutionResult:
+        """Revert a Snap package to its previously installed revision."""
+        if not package_id or package_id.startswith("-"):
+            msg = f"Invalid snap package ID: {package_id!r}"
+            return ExecutionResult(success=False, exit_code=2, stderr=msg, error_summary=msg)
+        res = run_cmd(
+            ["snap", "revert", package_id],
+            require_root=True,
+            timeout=600,
+            env={"LC_ALL": "C.UTF-8"},
+        )
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"snap revert failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
+        return ExecutionResult(
+            success=(res.returncode == 0),
+            exit_code=res.returncode,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error_summary=err_summary,
+        )
+
     def verify_state(self, package_id: str) -> bool:
         res = run_cmd(["snap", "list", package_id])
         return res.returncode == 0

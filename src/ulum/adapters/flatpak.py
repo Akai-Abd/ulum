@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
@@ -15,6 +16,8 @@ from ulum.core.models import (
 )
 from ulum.utils.fs import parse_byte_size
 from ulum.utils.process import command_exists, is_root, run_cmd, run_cmd_stream
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
 
 def is_flatpak_runtime(target: ApplicationRecord) -> bool:
@@ -435,6 +438,55 @@ class FlatpakAdapter(BaseAdapter):
         if res.returncode == 0 and res.stdout.strip():
             deps.append(res.stdout.strip())
         return {"runtime": deps}
+
+    def get_active_commit(self, package_id: str, scope: str = "system") -> Optional[str]:
+        """Return the active OSTree commit hash for a Flatpak ref, or None."""
+        if not self.is_available() or not package_id:
+            return None
+        is_user = (scope or "").lower() == "user"
+        scope_flag = "--user" if is_user else "--system"
+        cmd = ["flatpak", "info", "--show-commit", scope_flag, package_id]
+        try:
+            res = (
+                self._run_user_flatpak(cmd, timeout=15)
+                if is_user
+                else run_cmd(cmd, env=self._flatpak_env(), timeout=15)
+            )
+        except Exception:
+            return None
+        if getattr(res, "returncode", 1) != 0:
+            return None
+        commit = (getattr(res, "stdout", "") or "").strip()
+        return commit if _COMMIT_SHA_RE.match(commit) else None
+
+    def revert_to_commit(self, package_id: str, commit: str, scope: str = "system") -> ExecutionResult:
+        """Roll a Flatpak ref back to a validated lowercase hex OSTree commit."""
+        if not package_id or package_id.startswith("-") or ".." in package_id or "\x00" in package_id:
+            msg = f"Invalid Flatpak ref: {package_id!r}"
+            return ExecutionResult(success=False, exit_code=2, stderr=msg, error_summary=msg)
+        if not isinstance(commit, str) or not _COMMIT_SHA_RE.match(commit):
+            msg = f"Invalid Flatpak commit SHA: {commit!r}"
+            return ExecutionResult(success=False, exit_code=2, stderr=msg, error_summary=msg)
+        is_user = (scope or "").lower() == "user"
+        scope_flag = "--user" if is_user else "--system"
+        cmd = ["flatpak", "update", "-y", "--noninteractive", scope_flag, f"--commit={commit}", package_id]
+        res = (
+            self._run_user_flatpak(cmd, timeout=1800)
+            if is_user
+            else run_cmd(cmd, require_root=True, timeout=1800, env=self._flatpak_env())
+        )
+        err_summary = (
+            (res.stderr or "").strip() or (res.stdout or "").strip() or f"flatpak update --commit failed (exit {res.returncode})"
+            if res.returncode != 0
+            else None
+        )
+        return ExecutionResult(
+            success=(res.returncode == 0),
+            exit_code=res.returncode,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error_summary=err_summary,
+        )
 
     def verify_state(self, package_id: str) -> bool:
         installed = self.list_installed()

@@ -19,6 +19,7 @@ _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]
 _PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
 _APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
 _APT_LIST_LINE_RE = re.compile(
     r"^(?:deb|deb-src)(?:\s+\[[^\]]+\])?\s+"
@@ -549,6 +550,14 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, f"Invalid snap revision: {rest[1]!r}"
         return ["snap", "remove", rest[0], f"--revision={rest[1]}"], {"LC_ALL": "C.UTF-8"}, ""
 
+    if action == "snap-revert":
+        if len(rest) != 1:
+            return None, {}, "snap-revert expects <snap-name>."
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        return ["snap", "revert", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "flatpak-system-uninstall-unused":
         if rest:
             return None, {}, "flatpak-system-uninstall-unused accepts no extra arguments."
@@ -559,6 +568,23 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         if not ok:
             return None, {}, err
         return ["flatpak", "update", "-y", "--noninteractive", "--system"] + rest, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "flatpak-system-update-commit":
+        if len(rest) != 2:
+            return None, {}, "flatpak-system-update-commit expects <ref> <commit>."
+        ref, commit = rest[0], rest[1]
+        if ".." in ref or "\x00" in ref:
+            return None, {}, f"Invalid flatpak ref: {ref!r}"
+        ok, err = _validate_pkg_tokens([ref], require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        if not _COMMIT_SHA_RE.match(commit):
+            return None, {}, f"Invalid flatpak commit SHA: {commit!r}"
+        return (
+            ["flatpak", "update", "-y", "--noninteractive", "--system", f"--commit={commit}", ref],
+            {"LC_ALL": "C.UTF-8"},
+            "",
+        )
 
     if action == "flatpak-system-uninstall":
         if len(rest) != 1:
@@ -684,6 +710,12 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 return ["snap-remove", "--purge", rest[1]]
             if len(rest) == 1 and not rest[0].startswith("-"):
                 return ["snap-remove", rest[0]]
+        if args and args[0] == "revert":
+            rest = args[1:]
+            if len(rest) == 1:
+                ok, _ = _validate_pkg_tokens(rest, require_non_empty=True)
+                if ok:
+                    return ["snap-revert", rest[0]]
 
     if prog == "timeshift" and len(args) == 5 and args[0] == "--create" and args[1] == "--comments" and args[3] == "--tags" and args[4] == "O":
         if _SNAPSHOT_COMMENT_RE.match(args[2]) and not args[2].startswith("-"):
@@ -697,6 +729,26 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
         if args[:1] == ["uninstall"] and "--unused" in args:
             return ["flatpak-system-uninstall-unused"]
         if args[:1] == ["update"]:
+            commit_tokens = [a for a in args[1:] if a.startswith("--commit=")]
+            if commit_tokens:
+                if len(commit_tokens) != 1:
+                    return None
+                sha = commit_tokens[0].split("=", 1)[1]
+                if not _COMMIT_SHA_RE.match(sha):
+                    return None
+                remaining = [
+                    a for a in args[1:]
+                    if a not in ("-y", "--noninteractive", "--system") and a != commit_tokens[0]
+                ]
+                if len(remaining) != 1:
+                    return None
+                ref = remaining[0]
+                if ".." in ref or "\x00" in ref:
+                    return None
+                ok, _ = _validate_pkg_tokens([ref], require_non_empty=True)
+                if not ok:
+                    return None
+                return ["flatpak-system-update-commit", ref, sha]
             refs = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system")]
             if all(_PKG_ID_RE.match(r) and not r.startswith("-") for r in refs):
                 return ["flatpak-system-update"] + refs
