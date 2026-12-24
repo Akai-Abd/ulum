@@ -76,6 +76,20 @@ def show_confirm_dialog(
     return dlg
 
 
+def _apply_monospace_subtitle(row: Adw.ActionRow) -> None:
+    """Applies the .monospace CSS class only to an Adw.ActionRow's subtitle label."""
+    stack: List[Gtk.Widget] = [row]
+    while stack:
+        widget = stack.pop()
+        if isinstance(widget, Gtk.Label) and widget.has_css_class("subtitle"):
+            widget.add_css_class("monospace")
+            return
+        child = widget.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
 def show_removal_confirm_dialog(
     parent: Gtk.Window,
     plan: RemovalPlan,
@@ -106,7 +120,7 @@ def show_removal_confirm_dialog(
         title="Native Command",
         subtitle=" ".join(plan.native_command),
     )
-    cmd_row.add_css_class("monospace")
+    _apply_monospace_subtitle(cmd_row)
     cmd_group.add(cmd_row)
     extra.append(cmd_group)
 
@@ -117,8 +131,8 @@ def show_removal_confirm_dialog(
         preview = ", ".join(plan.packages_to_remove[:12])
         if len(plan.packages_to_remove) > 12:
             preview += f" (+{len(plan.packages_to_remove) - 12} more)"
-        p_row = Adw.ActionRow(use_markup=False, title=preview)
-        p_row.add_css_class("monospace")
+        p_row = Adw.ActionRow(use_markup=False, title="Packages", subtitle=preview)
+        _apply_monospace_subtitle(p_row)
         pkgs_group.add(p_row)
         extra.append(pkgs_group)
 
@@ -133,11 +147,15 @@ def show_removal_confirm_dialog(
         o_row = Adw.ActionRow(use_markup=False, title=preview)
         orphans_group.add(o_row)
         if plan.application.source.value == "apt":
-            chk_autoremove = Gtk.CheckButton(label="Also autoremove orphaned dependencies")
+            chk_autoremove = Gtk.CheckButton()
             chk_autoremove.set_active(bool(getattr(plan, "autoremove_orphans", False)))
-            chk_autoremove.set_margin_top(4)
-            auto_row = Adw.ActionRow(use_markup=False, title="")
-            auto_row.set_child(chk_autoremove)
+            chk_autoremove.set_valign(Gtk.Align.CENTER)
+            auto_row = Adw.ActionRow(
+                use_markup=False,
+                title="Also autoremove orphaned dependencies",
+            )
+            auto_row.add_prefix(chk_autoremove)
+            auto_row.set_activatable_widget(chk_autoremove)
             orphans_group.add(auto_row)
         extra.append(orphans_group)
 

@@ -141,19 +141,24 @@ def _init_styles() -> None:
         font-weight: 600;
     }
     .pill-danger {
-        background-color: alpha(@error_color, 0.16);
-        color: @error_color;
+        background-color: alpha(@error_bg_color, 0.14);
+        border: 1px solid alpha(@error_bg_color, 0.45);
+        color: @window_fg_color;
     }
     .pill-warning {
-        background-color: alpha(@warning_color, 0.20);
-        color: @warning_color;
+        background-color: alpha(@warning_bg_color, 0.16);
+        border: 1px solid alpha(@warning_bg_color, 0.50);
+        color: @window_fg_color;
     }
     .pill-info {
-        background-color: alpha(@accent_color, 0.16);
-        color: @accent_color;
+        background-color: alpha(@accent_bg_color, 0.14);
+        border: 1px solid alpha(@accent_bg_color, 0.45);
+        color: @window_fg_color;
     }
     .pill-neutral {
-        background-color: alpha(@window_fg_color, 0.10);
+        background-color: alpha(@window_fg_color, 0.08);
+        border: 1px solid alpha(@window_fg_color, 0.16);
+        color: @window_fg_color;
     }
     .sidebar-badge {
         border-radius: 9999px;
@@ -175,7 +180,6 @@ def _init_styles() -> None:
         padding: 2px 10px;
         font-size: 12px;
         font-weight: 700;
-        color: #ffffff;
     }
     .status-healthy { background-color: @success_bg_color; color: @success_fg_color; }
     .status-degraded { background-color: @warning_bg_color; color: @warning_fg_color; }
@@ -613,10 +617,9 @@ class MainWindow(Adw.ApplicationWindow):
         distro_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         footer.append(distro_lbl)
 
-        priv_lbl = Gtk.Label(label="Unprivileged · ulum-helper")
+        priv_lbl = Gtk.Label(label="Standard user · Admin on demand")
         priv_lbl.add_css_class("caption")
         priv_lbl.add_css_class("dim-label")
-        priv_lbl.add_css_class("monospace")
         priv_lbl.set_xalign(0)
         priv_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         footer.append(priv_lbl)
@@ -2634,7 +2637,7 @@ class MainWindow(Adw.ApplicationWindow):
         placeholder = Adw.ActionRow(
             use_markup=False,
             title="Click 'Run Diagnostics' to inspect system health",
-            subtitle="Checks distro, package managers, repos, /boot, SQLite v3, locks, freshness, and updates.",
+            subtitle=f"Checks distro, package managers, repos, /boot, SQLite v{CURRENT_SCHEMA_VERSION}, locks, freshness, and updates.",
         )
         self.doctor_group.add(placeholder)
         self._doctor_rows.append(placeholder)
@@ -2880,12 +2883,12 @@ class MainWindow(Adw.ApplicationWindow):
         # Self-Updater Group
         self_group = Adw.PreferencesGroup(
             title="ULUM Application Updates",
-            description="GitHub-host-pinned SHA256 verification with automatic dpkg-repack rollback archives.",
+            description="Verified downloads from GitHub with automatic rollback backups.",
         )
         self.self_status_row = Adw.ActionRow(
             use_markup=False,
             title=f"Current Version: v{__version__}",
-            subtitle="Cryptographic SHA256 verification enabled",
+            subtitle="Checksum verification enabled",
         )
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_box.set_valign(Gtk.Align.CENTER)
@@ -2944,9 +2947,9 @@ class MainWindow(Adw.ApplicationWindow):
         env_group = Adw.PreferencesGroup(title="Environment &amp; Security")
         info = get_system_info()
         for title, value in (
-            ("Privilege Model", "Unprivileged GUI + pkexec /usr/bin/ulum-helper"),
+            ("Privilege Model", "Standard user; requests administrator permission only for changes"),
             ("Database Storage", str(get_db_path())),
-            ("Schema Version", f"v{CURRENT_SCHEMA_VERSION} (Scope-Aware Updates Active)"),
+            ("Schema Version", f"v{CURRENT_SCHEMA_VERSION}"),
             ("Platform Base", f"{info.distro_name} {info.distro_version}"),
             ("Architecture", f"{info.arch} ({platform.machine()})"),
             ("Kernel", info.kernel),
