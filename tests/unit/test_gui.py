@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 
 from ulum.gui.health import calculate_health_score
@@ -64,7 +66,10 @@ def test_gui_window_initialization():
     assert win_health_fn is calculate_health_score
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
         assert win.get_title() == "ULUM Update Manager"
         assert hasattr(win, "split_view")
         assert hasattr(win, "view_stack")
@@ -181,7 +186,10 @@ def test_gui_all_views_and_drawer_fit_without_horizontal_overflow():
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
@@ -239,7 +247,10 @@ def test_selective_cleanup_dialog_checkboxes_and_autoremove_filter_plan(monkeypa
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
@@ -332,7 +343,10 @@ def test_gui_multiselect_bulk_updates_leftovers_and_per_row_status(temp_db, monk
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
@@ -388,6 +402,7 @@ def test_gui_multiselect_bulk_updates_leftovers_and_per_row_status(temp_db, monk
             "ulum.gui.window.show_update_confirm_dialog",
             lambda _p, **kw: kw["on_confirm_options"](False),
         )
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
         monkeypatch.setattr(
             win,
             "run_operation_stream",

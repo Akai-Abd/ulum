@@ -357,6 +357,8 @@ def test_gui_update_item_supports_deferred_fields_and_hides_from_update_all(temp
         # Update All confirmation targets only actionable items
         with patch("ulum.gui.window.show_update_confirm_dialog") as mock_dlg, patch.object(
             win, "run_operation_stream"
+        ), patch.object(
+            win, "run_in_background", side_effect=lambda task, done: done(task(), None)
         ):
             win.on_update_all_clicked()
             assert mock_dlg.called

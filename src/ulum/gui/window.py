@@ -1492,6 +1492,55 @@ class MainWindow(Adw.ApplicationWindow):
                 "has_critical_warning": False,
             }
 
+    def _confirm_or_proceed_update(
+        self,
+        *,
+        heading: str,
+        targets: List[str],
+        total_bytes: int,
+        is_large: bool,
+        includes_kernel: bool,
+        on_proceed: Callable[[], None],
+        snapshot_tool: Optional[str] = None,
+        on_confirm_options: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        """Evaluate pre-flight guards off the GTK main thread, then prompt or proceed."""
+
+        def task() -> Dict[str, Any]:
+            return self._evaluate_preflight_safe(targets, total_bytes, includes_kernel)
+
+        def done(pf: Optional[Dict[str, Any]], _error: Optional[Exception]) -> None:
+            if getattr(self, "_is_destroyed", False):
+                return
+            report = pf if isinstance(pf, dict) else {}
+            has_critical_warning = bool(
+                is_large or includes_kernel or report.get("has_critical_warning")
+            )
+            if not should_prompt_update_confirmation(
+                self.config.require_confirmation,
+                has_critical_warning,
+            ):
+                on_proceed()
+                return
+            dialog_kwargs: Dict[str, Any] = {
+                "heading": heading,
+                "target_count": len(targets),
+                "download_size_bytes": total_bytes,
+                "is_large_download": is_large,
+                "includes_kernel": includes_kernel,
+                "sample_packages": targets,
+                "preflight_warnings": list(report.get("warnings") or []),
+            }
+            if snapshot_tool is not None:
+                dialog_kwargs["snapshot_tool"] = snapshot_tool
+            if on_confirm_options is not None:
+                dialog_kwargs["on_confirm_options"] = on_confirm_options
+            else:
+                dialog_kwargs["on_confirm"] = on_proceed
+            show_update_confirm_dialog(self, **dialog_kwargs)
+
+        self.run_in_background(task, done)
+
     def _get_checked_update_items(self) -> List[UpdateItem]:
         checked = []
         for i in range(self.upd_filter_model.get_n_items()):
@@ -1675,25 +1724,13 @@ class MainWindow(Adw.ApplicationWindow):
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
-        pf = self._evaluate_preflight_safe(sec_targets, total_bytes, includes_kernel)
-        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
-        if not should_prompt_update_confirmation(
-            self.config.require_confirmation,
-            has_critical_warning,
-        ):
-            proceed()
-            return
-
-        show_update_confirm_dialog(
-            self,
+        self._confirm_or_proceed_update(
             heading="Install Security Updates?",
-            target_count=len(sec_targets),
-            download_size_bytes=total_bytes,
-            is_large_download=is_large,
+            targets=sec_targets,
+            total_bytes=total_bytes,
+            is_large=is_large,
             includes_kernel=includes_kernel,
-            sample_packages=sec_targets,
-            preflight_warnings=list(pf.get("warnings") or []),
-            on_confirm=proceed,
+            on_proceed=proceed,
         )
 
     def on_update_selected_clicked(self) -> None:
@@ -1783,25 +1820,14 @@ class MainWindow(Adw.ApplicationWindow):
             if len(target_ids) == 1
             else f"Install {len(target_ids)} Selected Updates?"
         )
-        pf = self._evaluate_preflight_safe(target_ids, total_bytes, includes_kernel)
-        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
-        if not should_prompt_update_confirmation(
-            self.config.require_confirmation,
-            has_critical_warning,
-        ):
-            proceed(False)
-            return
-
-        show_update_confirm_dialog(
-            self,
+        self._confirm_or_proceed_update(
             heading=heading,
-            target_count=len(target_ids),
-            download_size_bytes=total_bytes,
-            is_large_download=is_large,
+            targets=target_ids,
+            total_bytes=total_bytes,
+            is_large=is_large,
             includes_kernel=includes_kernel,
-            sample_packages=target_ids,
+            on_proceed=lambda: proceed(False),
             snapshot_tool=snap_tool,
-            preflight_warnings=list(pf.get("warnings") or []),
             on_confirm_options=proceed,
         )
 
@@ -1866,25 +1892,14 @@ class MainWindow(Adw.ApplicationWindow):
 
             self.run_operation_stream("Updating All Software", task, done)
 
-        pf = self._evaluate_preflight_safe(all_ids, total_bytes, includes_kernel)
-        has_critical_warning = bool(is_large or includes_kernel or pf.get("has_critical_warning"))
-        if not should_prompt_update_confirmation(
-            self.config.require_confirmation,
-            has_critical_warning,
-        ):
-            proceed(False)
-            return
-
-        show_update_confirm_dialog(
-            self,
+        self._confirm_or_proceed_update(
             heading="Install All Pending Updates?",
-            target_count=count,
-            download_size_bytes=total_bytes,
-            is_large_download=is_large,
+            targets=all_ids,
+            total_bytes=total_bytes,
+            is_large=is_large,
             includes_kernel=includes_kernel,
-            sample_packages=all_ids,
+            on_proceed=lambda: proceed(False),
             snapshot_tool=snap_tool,
-            preflight_warnings=list(pf.get("warnings") or []),
             on_confirm_options=proceed,
         )
 

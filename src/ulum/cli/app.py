@@ -1,6 +1,7 @@
 import datetime
 import json
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sys
@@ -431,9 +432,13 @@ def update_cmd(
                     return
                 targets = remaining_targets
                 skipped_lower = {s.lower() for s in skipped_targets}
+                skipped_patterns = [
+                    re.compile(rf"(?<![\w:.-]){re.escape(sk)}(?![\w:.-])")
+                    for sk in skipped_lower
+                ]
                 effective_warnings = [
                     w for w in effective_warnings
-                    if not any(sk in w.lower() for sk in skipped_lower)
+                    if not any(pat.search(w.lower()) for pat in skipped_patterns)
                 ]
                 has_critical_warning = _is_critical_without_skipped(
                     pf,

@@ -730,6 +730,7 @@ def test_gui_update_handlers_honor_require_confirmation_and_safety_override(tmp_
 
         dialog_calls = []
         stream_calls = []
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
         monkeypatch.setattr(
             "ulum.gui.window.show_update_confirm_dialog",
             lambda _p, **kw: dialog_calls.append(kw["heading"]),

@@ -680,7 +680,7 @@ def test_remove_warns_when_target_app_is_running():
     assert "777" in res.stdout
 
 
-def test_show_update_confirm_dialog_renders_preflight_warnings(monkeypatch):
+def test_show_update_confirm_dialog_renders_preflight_warnings(tmp_path, monkeypatch):
     gi = pytest.importorskip("gi")
     try:
         gi.require_version("Gtk", "4.0")
@@ -691,8 +691,14 @@ def test_show_update_confirm_dialog_renders_preflight_warnings(monkeypatch):
     except Exception:
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "gui_dlg.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
@@ -739,7 +745,10 @@ def test_gui_home_preflight_chips_and_confirm_wiring(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
@@ -784,6 +793,14 @@ def test_gui_home_preflight_chips_and_confirm_wiring(tmp_path, monkeypatch):
         win.config.require_confirmation = False
 
         captured = []
+        bg_calls = 0
+
+        def _inline_bg(task, done):
+            nonlocal bg_calls
+            bg_calls += 1
+            done(task(), None)
+
+        monkeypatch.setattr(win, "run_in_background", _inline_bg)
         monkeypatch.setattr(
             "ulum.gui.window.show_update_confirm_dialog",
             lambda _p, **kw: captured.append(kw),
@@ -807,6 +824,14 @@ def test_gui_home_preflight_chips_and_confirm_wiring(tmp_path, monkeypatch):
                 assert captured[0]["preflight_warnings"] == [
                     "Critically low battery (11%) on battery power."
                 ]
+            assert bg_calls == 3
+
+            # Destroyed window ignores late async preflight callback
+            captured.clear()
+            win._is_destroyed = True
+            win.on_update_all_clicked()
+            assert captured == []
+            win._is_destroyed = False
         conn.close()
     finally:
         win.destroy()
@@ -904,4 +929,43 @@ def test_update_large_download_warning_deduplicated():
     assert res_legacy.exit_code == 0, res_legacy.output
     assert "Metered Connection Warning" in res_legacy.stdout
     assert "2.00 GB" in res_legacy.stdout
+
+
+def test_update_skip_running_preserves_prefix_overlapping_warning():
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    runner = CliRunner()
+    fake_pf = {
+        "metered": {"metered": False, "source": "nmcli", "detail": "no"},
+        "power": {"on_ac": True, "battery_percent": 100, "source": "sysfs"},
+        "running_apps": [{"qualified_id": "snap:foo", "pid": 42, "comm": "foo"}],
+        "warnings": [
+            "Running snap target snap:foo (PID 42) may fail to refresh or close unexpectedly.",
+            "Running snap target snap:foobar (PID 43) may fail to refresh or close unexpectedly.",
+        ],
+        "has_critical_warning": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc, \
+         patch("ulum.core.preflight.evaluate_preflight", return_value=fake_pf):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 1024,
+            "formatted_size": "1.0 KB",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.repo.get_updates.return_value = [
+            {"source": "snap", "package_id": "foo", "urgency": "Unknown"},
+            {"source": "snap", "package_id": "foobar", "urgency": "Unknown"},
+        ]
+        orc.execute_updates.return_value = [("snap", ExecutionResult(True, 0, "ok"))]
+        res = runner.invoke(app, ["update", "--all", "--skip-running", "--yes"])
+    assert res.exit_code == 0, res.output
+    assert "snap:foobar (PID 43)" in res.stdout
+    assert "snap:foo (PID 42)" not in res.stdout
+    assert orc.execute_updates.call_args.kwargs["targets"] == ["snap:foobar"]
 

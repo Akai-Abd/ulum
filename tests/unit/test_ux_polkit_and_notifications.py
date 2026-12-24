@@ -100,6 +100,7 @@ def test_gui_drawer_error_state_auto_close_completion_popup_and_auto_notify(temp
         assert win.drawer.revealer.get_reveal_child() is False
 
         # 3. Cancelled update shows calm toast, NOT an error dialog
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
         monkeypatch.setattr(win.orchestrator, "execute_updates", lambda **kw: [("apt", ExecutionResult(success=False, exit_code=130, error_summary="Operation cancelled by user."))])
         monkeypatch.setattr(win, "_sync_after_update", lambda r: r)
         monkeypatch.setattr("ulum.gui.window.show_update_confirm_dialog", lambda _p, **kw: kw["on_confirm_options"](False) if "on_confirm_options" in kw else kw["on_confirm"]())
