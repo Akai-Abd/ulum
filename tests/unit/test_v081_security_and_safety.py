@@ -1086,3 +1086,280 @@ def test_load_and_save_config_protect_corrupt_toml_and_use_named_temp_file(tmp_p
     assert len(final_cfg.excluded_packages) == 1
     assert list(tmp_path.glob("*.tmp")) == []
 
+
+def test_init_db_sets_busy_timeout_5000(tmp_path: Path):
+    from ulum.db.database import init_db
+
+    conn = init_db(tmp_path / "busy.db")
+    try:
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert timeout == 5000
+    finally:
+        conn.close()
+
+
+def test_run_migrations_creates_pre_migration_backup_and_skips_new_or_memory_db(tmp_path: Path):
+    import sqlite3
+    from ulum.db.database import init_db
+    from ulum.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
+
+    # 1. File-backed v1 DB gets a valid <db>.bak-v1 snapshot before upgrading
+    v1_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(v1_path))
+    conn.executescript("""
+        CREATE TABLE applications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            source_scope TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            installed_version TEXT NOT NULL,
+            install_location TEXT,
+            update_supported INTEGER NOT NULL DEFAULT 1,
+            remove_supported INTEGER NOT NULL DEFAULT 1,
+            last_scanned_at TEXT NOT NULL,
+            UNIQUE(source, source_scope, package_id)
+        );
+        INSERT INTO applications (
+            source, source_scope, package_id, display_name,
+            installed_version, last_scanned_at
+        ) VALUES ('apt', 'system', 'curl', 'curl', '7.88.1', '2026-01-01T00:00:00Z');
+        CREATE TABLE updates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            current_version TEXT NOT NULL,
+            available_version TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            details TEXT,
+            UNIQUE(source, package_id)
+        );
+        PRAGMA user_version = 1;
+    """)
+    run_migrations(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+    conn.close()
+
+    bak_v1 = Path(f"{v1_path}.bak-v1")
+    assert bak_v1.exists()
+    bak_conn = sqlite3.connect(str(bak_v1))
+    try:
+        assert bak_conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        rows = bak_conn.execute("SELECT package_id FROM applications").fetchall()
+        assert rows == [("curl",)]
+    finally:
+        bak_conn.close()
+
+    # 2. Brand-new DB (user_version == 0) creates no backup file
+    fresh_path = tmp_path / "fresh.db"
+    fresh_conn = init_db(fresh_path)
+    fresh_conn.close()
+    assert list(tmp_path.glob("fresh.db.bak-v*")) == []
+
+    # 3. In-memory DB runs migrations without error and creates no backup
+    mem_conn = sqlite3.connect(":memory:")
+    try:
+        run_migrations(mem_conn)
+        assert mem_conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+    finally:
+        mem_conn.close()
+
+    # 4. File-backed v3 DB gets <db>.bak-v3 before upgrading to v4
+    v3_path = tmp_path / "legacy_v3.db"
+    v3_conn = init_db(v3_path)
+    v3_conn.execute("PRAGMA user_version = 3")
+    v3_conn.commit()
+    run_migrations(v3_conn)
+    assert v3_conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+    v3_conn.close()
+    assert Path(f"{v3_path}.bak-v3").exists()
+
+    # 5. Re-running migrations at current version does not create additional backups
+    recheck_conn = sqlite3.connect(str(v1_path))
+    try:
+        run_migrations(recheck_conn)
+    finally:
+        recheck_conn.close()
+    assert not Path(f"{v1_path}.bak-v{CURRENT_SCHEMA_VERSION}").exists()
+
+
+def test_operation_lock_blocks_concurrent_acquirers_and_releases_cleanly(tmp_path: Path, monkeypatch):
+    import sys
+    from ulum.utils.oplock import OperationLock, OperationLockError
+
+    lock_path = tmp_path / "locks" / "ulum.lock"
+    sub_env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+
+    # Blocks a second acquirer in the same process and a child subprocess
+    with OperationLock(lock_path):
+        assert lock_path.exists()
+        with pytest.raises(OperationLockError):
+            with OperationLock(lock_path):
+                pytest.fail("Second lock acquisition must fail while held")
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys\n"
+                    "from ulum.utils.oplock import OperationLock, OperationLockError\n"
+                    f"lock = OperationLock({str(lock_path)!r})\n"
+                    "try:\n"
+                    "    lock.acquire()\n"
+                    "    print('ACQUIRED')\n"
+                    "    sys.exit(0)\n"
+                    "except OperationLockError:\n"
+                    "    print('BLOCKED')\n"
+                    "    sys.exit(42)\n"
+                ),
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+        )
+        assert probe.returncode == 42, f"stdout={probe.stdout!r} stderr={probe.stderr!r}"
+        assert "BLOCKED" in probe.stdout
+
+    # Acquires cleanly after release, including cross-process
+    probe_after = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from ulum.utils.oplock import OperationLock\n"
+                f"lock = OperationLock({str(lock_path)!r})\n"
+                "with lock:\n"
+                "    print('OK')\n"
+            ),
+        ],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+    )
+    assert probe_after.returncode == 0, probe_after.stderr
+    assert "OK" in probe_after.stdout
+
+    # Exception inside context manager still releases lock
+    with pytest.raises(RuntimeError, match="boom"):
+        with OperationLock(lock_path):
+            raise RuntimeError("boom")
+    with OperationLock(lock_path):
+        pass
+
+    # Default lock path honors XDG_DATA_HOME
+    xdg_data = tmp_path / "xdg_data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.delenv("PKEXEC_UID", raising=False)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    with OperationLock() as default_lock:
+        assert default_lock.lock_path == xdg_data / "ulum" / "ulum.lock"
+        assert default_lock.lock_path.exists()
+
+    # Symlink target is rejected (O_NOFOLLOW)
+    real_target = tmp_path / "real_file"
+    real_target.write_text("", encoding="utf-8")
+    sym_lock = tmp_path / "sym.lock"
+    os.symlink(real_target, sym_lock)
+    with pytest.raises((OperationLockError, OSError)):
+        with OperationLock(sym_lock):
+            pytest.fail("Symlink lock file must be rejected")
+
+
+def test_setup_logger_adds_rotating_file_handler_and_avoids_duplicates(tmp_path: Path, monkeypatch):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from ulum.utils.logging import setup_logger
+
+    state_home = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    monkeypatch.delenv("PKEXEC_UID", raising=False)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+
+    log = logging.getLogger("ulum")
+    saved_handlers = list(log.handlers)
+    for h in saved_handlers:
+        log.removeHandler(h)
+    try:
+        setup_logger()
+        setup_logger(debug=True)
+        log.info("v081 rotating log test message")
+        for h in log.handlers:
+            h.flush()
+
+        expected_log = state_home / "ulum" / "ulum.log"
+        assert expected_log.exists()
+        assert "v081 rotating log test message" in expected_log.read_text(encoding="utf-8")
+
+        rotating_handlers = [h for h in log.handlers if isinstance(h, RotatingFileHandler)]
+        assert len(rotating_handlers) == 1
+        assert Path(rotating_handlers[0].baseFilename) == expected_log.resolve()
+        assert rotating_handlers[0].maxBytes == 1024 * 1024
+        assert rotating_handlers[0].backupCount == 3
+
+        stream_handlers = [
+            h for h in log.handlers
+            if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        ]
+        assert len(stream_handlers) == 1
+
+        # Unwritable XDG_STATE_HOME fails open without crashing
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("file", encoding="utf-8")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker))
+        safe_log = setup_logger()
+        assert safe_log is log
+        assert any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in safe_log.handlers
+        )
+    finally:
+        for h in list(log.handlers):
+            log.removeHandler(h)
+            h.close()
+        for h in saved_handlers:
+            log.addHandler(h)
+
+
+def test_repository_prune_history_bounds_tables_and_returns_count(temp_db):
+    repo, _ = temp_db
+    conn = repo.conn
+    ts = "2026-12-01T00:00:00+00:00"
+
+    for i in range(10):
+        repo.record_update_history("apt", f"pkg-{i}", "1.0", "1.1", "success", 0, ts, ts)
+    for i in range(8):
+        repo.record_removal_history("apt", f"rem-{i}", f"Rem {i}", "purge", [f"rem-{i}"], [], [], "success", 0, ts, ts)
+    for i in range(9):
+        repo.record_operation_history("update", target_id=f"apt:op-{i}", source="apt")
+    for i in range(7):
+        repo.record_kernel_clean(f"6.8.0-{i}-generic", [f"linux-image-6.8.0-{i}"])
+    for i in range(6):
+        repo.record_self_update("0.8.0", f"0.8.{i + 1}")
+    repo.record_repo_fix("/etc/apt/sources.list.d/bad.list", 1, "deb http://bad noble main", "404")
+
+    with pytest.raises(ValueError):
+        repo.prune_history(max_rows=-1)
+
+    pruned = repo.prune_history(max_rows=5)
+    assert pruned == (5 + 3 + 4 + 2 + 1)
+
+    assert [r["package_id"] for r in repo.get_update_history(limit=20)] == [f"pkg-{i}" for i in range(9, 4, -1)]
+    assert [r["package_id"] for r in repo.get_removal_history(limit=20)] == [f"rem-{i}" for i in range(7, 2, -1)]
+    assert [r["target_id"] for r in repo.get_operation_history(limit=20)] == [f"apt:op-{i}" for i in range(8, 3, -1)]
+    assert conn.execute("SELECT COUNT(*) FROM kernel_cleans").fetchone()[0] == 5
+    assert conn.execute("SELECT COUNT(*) FROM self_updates").fetchone()[0] == 5
+
+    # Idempotent when already bounded
+    assert repo.prune_history(max_rows=5) == 0
+
+    # Zero clears history tables while keeping active repo_fixes untouched
+    assert repo.prune_history(max_rows=0) == 25
+    assert repo.get_update_history(limit=20) == []
+    assert repo.get_removal_history(limit=20) == []
+    assert repo.get_operation_history(limit=20) == []
+    assert conn.execute("SELECT COUNT(*) FROM kernel_cleans").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM self_updates").fetchone()[0] == 0
+    assert len(repo.get_repo_fixes()) == 1
+
+
