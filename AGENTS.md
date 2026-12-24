@@ -19,7 +19,7 @@ Whenever you make any changes to this codebase (new features, bug fixes, CLI fla
 3. **ALWAYS update `CHANGELOG.md`**:
    - Document all changes under the matching semantic version header.
 
-# — Superpowers-Driven Engineering Guide
+## **Superpowers-Driven Engineering Guide**:
 
 > Purpose: give AI coding agents a consistent, safe, testable way to work in this repository.
 > This file defines project-level working rules. Superpowers skills provide task-specific workflows when they are installed and available in the current agent environment.
