@@ -197,7 +197,6 @@ class KernelCleaner:
 
         is_safe = (
             running not in removable_releases
-            and len(packages_to_remove) > 0
             and not leaves_fewer_than_two
         )
         safety_error = None

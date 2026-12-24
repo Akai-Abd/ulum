@@ -445,7 +445,7 @@ def cleanup_cmd(
         for w in plan.get("dkms_warnings", []):
             console.print(f"  • [yellow]DKMS Warning:[/yellow] {w}")
 
-        if not plan.get("is_safe", True):
+        if not plan.get("is_safe", True) or plan.get("safety_error"):
             err_msg = plan.get("safety_error") or "Plan rejected by safety guard."
             console.print(f"[bold red]Action aborted by safety guard:[/bold red] {err_msg}")
             raise typer.Exit(code=1)

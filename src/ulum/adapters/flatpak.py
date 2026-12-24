@@ -268,35 +268,54 @@ class FlatpakAdapter(BaseAdapter):
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
+        installed = self.list_installed()
+        scope_installed = [a for a in installed if a.source_scope == target.source_scope]
+        ref = self._disambiguate_ref(target.package_id, scope_installed)
         scope_flag = "--user" if target.source_scope == ScopeType.USER else "--system"
-        native_cmd = ["flatpak", "uninstall", "-y", scope_flag]
-        if complete:
-            native_cmd.append("--delete-data")
-        native_cmd.append(target.package_id)
+        # Do not pass --delete-data: under pkexec, stripped session D-Bus/DISPLAY causes
+        # flatpak to abort with "Cannot autolaunch D-Bus without X11 $DISPLAY" (and root
+        # would target /root/.var/app). RemovalExecutor cleans ~/.var/app/<app_id> directly.
+        native_cmd = ["flatpak", "uninstall", "-y", "--noninteractive", scope_flag, ref]
 
         cleanup_items: List[CleanupCandidate] = []
+        preserved_items = ["Unused runtimes (run 'flatpak uninstall --unused' separately)"]
+        safety_warnings: List[str] = []
         if complete:
             app_base_id = target.package_id.split("//")[0]
             var_app_dir = get_user_home() / ".var" / "app" / app_base_id
+            has_other_install = any(
+                a.package_id.split("//")[0] == app_base_id
+                and not (a.source_scope == target.source_scope and a.package_id == target.package_id)
+                for a in installed
+            )
             if var_app_dir.exists():
-                cleanup_items.append(
-                    CleanupCandidate(
-                        path=var_app_dir,
-                        candidate_type="data",
-                        evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
-                        confidence=ConfidenceLevel.VERIFIED,
+                if has_other_install:
+                    preserved_items.append(
+                        f"{var_app_dir} (shared with another installed branch or scope of '{app_base_id}')"
                     )
-                )
+                    safety_warnings.append(
+                        f"Preserved shared Flatpak data directory '{var_app_dir}' because another branch or scope of '{app_base_id}' is still installed."
+                    )
+                else:
+                    cleanup_items.append(
+                        CleanupCandidate(
+                            path=var_app_dir,
+                            candidate_type="data",
+                            evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
+                            confidence=ConfidenceLevel.VERIFIED,
+                        )
+                    )
 
         return RemovalPlan(
             application=target,
             complete=complete,
             native_command=native_cmd,
-            packages_to_remove=[target.package_id],
+            packages_to_remove=[ref],
             dependencies_to_remove=[],
             cleanup_items=cleanup_items,
-            preserved_items=["Unused runtimes (run 'flatpak uninstall --unused' separately)"],
+            preserved_items=preserved_items,
             is_safe=True,
+            safety_warnings=safety_warnings,
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
@@ -314,7 +333,7 @@ class FlatpakAdapter(BaseAdapter):
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
-            removed_items=plan.packages_to_remove,
+            removed_items=(plan.packages_to_remove if res.returncode == 0 else []),
             error_summary=err_summary,
         )
 

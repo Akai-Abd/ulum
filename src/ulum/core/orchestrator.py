@@ -500,32 +500,33 @@ class Orchestrator:
                             on_line(f"[{src.upper()}] Updating {', '.join(pkgs)}...")
                         res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    if res.success and not dry_run:
+                    if not dry_run:
+                        if res.success:
+                            for pkg in pkgs:
+                                self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
                         for pkg in pkgs:
-                            self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
-                    for pkg in pkgs:
-                        self.repo.record_update_history(
-                            source=src,
-                            package_id=pkg,
-                            previous_version=None,
-                            new_version=None,
-                            status="success" if res.success else "failed",
-                            exit_code=res.exit_code,
-                            started_at=started,
-                            finished_at=finished,
-                            error_summary=res.error_summary,
-                        )
-                        self.repo.record_operation_history(
-                            operation_type="update",
-                            target_id=f"{src}:{pkg}",
-                            source=src,
-                            status="success" if res.success else "failed",
-                            exit_code=res.exit_code,
-                            approved_plan_summary=f"Update {src}:{pkg}",
-                            started_at=started,
-                            finished_at=finished,
-                            error_summary=res.error_summary,
-                        )
+                            self.repo.record_update_history(
+                                source=src,
+                                package_id=pkg,
+                                previous_version=None,
+                                new_version=None,
+                                status="success" if res.success else "failed",
+                                exit_code=res.exit_code,
+                                started_at=started,
+                                finished_at=finished,
+                                error_summary=res.error_summary,
+                            )
+                            self.repo.record_operation_history(
+                                operation_type="update",
+                                target_id=f"{src}:{pkg}",
+                                source=src,
+                                status="success" if res.success else "failed",
+                                exit_code=res.exit_code,
+                                approved_plan_summary=f"Update {src}:{pkg}",
+                                started_at=started,
+                                finished_at=finished,
+                                error_summary=res.error_summary,
+                            )
                     results.append((src, res))
         else:
             sources_to_run = [source] if source else list(active_adapters.keys())
@@ -573,40 +574,46 @@ class Orchestrator:
                             on_line(f"[{src.upper()}] Running bulk update...")
                         res = _invoke_execute(adapter, pkgs)
                     finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    if res.success and not dry_run:
-                        if pkgs is not None:
-                            for pkg in pkgs:
-                                self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
-                        else:
-                            self.repo.delete_updates_by_source(src)
-                    self.repo.record_update_history(
-                        source=src,
-                        package_id="<bulk>",
-                        previous_version=None,
-                        new_version=None,
-                        status="success" if res.success else "failed",
-                        exit_code=res.exit_code,
-                        started_at=started,
-                        finished_at=finished,
-                        error_summary=res.error_summary,
-                    )
-                    self.repo.record_operation_history(
-                        operation_type="update",
-                        target_id=f"{src}:<bulk>",
-                        source=src,
-                        status="success" if res.success else "failed",
-                        exit_code=res.exit_code,
-                        approved_plan_summary=f"Bulk update {src}",
-                        started_at=started,
-                        finished_at=finished,
-                        error_summary=res.error_summary,
-                    )
+                    if not dry_run:
+                        if res.success:
+                            if pkgs is not None:
+                                for pkg in pkgs:
+                                    self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
+                            else:
+                                self.repo.delete_updates_by_source(src)
+                        self.repo.record_update_history(
+                            source=src,
+                            package_id="<bulk>",
+                            previous_version=None,
+                            new_version=None,
+                            status="success" if res.success else "failed",
+                            exit_code=res.exit_code,
+                            started_at=started,
+                            finished_at=finished,
+                            error_summary=res.error_summary,
+                        )
+                        self.repo.record_operation_history(
+                            operation_type="update",
+                            target_id=f"{src}:<bulk>",
+                            source=src,
+                            status="success" if res.success else "failed",
+                            exit_code=res.exit_code,
+                            approved_plan_summary=f"Bulk update {src}",
+                            started_at=started,
+                            finished_at=finished,
+                            error_summary=res.error_summary,
+                        )
                     results.append((src, res))
 
         return results
 
-    def plan_removal(self, identifier: str, complete: bool = False) -> Tuple[ApplicationRecord, RemovalPlan]:
-        app = self.repo.get_application_by_id(identifier)
+    def plan_removal(
+        self,
+        identifier: str,
+        complete: bool = False,
+        scope: Optional[str] = None,
+    ) -> Tuple[ApplicationRecord, RemovalPlan]:
+        app = self.repo.get_application_by_id(identifier, scope=scope)
         if not app:
             # Fallback: create ad-hoc record from identifier
             if ":" in identifier:
@@ -614,9 +621,10 @@ class Orchestrator:
             else:
                 src, pkg = "apt", identifier
             from ulum.core.models import ScopeType, SourceType
+            resolved_scope = ScopeType(scope) if scope in (ScopeType.SYSTEM.value, ScopeType.USER.value) else ScopeType.SYSTEM
             app = ApplicationRecord(
                 source=SourceType(src),
-                source_scope=ScopeType.SYSTEM,
+                source_scope=resolved_scope,
                 package_id=pkg,
                 display_name=pkg,
                 installed_version="unknown",
@@ -642,7 +650,11 @@ class Orchestrator:
 
         if not dry_run:
             if res.success:
-                self.repo.delete_application(plan.application.source.value, plan.application.package_id)
+                self.repo.delete_application(
+                    plan.application.source.value,
+                    plan.application.package_id,
+                    scope=plan.application.source_scope.value,
+                )
             self.repo.record_removal_history(
                 source=plan.application.source.value,
                 package_id=plan.application.package_id,

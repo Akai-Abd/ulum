@@ -217,6 +217,19 @@ class AptAdapter(BaseAdapter):
             error_summary=err_summary,
         )
 
+    def _parse_rdepends_output(self, stdout: str, package_id: str) -> List[str]:
+        self_names = {package_id, package_id.split(":", 1)[0]}
+        rdeps: List[str] = []
+        for raw_line in stdout.splitlines():
+            # apt-cache rdepends indents multi-arch/virtual alternative names with 4+ spaces
+            if not raw_line.strip() or raw_line.startswith("    "):
+                continue
+            item = raw_line.strip().lstrip("|").strip()
+            if not item or item in self_names or item.startswith("<") or item.endswith(":"):
+                continue
+            rdeps.append(item)
+        return list(dict.fromkeys(rdeps))
+
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
         native_cmd = (
             ["apt-get", "purge", "-y", target.package_id]
@@ -228,15 +241,17 @@ class AptAdapter(BaseAdapter):
         safety_warnings: List[str] = []
         has_critical_rdeps = False
 
-        # Check reverse dependencies
-        rdep_res = run_cmd(["apt-cache", "rdepends", "--installed", target.package_id])
-        if rdep_res.returncode == 0:
-            self_names = {target.package_id, target.package_id.split(":", 1)[0]}
-            lines = [l.strip().lstrip("|").strip() for l in rdep_res.stdout.splitlines() if l.strip()]
-            rdeps = [
-                l for l in lines
-                if l not in self_names and not l.startswith("<") and not l.endswith(":")
+        # Check hard installed reverse dependencies only (ignore Suggests/Recommends/Enhances)
+        rdep_res = run_cmd(
+            [
+                "apt-cache", "rdepends", "--installed",
+                "--no-recommends", "--no-suggests", "--no-conflicts",
+                "--no-breaks", "--no-replaces", "--no-enhances",
+                target.package_id,
             ]
+        )
+        if rdep_res.returncode == 0:
+            rdeps = self._parse_rdepends_output(rdep_res.stdout, target.package_id)
             if rdeps:
                 has_critical_rdeps = True
                 safety_warnings.append(
@@ -286,7 +301,7 @@ class AptAdapter(BaseAdapter):
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
-            removed_items=plan.packages_to_remove,
+            removed_items=(plan.packages_to_remove if res.returncode == 0 else []),
             error_summary=err_summary,
         )
 
@@ -300,13 +315,16 @@ class AptAdapter(BaseAdapter):
                 if line.startswith("Depends:"):
                     deps.append(line.split("Depends:", 1)[1].strip())
 
-        self_names = {package_id, package_id.split(":", 1)[0]}
-        res_rdep = run_cmd(["apt-cache", "rdepends", "--installed", package_id])
+        res_rdep = run_cmd(
+            [
+                "apt-cache", "rdepends", "--installed",
+                "--no-recommends", "--no-suggests", "--no-conflicts",
+                "--no-breaks", "--no-replaces", "--no-enhances",
+                package_id,
+            ]
+        )
         if res_rdep.returncode == 0:
-            for line in res_rdep.stdout.splitlines():
-                line = line.strip().lstrip("|").strip()
-                if line and line not in self_names and not line.startswith("<") and not line.endswith(":"):
-                    rdeps.append(line)
+            rdeps = self._parse_rdepends_output(res_rdep.stdout, package_id)
 
         return {"depends": deps, "rdepends": rdeps}
 

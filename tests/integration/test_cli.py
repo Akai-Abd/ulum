@@ -1,7 +1,14 @@
+import pytest
 from typer.testing import CliRunner
 from ulum.cli.app import app
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def isolate_cli_db_and_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "test_cli.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
 def test_cli_version():
     result = runner.invoke(app, ["version"])

@@ -1431,10 +1431,22 @@ class MainWindow(Adw.ApplicationWindow):
             self.toast("Select an application to uninstall first.")
             return
         qualified_id = item.qualified_id
+        target_scope = item.source_scope
         try:
-            _app_rec, plan = self.orchestrator.plan_removal(qualified_id, complete=complete)
+            _app_rec, plan = self.orchestrator.plan_removal(
+                qualified_id, complete=complete, scope=target_scope
+            )
         except Exception as e:
             show_error_dialog(self, "Plan Error", str(e))
+            return
+
+        if not plan.is_safe:
+            details = "\n".join(plan.safety_warnings) or "Critical reverse dependencies or unsafe paths detected."
+            show_error_dialog(
+                self,
+                f"Removal Blocked — {qualified_id}",
+                f"ULUM blocked this removal for safety:\n\n{details}",
+            )
             return
 
         def execute_removal() -> None:
@@ -1447,6 +1459,7 @@ class MainWindow(Adw.ApplicationWindow):
                     show_error_dialog(self, "Removal Failed", str(err))
                 else:
                     self.reload_installed_data()
+                    self.reload_updates_data(run_home_diagnostics=False)
                     self.reload_history_data()
                     self._refresh_home_async()
                     self.toast(f"Removed {qualified_id}.")

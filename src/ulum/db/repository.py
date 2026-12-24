@@ -56,17 +56,27 @@ class Repository:
                         (prune_source, now),
                     )
 
-    def delete_application(self, source: str, package_id: str) -> None:
+    def delete_application(self, source: str, package_id: str, scope: Optional[str] = None) -> None:
         with self._lock:
             with self.conn:
-                self.conn.execute(
-                    "DELETE FROM applications WHERE source = ? AND package_id = ?",
-                    (source, package_id),
-                )
-                self.conn.execute(
-                    "DELETE FROM updates WHERE source = ? AND package_id = ?",
-                    (source, package_id),
-                )
+                if scope:
+                    self.conn.execute(
+                        "DELETE FROM applications WHERE source = ? AND source_scope = ? AND package_id = ?",
+                        (source, scope, package_id),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM updates WHERE source = ? AND source_scope = ? AND package_id = ?",
+                        (source, scope, package_id),
+                    )
+                else:
+                    self.conn.execute(
+                        "DELETE FROM applications WHERE source = ? AND package_id = ?",
+                        (source, package_id),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM updates WHERE source = ? AND package_id = ?",
+                        (source, package_id),
+                    )
 
     def get_applications(self, source: Optional[str] = None) -> List[ApplicationRecord]:
         query = "SELECT source, source_scope, package_id, display_name, installed_version, install_location, update_supported, remove_supported FROM applications"
@@ -96,19 +106,31 @@ class Repository:
             )
         return records
 
-    def get_application_by_id(self, identifier: str) -> Optional[ApplicationRecord]:
+    def get_application_by_id(self, identifier: str, scope: Optional[str] = None) -> Optional[ApplicationRecord]:
         with self._lock:
             if ":" in identifier:
                 source, pkg_id = identifier.split(":", 1)
-                cursor = self.conn.execute(
-                    "SELECT * FROM applications WHERE source = ? AND package_id = ? LIMIT 1",
-                    (source, pkg_id),
-                )
+                if scope:
+                    cursor = self.conn.execute(
+                        "SELECT * FROM applications WHERE source = ? AND source_scope = ? AND package_id = ? LIMIT 1",
+                        (source, scope, pkg_id),
+                    )
+                else:
+                    cursor = self.conn.execute(
+                        "SELECT * FROM applications WHERE source = ? AND package_id = ? LIMIT 1",
+                        (source, pkg_id),
+                    )
             else:
-                cursor = self.conn.execute(
-                    "SELECT * FROM applications WHERE package_id = ? OR display_name = ? LIMIT 1",
-                    (identifier, identifier),
-                )
+                if scope:
+                    cursor = self.conn.execute(
+                        "SELECT * FROM applications WHERE source_scope = ? AND (package_id = ? OR display_name = ?) LIMIT 1",
+                        (scope, identifier, identifier),
+                    )
+                else:
+                    cursor = self.conn.execute(
+                        "SELECT * FROM applications WHERE package_id = ? OR display_name = ? LIMIT 1",
+                        (identifier, identifier),
+                    )
             row = cursor.fetchone()
         if not row:
             return None

@@ -148,7 +148,7 @@ class SnapAdapter(BaseAdapter):
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
-            removed_items=plan.packages_to_remove,
+            removed_items=(plan.packages_to_remove if res.returncode == 0 else []),
             error_summary=err_summary,
         )
 
