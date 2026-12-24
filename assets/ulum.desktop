@@ -6,5 +6,5 @@ Exec=ulum-gui
 Icon=ulum
 Terminal=false
 Type=Application
-Categories=System;Settings;PackageManager;
+Categories=System;PackageManager;
 Keywords=update;package;apt;flatpak;snap;appimage;cleanup;

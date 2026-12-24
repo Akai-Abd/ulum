@@ -1636,5 +1636,77 @@ def test_release_workflow_has_deb_helper_smoke_test():
     assert "apt-upgrade curl-" in text
 
 
+def test_build_deb_lintian_compliance_metadata_and_docs():
+    import re
 
+    build_script = Path(__file__).resolve().parents[2] / "scripts" / "build_deb.sh"
+    text = build_script.read_text(encoding="utf-8")
+
+    assert "umask 022" in text
+    assert "polkitd | policykit-1, pkexec" in text
+    assert "policykit-1 | polkitd" not in text
+    assert "psmisc" in text
+    assert "Recommends: dpkg-repack" in text
+    assert "levisdavid555@gmail.com" not in text
+    assert 'chmod 0755 "$PKG_DIR/usr/bin/ulum"' in text
+    assert "usr/share/doc/ulum/copyright" in text
+    assert "usr/share/doc/ulum/changelog.gz" in text
+    assert "gzip -9 -n" in text
+
+    desc_match = re.search(r"(?m)^Description: .*\n((?: .*\n)+)", text)
+    assert desc_match is not None, "Expected extended Description lines in DEBIAN/control"
+    for line in desc_match.group(1).splitlines():
+        assert len(line) <= 80, f"Extended description line exceeds 80 chars ({len(line)}): {line!r}"
+
+
+def test_desktop_entry_has_single_main_category():
+    desktop_file = Path(__file__).resolve().parents[2] / "assets" / "ulum.desktop"
+    lines = desktop_file.read_text(encoding="utf-8").splitlines()
+    assert "Categories=System;PackageManager;" in lines
+
+
+def test_ci_and_release_workflows_are_pinned_and_gated():
+    import re
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[2]
+    checkout_sha = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+    release_sha = "softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631"
+    pinned_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+
+    ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+    release_path = repo_root / ".github" / "workflows" / "release.yml"
+    assert ci_path.exists(), "Expected .github/workflows/ci.yml to exist"
+
+    ci_text = ci_path.read_text(encoding="utf-8")
+    release_text = release_path.read_text(encoding="utf-8")
+
+    ci_data = yaml.safe_load(ci_text)
+    release_data = yaml.safe_load(release_text)
+    assert isinstance(ci_data, dict) and "pull_request" in (ci_data.get("on") or ci_data.get(True, {}))
+    assert isinstance(release_data, dict)
+
+    assert "actions/setup-python" not in release_text
+    assert checkout_sha in ci_text
+    assert checkout_sha in release_text
+    assert release_sha in release_text
+
+    for wf_name, wf_data in (("ci.yml", ci_data), ("release.yml", release_data)):
+        for job in wf_data.get("jobs", {}).values():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    assert pinned_re.match(uses), f"Unpinned action in {wf_name}: {uses!r}"
+
+    for wf_text in (ci_text, release_text):
+        assert "desktop-file-validate assets/ulum.desktop" in wf_text
+        assert "lintian" in wf_text
+        assert "ulum-helper" in wf_text
+        assert "repo-copy /etc/shadow /etc/apt/sources.list.d/evil.list" in wf_text
+        assert "apt-upgrade curl-" in wf_text
+
+    assert "xvfb-run -a" in ci_text and "pytest" in ci_text
+    assert ci_text.index("./scripts/build_deb.sh") < ci_text.index("lintian --fail-on error")
+    assert release_text.index("lintian --fail-on error") < release_text.index("Upload Stable Release Asset")
+    assert release_text.index("desktop-file-validate assets/ulum.desktop") < release_text.index("Upload Stable Release Asset")
 
