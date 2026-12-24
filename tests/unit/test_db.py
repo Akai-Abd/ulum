@@ -225,9 +225,9 @@ def test_migration_v1_to_v2(tmp_path):
     # Run migrations
     run_migrations(conn)
 
-    # Verify user_version is 4
+    # Verify user_version is 5
     v = conn.execute("PRAGMA user_version").fetchone()[0]
-    assert v == 4
+    assert v == 5
 
     # Verify urgency, source_scope, and download_size_bytes columns were added
     cols_after = [r[1] for r in conn.execute("PRAGMA table_info(updates)").fetchall()]
@@ -285,7 +285,7 @@ def test_updates_dual_scope_and_v2_to_v3_migration(tmp_path):
         PRAGMA user_version = 2;
     """)
     run_migrations(conn)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
     repo = Repository(conn)
     # Existing v2 row preserved with default scope 'system'

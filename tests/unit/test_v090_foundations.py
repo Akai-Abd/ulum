@@ -193,3 +193,310 @@ def test_apt_execute_update_does_not_fail_if_auto_restore_fails():
     with patch("ulum.adapters.apt.run_cmd", side_effect=fake_run):
         res = AptAdapter().execute_update(targets=["libssl3"])
     assert res.success is True and res.exit_code == 0
+
+
+# --- Task 3: Schema v5 Migration, Version History Metadata & Dead Writer Wiring ---
+
+
+def test_schema_v5_adds_metadata_and_deferral_columns(tmp_path):
+    from ulum.db.database import init_db
+    from ulum.db.migrations import CURRENT_SCHEMA_VERSION
+
+    conn = init_db(tmp_path / "test.db")
+    assert CURRENT_SCHEMA_VERSION == 5
+    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert ver == 5
+    uh_cols = {r[1] for r in conn.execute("PRAGMA table_info(update_history)").fetchall()}
+    up_cols = {r[1] for r in conn.execute("PRAGMA table_info(updates)").fetchall()}
+    assert "metadata_json" in uh_cols
+    assert {"update_status", "deferral_note"}.issubset(up_cols)
+    conn.close()
+
+
+def test_schema_v5_migration_upgrades_v4_idempotently(tmp_path):
+    import sqlite3
+    from ulum.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
+
+    db_path = tmp_path / "v4.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript("""
+        CREATE TABLE update_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            previous_version TEXT,
+            new_version TEXT,
+            status TEXT NOT NULL,
+            exit_code INTEGER,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            error_summary TEXT
+        );
+        CREATE TABLE updates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            source_scope TEXT NOT NULL DEFAULT 'system',
+            package_id TEXT NOT NULL,
+            current_version TEXT NOT NULL,
+            available_version TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            details TEXT,
+            urgency TEXT NOT NULL DEFAULT 'Unknown',
+            download_size_bytes INTEGER DEFAULT NULL,
+            UNIQUE(source, source_scope, package_id)
+        );
+        PRAGMA user_version = 4;
+    """)
+    run_migrations(conn)
+    assert CURRENT_SCHEMA_VERSION == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    uh_cols = {r[1] for r in conn.execute("PRAGMA table_info(update_history)").fetchall()}
+    up_cols = {r[1] for r in conn.execute("PRAGMA table_info(updates)").fetchall()}
+    assert "metadata_json" in uh_cols
+    assert {"update_status", "deferral_note"}.issubset(up_cols)
+    # Second run is a clean no-op
+    run_migrations(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    conn.close()
+
+
+def test_orchestrator_records_previous_and_new_versions_in_update_history(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "test.db")
+    repo = Repository(conn)
+    app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.5.0")
+    repo.save_applications([app])
+    repo.save_updates([UpdateRecord(app, "8.6.0", urgency="Security")])
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"]))
+    orc.adapters["apt"].is_available = MagicMock(return_value=True)
+    orc.adapters["apt"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "done"))
+    orc.execute_updates(targets=["apt:curl"])
+    hist = repo.get_update_history(limit=5)
+    assert hist[0]["previous_version"] == "8.5.0"
+    assert hist[0]["new_version"] == "8.6.0"
+    meta = json.loads(hist[0]["metadata_json"])
+    assert meta["source_scope"] == "system"
+    fetched = repo.get_update_history_by_id(hist[0]["id"])
+    assert fetched is not None and fetched["package_id"] == "curl"
+    assert json.loads(fetched["metadata_json"])["source_scope"] == "system"
+    assert repo.get_update_history_by_id(999999) is None
+    conn.close()
+
+
+def test_orchestrator_bulk_update_records_versions_and_metadata(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "bulk.db")
+    repo = Repository(conn)
+    app1 = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.example.App", "App", "1.0.0")
+    app2 = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.Excluded", "Excl", "2.0.0")
+    repo.save_applications([app1, app2])
+    repo.save_updates([
+        UpdateRecord(app1, "1.1.0", urgency="Feature"),
+        UpdateRecord(app2, "2.1.0", urgency="Feature"),
+    ])
+    orc = Orchestrator(
+        repo,
+        UlumConfig(enabled_adapters=["flatpak"], excluded_packages=["flatpak:org.example.Excluded"]),
+    )
+    orc.adapters["flatpak"].is_available = MagicMock(return_value=True)
+    orc.adapters["flatpak"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "done"))
+    orc.execute_updates(source="flatpak")
+    hist = repo.get_update_history(limit=10)
+    assert len(hist) == 1
+    assert hist[0]["package_id"] == "org.example.App"
+    assert hist[0]["previous_version"] == "1.0.0"
+    assert hist[0]["new_version"] == "1.1.0"
+    assert json.loads(hist[0]["metadata_json"])["source_scope"] == "user"
+    conn.close()
+
+
+def test_repo_get_updates_excludes_deferred_by_default(tmp_path):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "test.db")
+    repo = Repository(conn)
+    app1 = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.5.0")
+    app2 = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "mesa", "mesa", "24.0")
+    repo.save_updates([
+        UpdateRecord(app1, "8.6.0", update_status="available"),
+        UpdateRecord(app2, "24.1", update_status="phased", deferral_note="phased 20%"),
+    ])
+    avail = repo.get_updates()
+    assert [u["package_id"] for u in avail] == ["curl"]
+    assert avail[0]["update_status"] == "available"
+    all_upds = repo.get_updates(include_deferred=True)
+    assert {u["package_id"] for u in all_upds} == {"curl", "mesa"}
+    mesa = next(u for u in all_upds if u["package_id"] == "mesa")
+    assert mesa["update_status"] == "phased"
+    assert mesa["deferral_note"] == "phased 20%"
+    conn.close()
+
+
+def test_repo_record_download_estimate_and_orchestrator_wiring(tmp_path):
+    from unittest.mock import MagicMock
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "dl.db")
+    repo = Repository(conn)
+    est_id = repo.record_download_estimate(source="apt", estimated_bytes=2048, scan_id="scan-1", ttl_seconds=600)
+    assert isinstance(est_id, int) and est_id > 0
+    row = conn.execute("SELECT * FROM download_estimates WHERE id = ?", (est_id,)).fetchone()
+    assert row["source"] == "apt"
+    assert row["estimated_bytes"] == 2048
+    assert row["scan_id"] == "scan-1"
+    assert row["status"] == "valid"
+    assert row["expires_at"] > row["estimated_at"]
+
+    orc = Orchestrator(repo, UlumConfig(enabled_adapters=["apt"]))
+    orc.adapters["apt"].is_available = MagicMock(return_value=True)
+    orc.adapters["apt"].get_download_size = MagicMock(return_value=4096)
+    summary = orc._compute_download_summary({"apt": orc.adapters["apt"]}, use_cached=True)
+    assert summary["total_bytes"] == 4096
+    rows = conn.execute("SELECT source, estimated_bytes FROM download_estimates ORDER BY id DESC").fetchall()
+    assert rows[0]["source"] == "apt" and rows[0]["estimated_bytes"] == 4096
+
+    # Logging failure must never break _compute_download_summary
+    with patch.object(repo, "record_download_estimate", side_effect=RuntimeError("db locked")):
+        summary2 = orc._compute_download_summary({"apt": orc.adapters["apt"]}, use_cached=True)
+    assert summary2["total_bytes"] == 4096
+    conn.close()
+
+
+def test_cli_wires_v2_audit_writers(tmp_path):
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ExecutionResult
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+    from ulum.doctor.health import DoctorReport, HealthCheckResult
+
+    conn = init_db(tmp_path / "cli_audit.db")
+    repo = Repository(conn)
+    orc_stub = type("O", (), {"repo": repo})()
+    runner = CliRunner()
+
+    # 1. record_repo_fix after AptRepoDoctor.fix_all_broken
+    report = DoctorReport(
+        timestamp="2026-12-25T00:00:00+00:00",
+        overall_status="healthy",
+        exit_code=0,
+        failing_checks=[],
+        checks=[HealthCheckResult(name="distro", title="Distro", status="ok", message="ok")],
+    )
+    with patch("ulum.doctor.health.SystemDoctor.run_all_checks", return_value=report), \
+         patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.AptRepoDoctor.fix_all_broken", return_value={
+             "found_count": 1,
+             "disabled_count": 1,
+             "disabled_entries": [{
+                 "file": "/etc/apt/sources.list.d/bad.list",
+                 "line_number": 2,
+                 "line_content": "deb http://bad noble main",
+                 "reason": "404 Not Found",
+                 "backup_path": "/etc/apt/sources.list.d/bad.list.ulum-backup-1",
+             }],
+             "errors": [],
+             "success": True,
+         }):
+        res = runner.invoke(app, ["doctor", "--fix-repos"])
+    assert res.exit_code == 0, res.output
+    fixes = repo.get_repo_fixes()
+    assert len(fixes) == 1 and fixes[0]["file_path"] == "/etc/apt/sources.list.d/bad.list"
+
+    # 2. record_kernel_clean after KernelCleaner.execute_cleanup
+    kernel_plan = {
+        "running_kernel": "6.8.0-50-generic",
+        "kept_kernels": ["6.8.0-50-generic", "6.8.0-49-generic"],
+        "removable_kernels": ["6.8.0-40-generic"],
+        "packages_to_remove": ["linux-image-6.8.0-40-generic"],
+        "estimated_freed_bytes": 123456,
+        "formatted_freed": "120.6 KB",
+        "snapshot_tool": "timeshift",
+        "snapshot_recommended": True,
+        "dkms_warnings": [],
+        "is_safe": True,
+    }
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.KernelCleaner.plan_cleanup", return_value=kernel_plan), \
+         patch("ulum.cli.app.KernelCleaner.execute_cleanup", return_value=ExecutionResult(True, 0, "ok")):
+        res = runner.invoke(app, ["cleanup", "--kernels", "--yes"])
+    assert res.exit_code == 0, res.output
+    kc_rows = conn.execute("SELECT * FROM kernel_cleans").fetchall()
+    assert len(kc_rows) == 1 and kc_rows[0]["kernel_release"] == "6.8.0-40-generic"
+    assert kc_rows[0]["actual_freed_bytes"] == 123456
+
+    # 3. record_appimage_integration after integrate_appimage and integrate_all_unintegrated
+    ai_bin = tmp_path / "MyApp.AppImage"
+    ai_bin.write_text("", encoding="utf-8")
+    desktop_file = tmp_path / "MyApp.desktop"
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.AppImageAdapter.integrate_appimage", return_value=(True, "Integrated", desktop_file)):
+        res = runner.invoke(app, ["integrate", str(ai_bin)])
+    assert res.exit_code == 0, res.output
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.AppImageAdapter.integrate_all_unintegrated", return_value=[{
+             "path": str(ai_bin),
+             "name": "MyApp.AppImage",
+             "success": True,
+             "message": "Integrated",
+             "desktop_file": str(desktop_file),
+         }]):
+        res = runner.invoke(app, ["integrate", "--all"])
+    assert res.exit_code == 0, res.output
+    ai_rows = conn.execute("SELECT * FROM appimage_integrations").fetchall()
+    assert len(ai_rows) == 2
+
+    # 4. record_self_update after apply_update and rollback_to_package
+    deb = tmp_path / "ulum_0.8.0_all.deb"
+    deb.write_text("", encoding="utf-8")
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.SelfUpdater.list_rollback_packages", return_value=[deb]), \
+         patch("ulum.cli.app.SelfUpdater.rollback_to_package", return_value=ExecutionResult(True, 0, "ok")):
+        res = runner.invoke(app, ["self-update", "--rollback", "--yes"])
+    assert res.exit_code == 0, res.output
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+         patch("ulum.cli.app.load_config", return_value=type("C", (), {"update_channel": "stable"})()), \
+         patch("ulum.cli.app.SelfUpdater.check_latest_release", return_value={
+             "success": True,
+             "current_version": "0.8.1",
+             "latest_version": "0.9.0",
+             "tag_name": "v0.9.0",
+             "update_available": True,
+             "download_url": "https://github.com/example/ulum.deb",
+             "deb_filename": "ulum_0.9.0_all.deb",
+             "sha256": "a" * 64,
+             "release_url": "https://github.com/example/releases/v0.9.0",
+         }), \
+         patch("ulum.cli.app.SelfUpdater.apply_update", return_value=ExecutionResult(True, 0, "ok")):
+        res = runner.invoke(app, ["self-update", "--yes"])
+    assert res.exit_code == 0, res.output
+    su_rows = conn.execute("SELECT * FROM self_updates ORDER BY id ASC").fetchall()
+    assert len(su_rows) == 2
+    assert su_rows[0]["status"] == "rollback_success"
+    assert su_rows[1]["to_version"] == "0.9.0" and su_rows[1]["verified"] == 1
+
+    # Guard: DB writer failure must not break CLI success exit code
+    with patch("ulum.cli.app.get_orchestrator", side_effect=RuntimeError("db down")), \
+         patch("ulum.cli.app.AppImageAdapter.integrate_appimage", return_value=(True, "Integrated", desktop_file)):
+        res = runner.invoke(app, ["integrate", str(ai_bin)])
+    assert res.exit_code == 0, res.output
+    conn.close()

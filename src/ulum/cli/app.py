@@ -1,3 +1,4 @@
+import datetime
 import json
 from pathlib import Path
 import shlex
@@ -464,8 +465,27 @@ def cleanup_cmd(
             if not Confirm.ask(f"Purge these {len(plan['packages_to_remove'])} obsolete kernel packages?"):
                 console.print("[dim]Kernel cleanup cancelled.[/dim]")
                 return
+        started_kc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with console.status("[bold red]Purging obsolete kernel packages...[/bold red]"):
             res = KernelCleaner.execute_cleanup(plan, dry_run=False)
+        finished_kc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        try:
+            removable = plan.get("removable_kernels") or []
+            est_bytes = int(plan.get("estimated_freed_bytes") or 0)
+            orc.repo.record_kernel_clean(
+                kernel_release=",".join(removable) if removable else "<unknown>",
+                package_ids=list(plan.get("packages_to_remove") or []),
+                estimated_freed_bytes=est_bytes,
+                actual_freed_bytes=est_bytes if res.success else 0,
+                snapshot_tool=plan.get("snapshot_tool"),
+                status="success" if res.success else "failed",
+                started_at=started_kc,
+                finished_at=finished_kc,
+                error_summary=res.error_summary,
+            )
+        except Exception as e:
+            from ulum.utils.logging import logger
+            logger.debug("Failed recording kernel cleanup audit row: %s", e)
         if res.success:
             console.print(f"[bold green]✓ Successfully cleaned old kernels. Freed ~{plan['formatted_freed']}.[/bold green]")
         else:
@@ -585,6 +605,21 @@ def doctor_cmd(
         if fix_repos:
             console.print("\n[bold yellow]Diagnosing APT repository health (detecting 404s/broken keys)...[/bold yellow]")
             repo_res = AptRepoDoctor.fix_all_broken(dry_run=False)
+            if repo_res.get("disabled_entries"):
+                try:
+                    repo = get_orchestrator().repo
+                    for d in repo_res["disabled_entries"]:
+                        repo.record_repo_fix(
+                            file_path=str(d.get("file", "")),
+                            line_number=d.get("line_number"),
+                            line_text=d.get("line_content"),
+                            error=d.get("reason"),
+                            backup_path=d.get("backup_path"),
+                            status="disabled",
+                        )
+                except Exception as e:
+                    from ulum.utils.logging import logger
+                    logger.debug("Failed recording repo fix audit row: %s", e)
             if repo_res["found_count"] == 0:
                 console.print("[green]✓ All APT repositories are healthy (no 404 errors detected).[/green]")
             else:
@@ -758,6 +793,17 @@ def integrate_cmd(
         p = Path(path)
         ok, msg, dfile = AppImageAdapter.integrate_appimage(p)
         if ok:
+            if dfile:
+                try:
+                    get_orchestrator().repo.record_appimage_integration(
+                        binary_path=str(p.resolve()),
+                        desktop_path=str(dfile),
+                        display_name=p.stem,
+                        status="integrated",
+                    )
+                except Exception as e:
+                    from ulum.utils.logging import logger
+                    logger.debug("Failed recording AppImage integration audit row: %s", e)
             console.print(f"[bold green]✓ {msg}[/bold green] (Created: {dfile})")
         else:
             console.print(f"[bold red]✗ Integration failed:[/bold red] {msg}")
@@ -767,6 +813,20 @@ def integrate_cmd(
         if not results:
             console.print("[green]✓ No unintegrated AppImages found in ~/Downloads, ~/Applications, ~/.local/bin, or ~/bin.[/green]")
         else:
+            integrated = [r for r in results if r.get("success") and r.get("desktop_file")]
+            if integrated:
+                try:
+                    repo = get_orchestrator().repo
+                    for r in integrated:
+                        repo.record_appimage_integration(
+                            binary_path=str(r["path"]),
+                            desktop_path=str(r["desktop_file"]),
+                            display_name=Path(str(r["name"])).stem,
+                            status="integrated",
+                        )
+                except Exception as e:
+                    from ulum.utils.logging import logger
+                    logger.debug("Failed recording AppImage integrations audit rows: %s", e)
             console.print(f"[bold green]✓ Integrated {len(results)} AppImage(s):[/bold green]")
             for r in results:
                 status = "[green]✓[/green]" if r["success"] else "[red]✗[/red]"
@@ -798,7 +858,22 @@ def self_update_cmd(
         if not yes and not Confirm.ask(f"Roll back ULUM using {target_deb.name}?"):
             console.print("[dim]Rollback cancelled.[/dim]")
             return
+        started_rb = datetime.datetime.now(datetime.timezone.utc).isoformat()
         res_rb = SelfUpdater.rollback_to_package(target_deb)
+        finished_rb = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        try:
+            get_orchestrator().repo.record_self_update(
+                from_version=__version__,
+                to_version=target_deb.stem,
+                rollback_artefact_path=str(target_deb),
+                status="rollback_success" if res_rb.success else "rollback_failed",
+                started_at=started_rb,
+                finished_at=finished_rb,
+                error_summary=res_rb.error_summary,
+            )
+        except Exception as e:
+            from ulum.utils.logging import logger
+            logger.debug("Failed recording self-update rollback audit row: %s", e)
         if res_rb.success:
             console.print(f"[bold green]✓ Rolled back ULUM using {target_deb.name}.[/bold green]")
             return
@@ -843,12 +918,30 @@ def self_update_cmd(
             console.print("[dim]Update cancelled.[/dim]")
             return
 
+    started_su = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with console.status(f"[bold green]Downloading, verifying, and installing ULUM {res['tag_name']}...[/bold green]"):
         install_res = SelfUpdater.apply_update(
             deb_url,
             expected_sha256=res.get("sha256"),
             require_sha256=True,
         )
+    finished_su = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        checksum_failed = "checksum mismatch" in (install_res.error_summary or "").lower()
+        get_orchestrator().repo.record_self_update(
+            from_version=str(res.get("current_version") or __version__),
+            to_version=str(res.get("latest_version") or res.get("tag_name") or "").lstrip("v"),
+            release_url=res.get("release_url"),
+            download_sha256=res.get("sha256"),
+            verified=bool(res.get("sha256")) and (install_res.success or not checksum_failed),
+            status="success" if install_res.success else "failed",
+            started_at=started_su,
+            finished_at=finished_su,
+            error_summary=install_res.error_summary,
+        )
+    except Exception as e:
+        from ulum.utils.logging import logger
+        logger.debug("Failed recording self-update audit row: %s", e)
 
     if install_res.success:
         console.print(f"[bold green]✓ Successfully upgraded ULUM to {res['tag_name']}![/bold green]")

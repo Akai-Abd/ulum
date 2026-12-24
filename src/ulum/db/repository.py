@@ -171,33 +171,48 @@ class Repository:
                             upd.details,
                             getattr(upd, "urgency", "Unknown") or "Unknown",
                             getattr(upd, "download_size_bytes", None),
+                            getattr(upd, "update_status", "available") or "available",
+                            getattr(upd, "deferral_note", None),
                         )
                         for upd in updates
                     ]
                     self.conn.executemany(
                         """
                         INSERT INTO updates (
-                            source, source_scope, package_id, current_version, available_version, detected_at, details, urgency, download_size_bytes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source, source_scope, package_id, current_version, available_version,
+                            detected_at, details, urgency, download_size_bytes,
+                            update_status, deferral_note
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(source, source_scope, package_id) DO UPDATE SET
                             current_version = excluded.current_version,
                             available_version = excluded.available_version,
                             detected_at = excluded.detected_at,
                             details = excluded.details,
                             urgency = excluded.urgency,
-                            download_size_bytes = excluded.download_size_bytes
+                            download_size_bytes = excluded.download_size_bytes,
+                            update_status = excluded.update_status,
+                            deferral_note = excluded.deferral_note
                         """,
                         rows,
                     )
 
-    def get_updates(self, source: Optional[str] = None, scope: Optional[str] = None) -> List[dict]:
+    def get_updates(
+        self,
+        source: Optional[str] = None,
+        scope: Optional[str] = None,
+        include_deferred: bool = False,
+    ) -> List[dict]:
         query = """
-            SELECT u.id, u.source, u.source_scope, u.package_id, a.display_name, u.current_version, u.available_version, u.detected_at, u.details, u.urgency, u.download_size_bytes
+            SELECT u.id, u.source, u.source_scope, u.package_id, a.display_name,
+                   u.current_version, u.available_version, u.detected_at, u.details,
+                   u.urgency, u.download_size_bytes, u.update_status, u.deferral_note
             FROM updates u
             LEFT JOIN applications a ON u.source = a.source AND u.source_scope = a.source_scope AND u.package_id = a.package_id
         """
         clauses = []
         params = []
+        if not include_deferred:
+            clauses.append("u.update_status = 'available'")
         if source:
             clauses.append("u.source = ?")
             params.append(source)
@@ -242,15 +257,16 @@ class Repository:
         started_at: str,
         finished_at: str,
         error_summary: Optional[str] = None,
-    ) -> None:
+        metadata_json: Optional[str] = None,
+    ) -> int:
         with self._lock:
             with self.conn:
-                self.conn.execute(
+                cursor = self.conn.execute(
                     """
                     INSERT INTO update_history (
                         source, package_id, previous_version, new_version,
-                        status, exit_code, started_at, finished_at, error_summary
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, exit_code, started_at, finished_at, error_summary, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         source,
@@ -262,8 +278,10 @@ class Repository:
                         started_at,
                         finished_at,
                         error_summary,
+                        metadata_json,
                     ),
                 )
+                return cursor.lastrowid or 0
 
     def record_removal_history(
         self,
@@ -310,13 +328,26 @@ class Repository:
         with self._lock:
             cursor = self.conn.execute(
                 """
-                SELECT id, source, package_id, previous_version, new_version, status, exit_code, started_at, finished_at, error_summary
+                SELECT id, source, package_id, previous_version, new_version, status, exit_code, started_at, finished_at, error_summary, metadata_json
                 FROM update_history
                 ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def get_update_history_by_id(self, history_id: int) -> Optional[dict]:
+        with self._lock:
+            cursor = self.conn.execute(
+                """
+                SELECT id, source, package_id, previous_version, new_version, status, exit_code, started_at, finished_at, error_summary, metadata_json
+                FROM update_history
+                WHERE id = ? LIMIT 1
+                """,
+                (history_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
 
     def get_removal_history(self, limit: int = 50) -> List[dict]:
         with self._lock:
@@ -590,6 +621,29 @@ class Repository:
                         now,
                         now,
                     ),
+                )
+                return cursor.lastrowid or 0
+
+    def record_download_estimate(
+        self,
+        source: str,
+        estimated_bytes: int,
+        scan_id: Optional[str] = None,
+        status: str = "valid",
+        ttl_seconds: int = 3600,
+    ) -> int:
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        estimated_at = now_dt.isoformat()
+        expires_at = (now_dt + datetime.timedelta(seconds=max(0, ttl_seconds))).isoformat()
+        with self._lock:
+            with self.conn:
+                cursor = self.conn.execute(
+                    """
+                    INSERT INTO download_estimates (
+                        scan_id, source, estimated_bytes, estimated_at, expires_at, status
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (scan_id, source, int(estimated_bytes), estimated_at, expires_at, status),
                 )
                 return cursor.lastrowid or 0
 
