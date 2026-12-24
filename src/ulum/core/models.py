@@ -50,6 +50,8 @@ class UpdateRecord:
     details: Optional[str] = None
     urgency: str = "Unknown"
     download_size_bytes: Optional[int] = None
+    update_status: str = "available"
+    deferral_note: Optional[str] = None
 
 @dataclass
 class CleanupCandidate:

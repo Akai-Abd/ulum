@@ -41,21 +41,21 @@ def test_doctor_check_boot_health():
 def test_doctor_check_database(tmp_path: Path):
     db_file = tmp_path / "test.db"
     conn = sqlite3.connect(str(db_file))
-    conn.execute("PRAGMA user_version = 4")
+    conn.execute("PRAGMA user_version = 5")
     conn.close()
 
     res = SystemDoctor.check_database(db_path=db_file)
     assert res.status == "ok"
-    assert res.details["schema_version"] == 4
+    assert res.details["schema_version"] == 5
     assert res.details["exists"] is True
 
-    db_v3 = tmp_path / "test_v3.db"
-    conn2 = sqlite3.connect(str(db_v3))
-    conn2.execute("PRAGMA user_version = 3")
+    db_v4 = tmp_path / "test_v4.db"
+    conn2 = sqlite3.connect(str(db_v4))
+    conn2.execute("PRAGMA user_version = 4")
     conn2.close()
-    res_v3 = SystemDoctor.check_database(db_path=db_v3)
-    assert res_v3.status == "warn"
-    assert "Migration to v4 pending" in res_v3.message
+    res_v4 = SystemDoctor.check_database(db_path=db_v4)
+    assert res_v4.status == "warn"
+    assert "Migration to v5 pending" in res_v4.message
 
 
 def test_doctor_check_locks_free():

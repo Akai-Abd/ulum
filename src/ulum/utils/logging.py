@@ -3,8 +3,18 @@ import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Optional
 
 from ulum.core.config import get_user_home
+
+_LOG_LEVEL_MAP = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "WARN": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
 
 LOG_MAX_BYTES = 1024 * 1024
 LOG_BACKUP_COUNT = 3
@@ -74,8 +84,23 @@ def _ensure_file_handler(logger: logging.Logger) -> None:
         logger.warning("Could not initialize log file '%s': %s", log_path, exc)
 
 
-def setup_logger(debug: bool = False) -> logging.Logger:
-    level = logging.DEBUG if debug or os.environ.get("ULUM_DEBUG") == "1" else logging.INFO
+def _resolve_log_level(debug: bool, level_name: Optional[str]) -> int:
+    if debug or os.environ.get("ULUM_DEBUG") == "1":
+        return logging.DEBUG
+    raw_name = level_name
+    if raw_name is None:
+        try:
+            from ulum.core.config import load_config
+
+            raw_name = load_config().log_level
+        except Exception:
+            raw_name = "INFO"
+    key = str(raw_name).strip().upper() if raw_name is not None else "INFO"
+    return _LOG_LEVEL_MAP.get(key, logging.INFO)
+
+
+def setup_logger(debug: bool = False, level_name: Optional[str] = None) -> logging.Logger:
+    level = _resolve_log_level(debug=debug, level_name=level_name)
     logger = logging.getLogger("ulum")
     has_stream = any(
         isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)

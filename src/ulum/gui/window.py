@@ -41,7 +41,7 @@ from ulum.adapters.snap import is_snap_base
 from ulum.cli.display import format_bytes
 from ulum.core.config import load_config, save_config
 from ulum.core.models import is_security_only
-from ulum.core.orchestrator import Orchestrator
+from ulum.core.orchestrator import Orchestrator, should_prompt_update_confirmation
 from ulum.core.system import get_reboot_status, get_system_info
 from ulum.db.database import init_db
 from ulum.db.repository import Repository
@@ -1541,6 +1541,14 @@ class MainWindow(Adw.ApplicationWindow):
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
+        has_critical_warning = bool(is_large or includes_kernel)
+        if not should_prompt_update_confirmation(
+            self.config.require_confirmation,
+            has_critical_warning,
+        ):
+            proceed()
+            return
+
         show_update_confirm_dialog(
             self,
             heading="Install Security Updates?",
@@ -1632,6 +1640,14 @@ class MainWindow(Adw.ApplicationWindow):
             if len(target_ids) == 1
             else f"Install {len(target_ids)} Selected Updates?"
         )
+        has_critical_warning = bool(is_large or includes_kernel)
+        if not should_prompt_update_confirmation(
+            self.config.require_confirmation,
+            has_critical_warning,
+        ):
+            proceed(False)
+            return
+
         show_update_confirm_dialog(
             self,
             heading=heading,
@@ -1700,6 +1716,14 @@ class MainWindow(Adw.ApplicationWindow):
                     show_info_dialog(self, "Updates Complete", msg)
 
             self.run_operation_stream("Updating All Software", task, done)
+
+        has_critical_warning = bool(is_large or includes_kernel)
+        if not should_prompt_update_confirmation(
+            self.config.require_confirmation,
+            has_critical_warning,
+        ):
+            proceed(False)
+            return
 
         show_update_confirm_dialog(
             self,

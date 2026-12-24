@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ulum.utils.logging import logger
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 def _get_user_version(conn: sqlite3.Connection) -> int:
@@ -304,4 +304,23 @@ def run_migrations(conn: sqlite3.Connection) -> None:
             if "download_size_bytes" not in columns:
                 conn.execute("ALTER TABLE updates ADD COLUMN download_size_bytes INTEGER DEFAULT NULL")
             _set_user_version(conn, 4)
+            current_version = 4
             logger.info("Database migrated to schema version 4 (download_size_bytes on updates)")
+
+        if current_version < 5:
+            # Migration to version 5: add update_history.metadata_json and updates deferral columns
+            uh_info = conn.execute("PRAGMA table_info(update_history)").fetchall()
+            uh_cols = {row[1] if isinstance(row, (list, tuple)) else row["name"] for row in uh_info}
+            if uh_cols and "metadata_json" not in uh_cols:
+                conn.execute("ALTER TABLE update_history ADD COLUMN metadata_json TEXT DEFAULT NULL")
+
+            up_info = conn.execute("PRAGMA table_info(updates)").fetchall()
+            up_cols = {row[1] if isinstance(row, (list, tuple)) else row["name"] for row in up_info}
+            if up_cols and "update_status" not in up_cols:
+                conn.execute("ALTER TABLE updates ADD COLUMN update_status TEXT NOT NULL DEFAULT 'available'")
+            if up_cols and "deferral_note" not in up_cols:
+                conn.execute("ALTER TABLE updates ADD COLUMN deferral_note TEXT DEFAULT NULL")
+
+            _set_user_version(conn, 5)
+            current_version = 5
+            logger.info("Database migrated to schema version 5 (metadata_json and deferred updates)")

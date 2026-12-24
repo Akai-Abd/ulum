@@ -182,6 +182,51 @@ class AptAdapter(BaseAdapter):
             return ["apt-get", "install", "-y"] + dpkg_opts + list(targets)
         return ["apt-get", "dist-upgrade", "-y"] + dpkg_opts
 
+    def _get_native_arch(self) -> Optional[str]:
+        try:
+            res = run_cmd(["dpkg", "--print-architecture"], env={"LC_ALL": "C.UTF-8"}, timeout=10)
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("dpkg --print-architecture failed: %s", exc)
+            return None
+        if getattr(res, "returncode", 1) != 0:
+            return None
+        arch = (getattr(res, "stdout", "") or "").strip()
+        if not arch or any(ch.isspace() for ch in arch) or ":" in arch:
+            return None
+        return arch
+
+    def get_auto_installed_packages(self, targets: Sequence[str]) -> List[str]:
+        """Return target package names that are currently marked auto-installed."""
+        if not targets:
+            return []
+        try:
+            res = run_cmd(["apt-mark", "showauto"], env={"LC_ALL": "C.UTF-8"}, timeout=15)
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("apt-mark showauto failed: %s", exc)
+            return []
+        if getattr(res, "returncode", 1) != 0:
+            return []
+        auto_set = {line.strip() for line in (res.stdout or "").splitlines() if line.strip()}
+        if not auto_set:
+            return []
+        native_arch = self._get_native_arch()
+        matched: List[str] = []
+        for target in targets:
+            if not target or target in matched:
+                continue
+            is_auto = target in auto_set
+            if not is_auto and native_arch:
+                if ":" in target:
+                    base, arch = target.split(":", 1)
+                    is_auto = arch == native_arch and base in auto_set
+                else:
+                    is_auto = f"{target}:{native_arch}" in auto_set
+            if is_auto:
+                matched.append(target)
+        return matched
+
     def execute_update(
         self,
         targets: Optional[Sequence[str]] = None,
@@ -219,12 +264,28 @@ class AptAdapter(BaseAdapter):
                     stderr=ref_res.stderr or err_msg,
                     error_summary=err_msg,
                 )
+        auto_pkgs = self.get_auto_installed_packages(targets) if targets else []
         cmd = self.build_update_command(targets)
         env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
         if use_stream:
             res = run_cmd_stream(cmd, require_root=True, timeout=1800, env=env, on_line=on_line, cancel_event=cancel_event)
         else:
             res = run_cmd(cmd, require_root=True, timeout=1800, env=env)
+        if res.returncode == 0 and auto_pkgs:
+            try:
+                auto_res = run_cmd(["apt-mark", "auto", *auto_pkgs], require_root=True, env={"LC_ALL": "C.UTF-8"})
+                if getattr(auto_res, "returncode", 1) != 0:
+                    from ulum.utils.logging import logger
+                    detail = (getattr(auto_res, "stderr", "") or "").strip() or (getattr(auto_res, "stdout", "") or "").strip()
+                    logger.warning(
+                        "Failed restoring apt-mark auto for %s (exit %s): %s",
+                        ", ".join(auto_pkgs),
+                        getattr(auto_res, "returncode", "unknown"),
+                        detail,
+                    )
+            except Exception as exc:
+                from ulum.utils.logging import logger
+                logger.warning("Failed restoring apt-mark auto for %s: %s", ", ".join(auto_pkgs), exc)
         err_summary = (
             (res.stderr or "").strip() or (res.stdout or "").strip() or f"apt-get failed (exit {res.returncode})"
             if res.returncode != 0

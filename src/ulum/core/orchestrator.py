@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import inspect
+import json
 import os
 import time
 from pathlib import Path
@@ -48,6 +49,18 @@ def _run_async(coro):
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
     return asyncio.run(coro)
+
+
+def should_prompt_update_confirmation(
+    require_confirmation: bool,
+    has_critical_warning: bool,
+    yes_flag: bool = False,
+) -> bool:
+    """Return True if an update should prompt for interactive confirmation."""
+    if yes_flag:
+        return False
+    return bool(require_confirmation or has_critical_warning)
+
 
 class Orchestrator:
     def __init__(self, repo: Repository, config: UlumConfig):
@@ -223,6 +236,8 @@ class Orchestrator:
                                 details=row.get("details"),
                                 urgency=row.get("urgency", "Unknown"),
                                 download_size_bytes=row.get("download_size_bytes"),
+                                update_status=row.get("update_status", "available") or "available",
+                                deferral_note=row.get("deferral_note"),
                             )
                         )
                     return {
@@ -321,6 +336,10 @@ class Orchestrator:
                     sz = 0
                 total_bytes += sz
                 breakdown[name] = {"bytes": sz, "formatted": format_bytes(sz)}
+                try:
+                    self.repo.record_download_estimate(source=name, estimated_bytes=sz)
+                except Exception as e:
+                    logger.debug("Failed recording download estimate for '%s': %s", name, e)
             else:
                 breakdown[name] = {"bytes": 0, "formatted": "0 B"}
 
@@ -455,6 +474,39 @@ class Orchestrator:
                 pass
             return None
 
+        def _snapshot_pending(src: str) -> Dict[Tuple[str, str], dict]:
+            snap: Dict[Tuple[str, str], dict] = {}
+            try:
+                for row in self.repo.get_updates(source=src):
+                    scope_val = row.get("source_scope") or "system"
+                    pkg_val = row.get("package_id")
+                    if pkg_val:
+                        snap[(scope_val, pkg_val)] = row
+            except Exception as e:
+                logger.debug("Failed snapshotting pending updates for '%s': %s", src, e)
+            return snap
+
+        def _lookup_pending(
+            snap: Dict[Tuple[str, str], dict],
+            pkg: str,
+            scope: Optional[str],
+        ) -> Optional[dict]:
+            if scope and (scope, pkg) in snap:
+                return snap[(scope, pkg)]
+            matches = [row for (_sc, p), row in snap.items() if p == pkg]
+            return matches[0] if len(matches) == 1 else None
+
+        def _build_update_metadata(
+            pkg_scope: Optional[str],
+            pending_row: Optional[dict],
+        ) -> Optional[str]:
+            meta: Dict[str, Any] = {}
+            if pkg_scope:
+                meta["source_scope"] = pkg_scope
+            if pending_row and pending_row.get("urgency"):
+                meta["urgency"] = pending_row["urgency"]
+            return json.dumps(meta) if meta else None
+
         def _invoke_execute(adapter: BaseAdapter, pkgs):
             sig = inspect.signature(adapter.execute_update)
             kwargs: Dict[str, Any] = {}
@@ -535,6 +587,8 @@ class Orchestrator:
                     results.append((src, res))
                     continue
                 if adapter and adapter.is_available():
+                    pending_snap = _snapshot_pending(src)
+                    resolved_pkg_scopes = {pkg: _resolve_scope(src, pkg) for pkg in pkgs}
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)
@@ -547,18 +601,34 @@ class Orchestrator:
                     if not dry_run:
                         if res.success:
                             for pkg in pkgs:
-                                self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
+                                self.repo.delete_update(src, pkg, scope=resolved_pkg_scopes.get(pkg))
                         for pkg in pkgs:
+                            pkg_scope = resolved_pkg_scopes.get(pkg)
+                            pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
+                            if not pkg_scope and pending_row:
+                                pkg_scope = pending_row.get("source_scope")
+                            prev_ver = pending_row.get("current_version") if pending_row else None
+                            new_ver = pending_row.get("available_version") if pending_row else None
+                            if prev_ver is None:
+                                try:
+                                    app_rec = self.repo.get_application_by_id(f"{src}:{pkg}", scope=pkg_scope)
+                                    if app_rec:
+                                        prev_ver = app_rec.installed_version
+                                        if not pkg_scope:
+                                            pkg_scope = app_rec.source_scope.value
+                                except Exception:
+                                    pass
                             self.repo.record_update_history(
                                 source=src,
                                 package_id=pkg,
-                                previous_version=None,
-                                new_version=None,
+                                previous_version=prev_ver,
+                                new_version=new_ver,
                                 status="success" if res.success else "failed",
                                 exit_code=res.exit_code,
                                 started_at=started,
                                 finished_at=finished,
                                 error_summary=res.error_summary,
+                                metadata_json=_build_update_metadata(pkg_scope, pending_row),
                             )
                             self.repo.record_operation_history(
                                 operation_type="update",
@@ -589,26 +659,42 @@ class Orchestrator:
                 if adapter and adapter.is_available():
                     src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
                     pkg_scopes: Dict[str, Optional[str]] = {}
+                    bulk_rows: List[dict] = []
                     if src_excluded:
                         cached_src = [] if cache_stale else self.repo.get_updates(source=src)
                         if cached_src:
                             pkgs = []
+                            cached_snap: Dict[Tuple[str, str], dict] = {}
                             for u in cached_src:
                                 if f"{src}:{u['package_id']}" not in src_excluded:
+                                    scope_val = u.get("source_scope") or "system"
                                     pkgs.append(u["package_id"])
                                     pkg_scopes[u["package_id"]] = u.get("source_scope")
+                                    cached_snap[(scope_val, u["package_id"])] = u
+                            bulk_rows = list(cached_snap.values())
                         else:
                             live_upds = adapter.check_updates(refresh=False)
                             pkgs = []
+                            fresh_snap: Dict[Tuple[str, str], dict] = {}
                             for u in live_upds:
                                 if u.application.qualified_id not in src_excluded:
+                                    scope_val = u.application.source_scope.value
                                     pkgs.append(u.application.package_id)
-                                    pkg_scopes[u.application.package_id] = u.application.source_scope.value
+                                    pkg_scopes[u.application.package_id] = scope_val
+                                    fresh_snap[(scope_val, u.application.package_id)] = {
+                                        "source": src,
+                                        "source_scope": scope_val,
+                                        "package_id": u.application.package_id,
+                                        "current_version": u.application.installed_version,
+                                        "available_version": u.available_version,
+                                        "urgency": getattr(u, "urgency", "Unknown"),
+                                    }
+                            bulk_rows = list(fresh_snap.values())
                         if not pkgs:
                             continue
                     else:
                         pkgs = None
-
+                        bulk_rows = [] if cache_stale else list(_snapshot_pending(src).values())
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)
@@ -625,17 +711,32 @@ class Orchestrator:
                                     self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
                             else:
                                 self.repo.delete_updates_by_source(src)
-                        self.repo.record_update_history(
-                            source=src,
-                            package_id="<bulk>",
-                            previous_version=None,
-                            new_version=None,
-                            status="success" if res.success else "failed",
-                            exit_code=res.exit_code,
-                            started_at=started,
-                            finished_at=finished,
-                            error_summary=res.error_summary,
-                        )
+                        if bulk_rows:
+                            for row in bulk_rows:
+                                self.repo.record_update_history(
+                                    source=src,
+                                    package_id=row["package_id"],
+                                    previous_version=row.get("current_version"),
+                                    new_version=row.get("available_version"),
+                                    status="success" if res.success else "failed",
+                                    exit_code=res.exit_code,
+                                    started_at=started,
+                                    finished_at=finished,
+                                    error_summary=res.error_summary,
+                                    metadata_json=_build_update_metadata(row.get("source_scope"), row),
+                                )
+                        else:
+                            self.repo.record_update_history(
+                                source=src,
+                                package_id="<bulk>",
+                                previous_version=None,
+                                new_version=None,
+                                status="success" if res.success else "failed",
+                                exit_code=res.exit_code,
+                                started_at=started,
+                                finished_at=finished,
+                                error_summary=res.error_summary,
+                            )
                         self.repo.record_operation_history(
                             operation_type="update",
                             target_id=f"{src}:<bulk>",
