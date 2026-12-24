@@ -625,3 +625,109 @@ def test_apply_update_rechecks_sha256_after_archiving(tmp_path: Path):
     res_ok, run_ok = _run_case("clean")
     assert res_ok.success
     assert run_ok.call_count >= 1
+
+
+def test_sha256_file_uses_o_nonblock_and_rejects_fifo(tmp_path: Path):
+    from ulum.utils import self_update
+
+    fifo_path = tmp_path / "trap.deb"
+    os.mkfifo(fifo_path)
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    with patch("ulum.utils.self_update.os.open", side_effect=spy_open):
+        with pytest.raises(OSError, match="non-regular"):
+            self_update._sha256_file(fifo_path)
+
+    assert seen_flags
+    if hasattr(os, "O_NONBLOCK"):
+        assert seen_flags[0] & os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        assert seen_flags[0] & os.O_NOFOLLOW
+
+
+def test_api_and_download_redirect_host_scoping():
+    import io
+    import json
+    import urllib.request
+    from email.message import Message
+    from ulum.utils import self_update
+    from ulum.utils.self_update import SelfUpdater
+
+    payload = json.dumps({
+        "tag_name": "v0.9.9",
+        "name": "ULUM 0.9.9",
+        "body": f"- **SHA256**: `{'a' * 64}`\n",
+        "assets": [
+            {
+                "name": "ulum_0.9.9_all.deb",
+                "browser_download_url": "https://github.com/Akai-Abd/ulum/releases/download/v0.9.9/ulum_0.9.9_all.deb",
+            }
+        ],
+    }).encode("utf-8")
+
+    def _make_json_opener(redirect_map: dict[str, str]):
+        import urllib.response
+        real_build_opener = urllib.request.build_opener
+
+        class _FakeHTTPSHandler(urllib.request.BaseHandler):
+            handler_order = 400
+
+            def https_open(self, req):
+                target = redirect_map.get(req.full_url)
+                if target is not None:
+                    headers = Message()
+                    headers["Location"] = target
+                    return self.parent.error(
+                        "http", req, io.BytesIO(b""), 302, "Found", headers
+                    )
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(payload), Message(), req.full_url, code=200
+                )
+                resp.msg = "OK"
+                return resp
+
+        return lambda *handlers: real_build_opener(_FakeHTTPSHandler(), *handlers)
+
+    api_target = "https://api.github.com/repositories/12345/releases/latest"
+    with patch.object(
+        urllib.request,
+        "build_opener",
+        side_effect=_make_json_opener({self_update.API_URL: api_target}),
+    ):
+        ok_res = SelfUpdater.check_latest_release()
+    assert ok_res["success"] is True
+    assert ok_res["latest_version"] == "0.9.9"
+    assert ok_res["sha256"] == "a" * 64
+
+    for bad_target in (
+        "https://evil.example/latest.json",
+        "http://api.github.com/repositories/12345/releases/latest",
+    ):
+        with patch.object(
+            urllib.request,
+            "build_opener",
+            side_effect=_make_json_opener({self_update.API_URL: bad_target}),
+        ):
+            bad_res = SelfUpdater.check_latest_release()
+        assert bad_res["success"] is False
+        assert bad_res["update_available"] is False
+        assert "redirect" in bad_res["error"].lower()
+
+    start_dl = "https://github.com/Akai-Abd/ulum/releases/download/v0.8.1/ulum_0.8.1_all.deb"
+    captured: list = []
+    with patch.object(
+        urllib.request,
+        "build_opener",
+        side_effect=_make_redirect_opener_factory(
+            {start_dl: "https://api.github.com/repos/Akai-Abd/ulum/releases/assets/1"},
+            captured,
+        ),
+    ), patch("ulum.utils.self_update.run_cmd", side_effect=AssertionError("must not install")):
+        dl_res = SelfUpdater.apply_update(start_dl, expected_sha256="a" * 64)
+    assert not dl_res.success
+    assert "redirect" in dl_res.stderr.lower()

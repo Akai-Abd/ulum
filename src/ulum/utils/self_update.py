@@ -74,14 +74,22 @@ class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open_pinned_url(req: urllib.request.Request, timeout: int):
-    opener = urllib.request.build_opener(_PinnedRedirectHandler())
+def _open_pinned_url(
+    req: urllib.request.Request,
+    timeout: int,
+    allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
+):
+    opener = urllib.request.build_opener(_PinnedRedirectHandler(allowed_hosts))
     return opener.open(req, timeout=timeout)
 
 
 def _sha256_file(path: Path) -> str:
     """Compute lowercase SHA256 digest of a regular file without following symlinks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -123,7 +131,11 @@ class SelfUpdater:
             },
         )
         try:
-            with _open_pinned_url(req, timeout=timeout) as response:
+            with _open_pinned_url(
+                req,
+                timeout=timeout,
+                allowed_hosts=frozenset({"api.github.com"}),
+            ) as response:
                 if response.status != 200:
                     return {
                         "success": False,
