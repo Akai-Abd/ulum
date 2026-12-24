@@ -927,13 +927,12 @@ def self_update_cmd(
         )
     finished_su = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:
-        checksum_failed = "checksum mismatch" in (install_res.error_summary or "").lower()
         get_orchestrator().repo.record_self_update(
             from_version=str(res.get("current_version") or __version__),
             to_version=str(res.get("latest_version") or res.get("tag_name") or "").lstrip("v"),
             release_url=res.get("release_url"),
             download_sha256=res.get("sha256"),
-            verified=bool(res.get("sha256")) and (install_res.success or not checksum_failed),
+            verified=bool(res.get("sha256")) and install_res.success,
             status="success" if install_res.success else "failed",
             started_at=started_su,
             finished_at=finished_su,

@@ -647,40 +647,42 @@ class Orchestrator:
                 if adapter and adapter.is_available():
                     src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
                     pkg_scopes: Dict[str, Optional[str]] = {}
-                    pending_snap = _snapshot_pending(src)
+                    bulk_rows: List[dict] = []
                     if src_excluded:
                         cached_src = [] if cache_stale else self.repo.get_updates(source=src)
                         if cached_src:
                             pkgs = []
+                            cached_snap: Dict[Tuple[str, str], dict] = {}
                             for u in cached_src:
                                 if f"{src}:{u['package_id']}" not in src_excluded:
+                                    scope_val = u.get("source_scope") or "system"
                                     pkgs.append(u["package_id"])
                                     pkg_scopes[u["package_id"]] = u.get("source_scope")
+                                    cached_snap[(scope_val, u["package_id"])] = u
+                            bulk_rows = list(cached_snap.values())
                         else:
                             live_upds = adapter.check_updates(refresh=False)
                             pkgs = []
+                            fresh_snap: Dict[Tuple[str, str], dict] = {}
                             for u in live_upds:
                                 if u.application.qualified_id not in src_excluded:
+                                    scope_val = u.application.source_scope.value
                                     pkgs.append(u.application.package_id)
-                                    pkg_scopes[u.application.package_id] = u.application.source_scope.value
-                                    pending_snap[(u.application.source_scope.value, u.application.package_id)] = {
+                                    pkg_scopes[u.application.package_id] = scope_val
+                                    fresh_snap[(scope_val, u.application.package_id)] = {
                                         "source": src,
-                                        "source_scope": u.application.source_scope.value,
+                                        "source_scope": scope_val,
                                         "package_id": u.application.package_id,
                                         "current_version": u.application.installed_version,
                                         "available_version": u.available_version,
                                         "urgency": getattr(u, "urgency", "Unknown"),
                                     }
+                            bulk_rows = list(fresh_snap.values())
                         if not pkgs:
                             continue
                     else:
                         pkgs = None
-
-                    bulk_rows = (
-                        [row for row in pending_snap.values() if row.get("package_id") in set(pkgs)]
-                        if pkgs is not None
-                        else list(pending_snap.values())
-                    )
+                        bulk_rows = list(_snapshot_pending(src).values())
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     if dry_run:
                         cmd = adapter.build_update_command(pkgs)

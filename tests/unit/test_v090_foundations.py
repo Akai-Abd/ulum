@@ -500,3 +500,83 @@ def test_cli_wires_v2_audit_writers(tmp_path):
         res = runner.invoke(app, ["integrate", str(ai_bin)])
     assert res.exit_code == 0, res.output
     conn.close()
+
+
+def test_self_update_records_unverified_on_non_checksum_failures(tmp_path):
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import ExecutionResult
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "su_fail.db")
+    repo = Repository(conn)
+    orc_stub = type("O", (), {"repo": repo})()
+    runner = CliRunner()
+    release_info = {
+        "success": True,
+        "current_version": "0.8.1",
+        "latest_version": "0.9.0",
+        "tag_name": "v0.9.0",
+        "update_available": True,
+        "download_url": "https://github.com/example/ulum.deb",
+        "deb_filename": "ulum_0.9.0_all.deb",
+        "sha256": "a" * 64,
+        "release_url": "https://github.com/example/releases/v0.9.0",
+    }
+    for err_summary in ("Untrusted download URL", "Package integrity re-check failed"):
+        with patch("ulum.cli.app.get_orchestrator", return_value=orc_stub), \
+             patch("ulum.cli.app.load_config", return_value=type("C", (), {"update_channel": "stable"})()), \
+             patch("ulum.cli.app.SelfUpdater.check_latest_release", return_value=release_info), \
+             patch(
+                 "ulum.cli.app.SelfUpdater.apply_update",
+                 return_value=ExecutionResult(False, 1, stderr=err_summary, error_summary=err_summary),
+             ):
+            res = runner.invoke(app, ["self-update", "--yes"])
+        assert res.exit_code == 1
+    rows = conn.execute("SELECT status, verified, error_summary FROM self_updates ORDER BY id ASC").fetchall()
+    assert len(rows) == 2
+    assert all(r["status"] == "failed" and r["verified"] == 0 for r in rows)
+    conn.close()
+
+
+def test_orchestrator_bulk_live_fallback_does_not_leak_stale_cross_scope_rows(tmp_path):
+    import datetime
+    import json
+    from unittest.mock import MagicMock
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "stale_scope.db")
+    repo = Repository(conn)
+    stale_sys_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.example.App", "App", "1.0.0")
+    repo.save_applications([stale_sys_app])
+    repo.save_updates([UpdateRecord(stale_sys_app, "1.1.0", urgency="Feature")])
+    # Force stale cache (> 1 hour ago)
+    stale_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+    repo.set_setting("last_check_at", stale_ts)
+
+    live_user_app = ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.example.App", "App", "2.0.0")
+    orc = Orchestrator(
+        repo,
+        UlumConfig(enabled_adapters=["flatpak"], excluded_packages=["flatpak:org.example.Other"]),
+    )
+    orc.adapters["flatpak"].is_available = MagicMock(return_value=True)
+    orc.adapters["flatpak"].check_updates = MagicMock(
+        return_value=[UpdateRecord(live_user_app, "2.1.0", urgency="Security")]
+    )
+    orc.adapters["flatpak"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "done"))
+
+    orc.execute_updates(source="flatpak")
+    hist = repo.get_update_history(limit=10)
+    assert len(hist) == 1
+    assert hist[0]["package_id"] == "org.example.App"
+    assert hist[0]["previous_version"] == "2.0.0"
+    assert hist[0]["new_version"] == "2.1.0"
+    meta = json.loads(hist[0]["metadata_json"])
+    assert meta["source_scope"] == "user"
+    assert meta["urgency"] == "Security"
+    conn.close()
