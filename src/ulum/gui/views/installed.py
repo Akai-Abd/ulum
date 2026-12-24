@@ -43,19 +43,31 @@ def build_installed_view(win: "MainWindow") -> None:
     win.search_entry.set_placeholder_text("Search installed software...")
     win.search_entry.set_hexpand(True)
     win.search_entry.connect(
-        "search-changed", lambda _e: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        "search-changed",
+        lambda _e: (
+            win.inst_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_installed_stack_state(),
+        ),
     )
     win.inst_filter_bar.append(win.search_entry)
 
     win.source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
     win.source_dropdown.connect(
-        "notify::selected", lambda *_a: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        "notify::selected",
+        lambda *_a: (
+            win.inst_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_installed_stack_state(),
+        ),
     )
     win.inst_filter_bar.append(win.source_dropdown)
 
     win.kind_dropdown = Gtk.DropDown.new(Gtk.StringList.new(KIND_OPTIONS), None)
     win.kind_dropdown.connect(
-        "notify::selected", lambda *_a: win.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        "notify::selected",
+        lambda *_a: (
+            win.inst_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_installed_stack_state(),
+        ),
     )
     win.inst_filter_bar.append(win.kind_dropdown)
     box.append(win.inst_filter_bar)
@@ -115,17 +127,49 @@ def build_installed_view(win: "MainWindow") -> None:
     win.inst_stack = Gtk.Stack()
     win.inst_stack.set_vexpand(True)
     win.inst_stack.add_named(scroller, "list")
-    inst_empty = Adw.StatusPage(
+
+    inst_loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    inst_loading.set_valign(Gtk.Align.CENTER)
+    inst_loading.set_halign(Gtk.Align.CENTER)
+    win.inst_loading_spinner = Gtk.Spinner()
+    win.inst_loading_spinner.set_size_request(32, 32)
+    inst_loading.append(win.inst_loading_spinner)
+    lbl_inst_loading = Gtk.Label(label="Scanning installed software...")
+    lbl_inst_loading.add_css_class("title-3")
+    inst_loading.append(lbl_inst_loading)
+    win.inst_stack.add_named(inst_loading, "loading")
+
+    win.inst_empty_page = Adw.StatusPage(
+        icon_name="system-software-install-symbolic",
+        title="No Installed Software Indexed",
+        description="Scan your system to list APT, Flatpak, Snap, and AppImage packages.",
+    )
+    win.btn_inst_empty_scan = _make_button("Scan Apps", "system-search-symbolic", suggested=True)
+    win.btn_inst_empty_scan.set_halign(Gtk.Align.CENTER)
+    win.btn_inst_empty_scan.connect("clicked", lambda _b: win.on_scan_clicked())
+    win.inst_empty_page.set_child(win.btn_inst_empty_scan)
+    win.inst_stack.add_named(win.inst_empty_page, "empty")
+
+    win.inst_filtered_empty_page = Adw.StatusPage(
         icon_name="system-search-symbolic",
         title="No Matching Software",
         description="Try clearing the search query or changing the source/type filters.",
     )
-    win.inst_stack.add_named(inst_empty, "empty")
+    win.btn_inst_clear_filters = _make_button("Clear Filters", "edit-clear-symbolic", suggested=True)
+    win.btn_inst_clear_filters.set_halign(Gtk.Align.CENTER)
+    win.btn_inst_clear_filters.connect("clicked", lambda _b: win._clear_installed_filters())
+    win.inst_filtered_empty_page.set_child(win.btn_inst_clear_filters)
+    win.inst_stack.add_named(win.inst_filtered_empty_page, "filtered_empty")
+
     win.inst_filter_model.connect(
         "items-changed",
-        lambda m, *_: win.inst_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        lambda *_a: win._sync_installed_stack_state(),
     )
-    win.inst_stack.set_visible_child_name("empty")
+    win.inst_store.connect(
+        "items-changed",
+        lambda *_a: win._sync_installed_stack_state(),
+    )
+    win._sync_installed_stack_state()
     box.append(win.inst_stack)
 
     win.inst_selection_bar = SelectionBar()

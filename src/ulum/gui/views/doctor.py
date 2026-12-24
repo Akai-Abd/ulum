@@ -19,9 +19,9 @@ def build_doctor_view(win: "MainWindow") -> None:
 
     actions_group = Adw.PreferencesGroup(title="Repair Actions")
     act_bar = _make_action_bar()
-    btn_run = _make_button("Run Diagnostics", "view-refresh-symbolic", suggested=True)
-    btn_run.connect("clicked", lambda _b: win.reload_doctor_data())
-    act_bar.append(btn_run)
+    win.btn_run_doctor = _make_button("Run Diagnostics", "view-refresh-symbolic", suggested=True)
+    win.btn_run_doctor.connect("clicked", lambda _b: win.reload_doctor_data())
+    act_bar.append(win.btn_run_doctor)
 
     btn_fix = _make_button("Fix 404 Repos", "tools-check-symbolic")
     btn_fix.connect("clicked", lambda _b: win.on_fix_repos_clicked())

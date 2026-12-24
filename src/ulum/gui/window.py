@@ -120,6 +120,14 @@ HEADER_ACTIONS: Dict[str, tuple[str, str, str]] = {
     "history": ("Refresh", "view-refresh-symbolic", "reload_history_data"),
 }
 
+HEADER_FETCH_MAP: Dict[str, str] = {
+    "home": "updates",
+    "updates": "updates",
+    "installed": "installed",
+    "leftovers": "leftovers",
+    "doctor": "doctor",
+}
+
 __all__ = ["MainWindow", "UlumApplication", "calculate_health_score", "run_gui"]
 
 
@@ -279,6 +287,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._nav_rows: Dict[str, Gtk.ListBoxRow] = {}
         self._nav_badges: Dict[str, Gtk.Label] = {}
         self._doctor_rows: List[Adw.ActionRow] = []
+        self._ignored_leftover_rows: List[Gtk.Widget] = []
+        self._active_fetches: set[str] = set()
         self._syncing_nav = False
         self._current_view_id = "home"
         self._register_window_actions()
@@ -502,6 +512,42 @@ class MainWindow(Adw.ApplicationWindow):
         )
         dlg.present(self)
 
+    def _sync_header_action_sensitivity(self) -> None:
+        if not hasattr(self, "btn_header_action"):
+            return
+        fetch_kind = HEADER_FETCH_MAP.get(self._current_view_id)
+        self.btn_header_action.set_sensitive(
+            fetch_kind is None or fetch_kind not in self._active_fetches
+        )
+
+    def _set_fetch_busy(self, kind: str, busy: bool) -> None:
+        if busy:
+            self._active_fetches.add(kind)
+        else:
+            self._active_fetches.discard(kind)
+        sensitive = not busy
+        if kind == "updates":
+            for attr in ("btn_check_upd", "btn_upd_empty_check"):
+                if hasattr(self, attr):
+                    getattr(self, attr).set_sensitive(sensitive)
+            if hasattr(self, "upd_stack"):
+                self._sync_updates_stack_state()
+        elif kind == "installed":
+            if hasattr(self, "btn_inst_empty_scan"):
+                self.btn_inst_empty_scan.set_sensitive(sensitive)
+            if hasattr(self, "inst_stack"):
+                self._sync_installed_stack_state()
+        elif kind == "leftovers":
+            for attr in ("btn_scan_leftovers", "btn_leftover_empty_scan"):
+                if hasattr(self, attr):
+                    getattr(self, attr).set_sensitive(sensitive)
+            if hasattr(self, "leftover_stack"):
+                self._sync_leftovers_stack_state()
+        elif kind == "doctor":
+            if hasattr(self, "btn_run_doctor"):
+                self.btn_run_doctor.set_sensitive(sensitive)
+        self._sync_header_action_sensitivity()
+
     def _update_header_action(self, view_id: str) -> None:
         self._current_view_id = view_id
         action = HEADER_ACTIONS.get(view_id)
@@ -513,6 +559,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._header_action_label.set_text(label)
         self.btn_header_action.set_tooltip_text(label)
         self.btn_header_action.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        self._sync_header_action_sensitivity()
         self.btn_header_action.set_visible(True)
 
     def _on_header_action_clicked(self) -> None:
@@ -538,9 +585,11 @@ class MainWindow(Adw.ApplicationWindow):
             self._syncing_nav = False
         if show_content and self.split_view.get_collapsed():
             self.split_view.set_show_content(True)
-        if view_id == "settings" and not getattr(self, "_apt_holds_loaded", False):
-            self._refresh_apt_holds_async()
-            self._refresh_schedule_status_async()
+        if view_id == "settings":
+            self._refresh_rollback_state_async()
+            if not getattr(self, "_apt_holds_loaded", False):
+                self._refresh_apt_holds_async()
+                self._refresh_schedule_status_async()
 
     def _update_badge(self, view_id: str, count: int) -> None:
         badge = self._nav_badges.get(view_id)
@@ -621,6 +670,8 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         updates = detailed.get("updates") or []
         is_cached = bool(detailed.get("is_cached", False))
+        if not is_cached:
+            self._apply_update_source_banner(detailed.get("source_status"))
         self.reload_updates_data(run_home_diagnostics=False)
         if not is_cached and updates:
             sec_count = sum(
@@ -763,6 +814,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self._is_destroyed:
             return False
         if rep is not None:
+            self._apply_doctor_report(rep)
             self.reload_home_data(doctor_rep=rep)
         return False
 
@@ -984,6 +1036,65 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         return True
 
+    def _sync_updates_stack_state(self) -> None:
+        if not hasattr(self, "upd_stack"):
+            return
+        if "updates" in self._active_fetches:
+            if hasattr(self, "upd_loading_spinner"):
+                self.upd_loading_spinner.start()
+            self.upd_stack.set_visible_child_name("loading")
+            return
+        if hasattr(self, "upd_loading_spinner"):
+            self.upd_loading_spinner.stop()
+        if self.upd_filter_model.get_n_items() > 0:
+            self.upd_stack.set_visible_child_name("list")
+            return
+        if self.upd_store.get_n_items() > 0:
+            self.upd_stack.set_visible_child_name("filtered_empty")
+            return
+        if hasattr(self, "upd_empty_page"):
+            last_check = self.repo.get_setting("last_check_at")
+            if last_check:
+                self.upd_empty_page.set_icon_name("emblem-ok-symbolic")
+                self.upd_empty_page.set_title("All Caught Up")
+                self.upd_empty_page.set_description(
+                    "Your system is up to date across all checked sources."
+                )
+            else:
+                self.upd_empty_page.set_icon_name("software-update-available-symbolic")
+                self.upd_empty_page.set_title("No Update Check Yet")
+                self.upd_empty_page.set_description(
+                    "Run a check to see available updates across your enabled package sources."
+                )
+        self.upd_stack.set_visible_child_name("empty")
+
+    def _clear_updates_filters(self) -> None:
+        if hasattr(self, "upd_source_dropdown"):
+            self.upd_source_dropdown.set_selected(0)
+        if hasattr(self, "upd_urgency_dropdown"):
+            self.upd_urgency_dropdown.set_selected(0)
+        self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._update_selected_count_label()
+        self._sync_updates_stack_state()
+
+    def _apply_update_source_banner(self, source_status: Optional[Dict[str, Any]]) -> List[str]:
+        failed: List[str] = []
+        parts: List[str] = []
+        for name, st in (source_status or {}).items():
+            if isinstance(st, dict) and st.get("status") == "failed":
+                failed.append(str(name))
+                err = str(st.get("error") or "check failed").strip()
+                parts.append(f"{str(name).upper()} ({err})")
+        if hasattr(self, "upd_failure_banner"):
+            if failed:
+                self.upd_failure_banner.set_title(
+                    f"Failed to check source(s): {', '.join(parts)}"
+                )
+                self.upd_failure_banner.set_revealed(True)
+            else:
+                self.upd_failure_banner.set_revealed(False)
+        return failed
+
     def reload_updates_data(self, run_home_diagnostics: bool = True) -> None:
         excluded = set(self.config.excluded_packages)
         raw_updates = self.repo.get_updates()
@@ -1012,6 +1123,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._update_selected_count_label()
         if hasattr(self, "chk_upd_select_all") and self.chk_upd_select_all.get_active():
             self.chk_upd_select_all.set_active(False)
+        self._sync_updates_stack_state()
         self._update_badge("updates", len(updates))
         summary = f"{len(updates)} pending update(s)"
         if held_count > 0:
@@ -1025,21 +1137,30 @@ class MainWindow(Adw.ApplicationWindow):
             self._refresh_home_async()
 
     def on_check_updates_clicked(self) -> None:
-        def task():
-            return self.orchestrator.check_updates(refresh=True)
+        if "updates" in self._active_fetches:
+            return
+        self._set_fetch_busy("updates", True)
 
-        def done(result, error):
+        def task():
+            return self.orchestrator.check_updates_detailed(refresh=True)
+
+        def done(detailed, error):
+            self._set_fetch_busy("updates", False)
             if error:
+                self._sync_updates_stack_state()
                 show_error_dialog(self, "Update Check Error", str(error))
+                return
+            updates = (detailed or {}).get("updates") or []
+            failed = self._apply_update_source_banner((detailed or {}).get("source_status"))
+            self.reload_updates_data()
+            count = len(updates)
+            if failed:
+                msg = f"{count} update(s) found; {len(failed)} source(s) failed ({', '.join(failed)})."
+            elif count:
+                msg = f"{count} update(s) available."
             else:
-                self.reload_updates_data()
-                count = len(result or [])
-                msg = (
-                    f"{count} update(s) available."
-                    if count
-                    else "System is fully up to date."
-                )
-                self.toast(msg)
+                msg = "System is fully up to date."
+            self.toast(msg)
 
         self.run_in_background(task, done)
 
@@ -1424,6 +1545,34 @@ class MainWindow(Adw.ApplicationWindow):
             return True
         return query in item.qualified_id.lower() or query in item.display_name.lower()
 
+    def _sync_installed_stack_state(self) -> None:
+        if not hasattr(self, "inst_stack"):
+            return
+        if "installed" in self._active_fetches:
+            if hasattr(self, "inst_loading_spinner"):
+                self.inst_loading_spinner.start()
+            self.inst_stack.set_visible_child_name("loading")
+            return
+        if hasattr(self, "inst_loading_spinner"):
+            self.inst_loading_spinner.stop()
+        if self.inst_filter_model.get_n_items() > 0:
+            self.inst_stack.set_visible_child_name("list")
+            return
+        if self.inst_store.get_n_items() > 0:
+            self.inst_stack.set_visible_child_name("filtered_empty")
+            return
+        self.inst_stack.set_visible_child_name("empty")
+
+    def _clear_installed_filters(self) -> None:
+        if hasattr(self, "search_entry"):
+            self.search_entry.set_text("")
+        if hasattr(self, "source_dropdown"):
+            self.source_dropdown.set_selected(0)
+        if hasattr(self, "kind_dropdown"):
+            self.kind_dropdown.set_selected(0)
+        self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._sync_installed_stack_state()
+
     def reload_installed_data(self) -> None:
         items: List[InstalledAppItem] = []
         for app in self.repo.get_applications():
@@ -1447,6 +1596,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             )
         self.inst_store.splice(0, self.inst_store.get_n_items(), items)
+        self._sync_installed_stack_state()
         self._update_installed_selected_state()
 
     def _update_installed_selected_state(self) -> None:
@@ -1456,11 +1606,17 @@ class MainWindow(Adw.ApplicationWindow):
             self.inst_selection_bar.set_count(count)
 
     def on_scan_clicked(self) -> None:
+        if "installed" in self._active_fetches:
+            return
+        self._set_fetch_busy("installed", True)
+
         def task():
             return self.orchestrator.scan_all()
 
         def done(counts, error):
+            self._set_fetch_busy("installed", False)
             if error:
+                self._sync_installed_stack_state()
                 show_error_dialog(self, "Scan Error", str(error))
             else:
                 self.reload_installed_data()
@@ -1588,6 +1744,64 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_leftovers_view(self) -> None:
         build_leftovers_view(self)
 
+    def _sync_leftovers_stack_state(self) -> None:
+        if not hasattr(self, "leftover_stack"):
+            return
+        if "leftovers" in self._active_fetches:
+            if hasattr(self, "leftover_loading_spinner"):
+                self.leftover_loading_spinner.start()
+            self.leftover_stack.set_visible_child_name("loading")
+            return
+        if hasattr(self, "leftover_loading_spinner"):
+            self.leftover_loading_spinner.stop()
+        self.leftover_stack.set_visible_child_name(
+            "list" if self.leftover_store.get_n_items() > 0 else "empty"
+        )
+
+    def reload_ignored_leftovers(self) -> None:
+        if not hasattr(self, "ignored_leftovers_group"):
+            return
+        for row in self._ignored_leftover_rows:
+            self.ignored_leftovers_group.remove(row)
+        self._ignored_leftover_rows.clear()
+
+        ignored = list(getattr(self.config, "ignored_leftovers", []) or [])
+        if not ignored:
+            empty_row = Adw.ActionRow(
+                use_markup=False,
+                title="No ignored leftover paths",
+                subtitle="Select a candidate and click Ignore Selected to skip it in future scans.",
+            )
+            self.ignored_leftovers_group.add(empty_row)
+            self._ignored_leftover_rows.append(empty_row)
+            return
+
+        for path_str in ignored:
+            row = Adw.ActionRow(
+                use_markup=False,
+                title=path_str,
+                subtitle="Skipped during residual scans",
+            )
+            btn_restore = _make_button("Restore", "edit-undo-symbolic")
+            btn_restore.set_valign(Gtk.Align.CENTER)
+            btn_restore.connect(
+                "clicked", lambda _b, p=path_str: self._on_restore_leftover_clicked(p)
+            )
+            row.add_suffix(btn_restore)
+            self.ignored_leftovers_group.add(row)
+            self._ignored_leftover_rows.append(row)
+
+    def _on_restore_leftover_clicked(self, path_str: str) -> None:
+        try:
+            self.orchestrator.unignore_leftover(path_str)
+        except Exception as e:
+            show_error_dialog(self, "Restore Failed", str(e))
+            return
+        self.reload_ignored_leftovers()
+        self.reload_leftovers_from_db()
+        self._refresh_home_async()
+        self.toast(f"Restored leftover path: {path_str}")
+
     def reload_leftovers_from_db(self) -> None:
         rows = self.repo.get_cleanup_candidates()
         verified_count = 0
@@ -1612,9 +1826,14 @@ class MainWindow(Adw.ApplicationWindow):
             self._update_leftover_selected_count_label()
         if hasattr(self, "chk_leftover_select_all") and self.chk_leftover_select_all.get_active():
             self.chk_leftover_select_all.set_active(False)
+        self._sync_leftovers_stack_state()
+        self.reload_ignored_leftovers()
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:
+        if "leftovers" in self._active_fetches:
+            return
+        self._set_fetch_busy("leftovers", True)
         scanner = LeftoverScanner(
             self.repo,
             adapters=self.orchestrator.adapters,
@@ -1627,7 +1846,9 @@ class MainWindow(Adw.ApplicationWindow):
             return cands
 
         def done(cands, error):
+            self._set_fetch_busy("leftovers", False)
             if error:
+                self._sync_leftovers_stack_state()
                 show_error_dialog(self, "Leftover Scan Error", str(error))
             else:
                 self.reload_leftovers_from_db()
@@ -1947,31 +2168,39 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_doctor_view(self) -> None:
         build_doctor_view(self)
 
+    def _apply_doctor_report(self, report: DoctorReport) -> None:
+        for old in self._doctor_rows:
+            self.doctor_group.remove(old)
+        self._doctor_rows.clear()
+        for i, c in enumerate(report.checks, 1):
+            icon_name = (
+                "emblem-ok-symbolic"
+                if c.status == "ok"
+                else ("dialog-warning-symbolic" if c.status == "warn" else "dialog-error-symbolic")
+            )
+            row = Adw.ActionRow(use_markup=False, title=f"{i}. {c.title}", subtitle=c.message)
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
+            status_lbl = Gtk.Label(label=c.status.upper())
+            status_lbl.add_css_class("caption")
+            status_lbl.add_css_class("dim-label")
+            row.add_suffix(status_lbl)
+            self.doctor_group.add(row)
+            self._doctor_rows.append(row)
+
     def reload_doctor_data(self) -> None:
+        if "doctor" in self._active_fetches:
+            return
+        self._set_fetch_busy("doctor", True)
+
         def task():
             return SystemDoctor.run_all_checks()
 
         def done(report, error):
+            self._set_fetch_busy("doctor", False)
             if error:
                 show_error_dialog(self, "Diagnostics Failed", str(error))
                 return
-            for old in self._doctor_rows:
-                self.doctor_group.remove(old)
-            self._doctor_rows.clear()
-            for i, c in enumerate(report.checks, 1):
-                icon_name = (
-                    "emblem-ok-symbolic"
-                    if c.status == "ok"
-                    else ("dialog-warning-symbolic" if c.status == "warn" else "dialog-error-symbolic")
-                )
-                row = Adw.ActionRow(use_markup=False, title=f"{i}. {c.title}", subtitle=c.message)
-                row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
-                status_lbl = Gtk.Label(label=c.status.upper())
-                status_lbl.add_css_class("caption")
-                status_lbl.add_css_class("dim-label")
-                row.add_suffix(status_lbl)
-                self.doctor_group.add(row)
-                self._doctor_rows.append(row)
+            self._apply_doctor_report(report)
             self.reload_home_data(doctor_rep=report)
             self.toast("System diagnostics completed.")
 
@@ -2105,6 +2334,35 @@ class MainWindow(Adw.ApplicationWindow):
     # ─────────────────────────────────────────────────────────────
     def _build_settings_view(self) -> None:
         build_settings_view(self)
+
+    def _apply_rollback_state(self, artifacts: Optional[List[Any]]) -> None:
+        if not hasattr(self, "btn_rollback"):
+            return
+        has_rollback = bool(artifacts)
+        self.btn_rollback.set_sensitive(has_rollback)
+        if has_rollback:
+            latest = artifacts[0]
+            name = getattr(latest, "name", str(latest))
+            self.btn_rollback.set_tooltip_text(f"Restore archived package: {name}")
+            if hasattr(self, "rollback_row"):
+                self.rollback_row.set_subtitle(f"Latest archive available: {name}")
+        else:
+            msg = "No rollback archive available yet. Created automatically before upgrades."
+            self.btn_rollback.set_tooltip_text(msg)
+            if hasattr(self, "rollback_row"):
+                self.rollback_row.set_subtitle(msg)
+
+    def _refresh_rollback_state_async(self) -> None:
+        def task():
+            return SelfUpdater.list_rollback_packages()
+
+        def done(artifacts, error):
+            if error is not None:
+                self._apply_rollback_state([])
+                return
+            self._apply_rollback_state(artifacts)
+
+        self.run_in_background(task, done)
 
     def _refresh_schedule_status_async(self) -> None:
         import subprocess
@@ -2325,6 +2583,7 @@ class MainWindow(Adw.ApplicationWindow):
                         "Restart ULUM to run the upgraded application."
                     )
                     self.btn_upgrade_self.set_sensitive(False)
+                    self._refresh_rollback_state_async()
                     show_info_dialog(
                         self,
                         "Upgrade Complete",

@@ -33,6 +33,13 @@ def build_updates_view(win: "MainWindow") -> None:
     box.set_margin_start(14)
     box.set_margin_end(14)
 
+    win.upd_failure_banner = Adw.Banner(title="")
+    win.upd_failure_banner.set_use_markup(False)
+    win.upd_failure_banner.set_revealed(False)
+    win.upd_failure_banner.set_button_label("Retry")
+    win.upd_failure_banner.connect("button-clicked", lambda _b: win.on_check_updates_clicked())
+    box.append(win.upd_failure_banner)
+
     tbar = _make_action_bar()
     win.btn_check_upd = _make_button("Check Updates", "view-refresh-symbolic")
     win.btn_check_upd.connect("clicked", lambda _b: win.on_check_updates_clicked())
@@ -57,6 +64,7 @@ def build_updates_view(win: "MainWindow") -> None:
     def _on_upd_filter_changed(*_args) -> None:
         win.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
         win._update_selected_count_label()
+        win._sync_updates_stack_state()
 
     win.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
     win.upd_source_dropdown.connect("notify::selected", _on_upd_filter_changed)
@@ -118,21 +126,49 @@ def build_updates_view(win: "MainWindow") -> None:
     win.upd_stack = Gtk.Stack()
     win.upd_stack.set_vexpand(True)
     win.upd_stack.add_named(scroller, "list")
-    upd_empty = Adw.StatusPage(
-        icon_name="emblem-ok-symbolic",
-        title="All Caught Up",
+
+    upd_loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    upd_loading.set_valign(Gtk.Align.CENTER)
+    upd_loading.set_halign(Gtk.Align.CENTER)
+    win.upd_loading_spinner = Gtk.Spinner()
+    win.upd_loading_spinner.set_size_request(32, 32)
+    upd_loading.append(win.upd_loading_spinner)
+    lbl_upd_loading = Gtk.Label(label="Checking for updates...")
+    lbl_upd_loading.add_css_class("title-3")
+    upd_loading.append(lbl_upd_loading)
+    win.upd_stack.add_named(upd_loading, "loading")
+
+    win.upd_empty_page = Adw.StatusPage(
+        icon_name="software-update-available-symbolic",
+        title="No Update Check Yet",
+        description="Run a check to see available updates across your enabled package sources.",
+    )
+    win.btn_upd_empty_check = _make_button("Check Updates", "view-refresh-symbolic", suggested=True)
+    win.btn_upd_empty_check.set_halign(Gtk.Align.CENTER)
+    win.btn_upd_empty_check.connect("clicked", lambda _b: win.on_check_updates_clicked())
+    win.upd_empty_page.set_child(win.btn_upd_empty_check)
+    win.upd_stack.add_named(win.upd_empty_page, "empty")
+
+    win.upd_filtered_empty_page = Adw.StatusPage(
+        icon_name="system-search-symbolic",
+        title="No Matching Updates",
         description="No pending updates match your current filters.",
     )
-    btn_empty_check = _make_button("Check Updates", "view-refresh-symbolic", suggested=True)
-    btn_empty_check.set_halign(Gtk.Align.CENTER)
-    btn_empty_check.connect("clicked", lambda _b: win.on_check_updates_clicked())
-    upd_empty.set_child(btn_empty_check)
-    win.upd_stack.add_named(upd_empty, "empty")
+    win.btn_upd_clear_filters = _make_button("Clear Filters", "edit-clear-symbolic", suggested=True)
+    win.btn_upd_clear_filters.set_halign(Gtk.Align.CENTER)
+    win.btn_upd_clear_filters.connect("clicked", lambda _b: win._clear_updates_filters())
+    win.upd_filtered_empty_page.set_child(win.btn_upd_clear_filters)
+    win.upd_stack.add_named(win.upd_filtered_empty_page, "filtered_empty")
+
     win.upd_filter_model.connect(
         "items-changed",
-        lambda m, *_: win.upd_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        lambda *_a: win._sync_updates_stack_state(),
     )
-    win.upd_stack.set_visible_child_name("empty")
+    win.upd_store.connect(
+        "items-changed",
+        lambda *_a: win._sync_updates_stack_state(),
+    )
+    win._sync_updates_stack_state()
     box.append(win.upd_stack)
 
     win.lbl_upd_summary = Gtk.Label(label="0 pending updates")

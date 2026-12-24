@@ -1150,3 +1150,328 @@ def test_installed_selection_bar_tracks_row_selection(temp_db):
             assert btn.get_sensitive() is True
     finally:
         win.destroy()
+
+
+def test_updates_and_installed_stack_states_and_clear_filters(temp_db):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+    from ulum.gui.models import InstalledAppItem
+
+    Gtk, Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+
+        # Updates stack must expose all four named states.
+        for name in ("loading", "empty", "filtered_empty", "list"):
+            assert win.upd_stack.get_child_by_name(name) is not None, (
+                f"Updates stack missing child {name!r}"
+            )
+
+        # Never checked -> empty state must NOT claim "All Caught Up".
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert win.upd_stack.get_visible_child_name() == "empty"
+        assert "all caught up" not in (win.upd_empty_page.get_title() or "").lower()
+
+        # Busy / loading state must show "loading" and spin the spinner.
+        win._set_fetch_busy("updates", True)
+        assert win.upd_stack.get_visible_child_name() == "loading"
+        assert win.upd_loading_spinner.get_spinning() is True
+        win._set_fetch_busy("updates", False)
+        assert win.upd_loading_spinner.get_spinning() is False
+
+        # Checked with 0 updates -> "All Caught Up".
+        repo.set_setting("last_check_at", "2026-12-25T10:00:00+00:00")
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert win.upd_stack.get_visible_child_name() == "empty"
+        assert (win.upd_empty_page.get_title() or "") == "All Caught Up"
+
+        # With updates present -> "list".
+        repo.save_updates(
+            [
+                UpdateRecord(
+                    ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.0"),
+                    "8.1",
+                    urgency="Feature",
+                )
+            ]
+        )
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert win.upd_stack.get_visible_child_name() == "list"
+
+        # Filter hides all rows -> "filtered_empty" (NOT "empty").
+        win.upd_source_dropdown.set_selected(2)  # flatpak
+        assert win.upd_stack.get_visible_child_name() == "filtered_empty"
+        assert isinstance(win.upd_filtered_empty_page, Adw.StatusPage)
+
+        # Clicking Clear Filters resets dropdowns and restores "list".
+        win.upd_urgency_dropdown.set_selected(1)  # Security
+        win.btn_upd_clear_filters.emit("clicked")
+        assert win.upd_source_dropdown.get_selected() == 0
+        assert win.upd_urgency_dropdown.get_selected() == 0
+        assert win.upd_stack.get_visible_child_name() == "list"
+
+        # Installed stack must also expose all four named states.
+        for name in ("loading", "empty", "filtered_empty", "list"):
+            assert win.inst_stack.get_child_by_name(name) is not None, (
+                f"Installed stack missing child {name!r}"
+            )
+
+        win.inst_store.splice(0, win.inst_store.get_n_items(), [])
+        assert win.inst_stack.get_visible_child_name() == "empty"
+
+        win._set_fetch_busy("installed", True)
+        assert win.inst_stack.get_visible_child_name() == "loading"
+        win._set_fetch_busy("installed", False)
+
+        win.inst_store.splice(
+            0,
+            0,
+            [InstalledAppItem("apt:vim", "Vim", "apt", "system", "9.0", kind_label="App")],
+        )
+        assert win.inst_stack.get_visible_child_name() == "list"
+
+        win.search_entry.set_text("no-such-pkg-zzz")
+        win.search_entry.emit("search-changed")
+        assert win.inst_stack.get_visible_child_name() == "filtered_empty"
+
+        win.source_dropdown.set_selected(2)
+        win.kind_dropdown.set_selected(1)
+        win.btn_inst_clear_filters.emit("clicked")
+        assert win.search_entry.get_text() == ""
+        assert win.source_dropdown.get_selected() == 0
+        assert win.kind_dropdown.get_selected() == 0
+        assert win.inst_stack.get_visible_child_name() == "list"
+    finally:
+        win.destroy()
+
+
+def test_check_updates_uses_detailed_and_reveals_failure_banner(temp_db, monkeypatch):
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+    _Gtk, Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+        assert isinstance(win.upd_failure_banner, Adw.Banner)
+        assert win.upd_failure_banner.get_revealed() is False
+
+        calls = []
+        upd = UpdateRecord(
+            ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "openssl", "openssl", "3.0"),
+            "3.1",
+        )
+
+        def _fake_check_detailed(refresh=False, source=None, timeout=30.0):
+            calls.append(refresh)
+            if len(calls) == 1:
+                return {
+                    "updates": [upd],
+                    "source_status": {
+                        "apt": {"status": "success", "elapsed": 0.1, "count": 1, "error": None},
+                        "flatpak": {
+                            "status": "failed",
+                            "elapsed": 0.2,
+                            "count": 0,
+                            "error": "Timed out after 30s",
+                        },
+                    },
+                    "is_cached": False,
+                }
+            return {
+                "updates": [],
+                "source_status": {
+                    "apt": {"status": "success", "elapsed": 0.1, "count": 0, "error": None},
+                    "flatpak": {"status": "success", "elapsed": 0.1, "count": 0, "error": None},
+                },
+                "is_cached": False,
+            }
+
+        monkeypatch.setattr(win.orchestrator, "check_updates_detailed", _fake_check_detailed)
+        monkeypatch.setattr(
+            win.orchestrator,
+            "check_updates",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must use check_updates_detailed")),
+        )
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: None)
+
+        win.on_check_updates_clicked()
+        assert calls == [True]
+        assert win.upd_failure_banner.get_revealed() is True
+        banner_title = (win.upd_failure_banner.get_title() or "").lower()
+        assert "flatpak" in banner_title
+        assert "timed out" in banner_title
+
+        # Subsequent clean check hides the failure banner.
+        win.on_check_updates_clicked()
+        assert calls == [True, True]
+        assert win.upd_failure_banner.get_revealed() is False
+    finally:
+        win.destroy()
+
+
+def test_fetch_busy_guards_disable_triggers_and_prevent_duplicate_jobs(monkeypatch):
+    _Gtk, _Adw, win = _create_window()
+    try:
+        pending = []
+        monkeypatch.setattr(
+            win, "run_in_background", lambda task, done: pending.append((task, done))
+        )
+        monkeypatch.setattr("ulum.gui.window.show_error_dialog", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+
+        # Updates check
+        win._select_view("updates", show_content=True)
+        win.on_check_updates_clicked()
+        win.on_check_updates_clicked()  # duplicate must be ignored
+        assert len(pending) == 1
+        assert win.btn_check_upd.get_sensitive() is False
+        assert win.btn_upd_empty_check.get_sensitive() is False
+        assert win.btn_header_action.get_sensitive() is False
+        # Even on Home, contextual header action maps to Check Updates.
+        win._select_view("home", show_content=True)
+        assert win.btn_header_action.get_sensitive() is False
+        # Completing with error must still re-enable buttons.
+        _task, done = pending.pop()
+        done(None, RuntimeError("network down"))
+        assert win.btn_check_upd.get_sensitive() is True
+        assert win.btn_upd_empty_check.get_sensitive() is True
+        assert win.btn_header_action.get_sensitive() is True
+
+        # Installed scan
+        win._select_view("installed", show_content=True)
+        win.on_scan_clicked()
+        win.on_scan_clicked()
+        assert len(pending) == 1
+        assert win.btn_inst_empty_scan.get_sensitive() is False
+        assert win.btn_header_action.get_sensitive() is False
+        _task, done = pending.pop()
+        done(None, RuntimeError("scan failed"))
+        assert win.btn_inst_empty_scan.get_sensitive() is True
+        assert win.btn_header_action.get_sensitive() is True
+
+        # Leftovers scan
+        win._select_view("leftovers", show_content=True)
+        win.on_scan_leftovers_clicked()
+        win.on_scan_leftovers_clicked()
+        assert len(pending) == 1
+        assert win.btn_scan_leftovers.get_sensitive() is False
+        assert win.btn_leftover_empty_scan.get_sensitive() is False
+        assert win.btn_header_action.get_sensitive() is False
+        _task, done = pending.pop()
+        done(None, RuntimeError("leftover scan failed"))
+        assert win.btn_scan_leftovers.get_sensitive() is True
+        assert win.btn_leftover_empty_scan.get_sensitive() is True
+        assert win.btn_header_action.get_sensitive() is True
+
+        # Doctor diagnostics
+        win._select_view("doctor", show_content=True)
+        win.reload_doctor_data()
+        win.reload_doctor_data()
+        assert len(pending) == 1
+        assert win.btn_run_doctor.get_sensitive() is False
+        assert win.btn_header_action.get_sensitive() is False
+        _task, done = pending.pop()
+        done(None, RuntimeError("doctor failed"))
+        assert win.btn_run_doctor.get_sensitive() is True
+        assert win.btn_header_action.get_sensitive() is True
+    finally:
+        win.destroy()
+
+
+def test_startup_doctor_report_populates_diagnostics_immediately():
+    from ulum.doctor.health import DoctorReport, HealthCheckResult
+
+    _Gtk, Adw, win = _create_window()
+    try:
+        rep = DoctorReport(
+            timestamp="2026-12-25T10:00:00+00:00",
+            overall_status="degraded",
+            exit_code=0,
+            failing_checks=[],
+            checks=[
+                HealthCheckResult(name="distro", title="Distro & Architecture", status="ok", message="Ubuntu 24.04"),
+                HealthCheckResult(name="boot_health", title="/boot Space", status="warn", message="120 MB free"),
+            ],
+        )
+        win._apply_home_report(rep)
+        rows = [w for w in _walk_widgets(win.doctor_group) if isinstance(w, Adw.ActionRow)]
+        titles = [r.get_title() or "" for r in rows]
+        assert not any("Click 'Run Diagnostics'" in t for t in titles)
+        assert any("Distro & Architecture" in t for t in titles)
+        assert any("/boot Space" in t for t in titles)
+    finally:
+        win.destroy()
+
+
+def test_ignored_leftovers_group_lists_paths_and_restore_calls_unignore(temp_db, monkeypatch):
+    Gtk, Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+        ignored_path = "/tmp/ulum-ignored-test-dir"
+        win.config.ignored_leftovers = [ignored_path]
+        win.reload_ignored_leftovers()
+
+        assert isinstance(win.ignored_leftovers_group, Adw.PreferencesGroup)
+        rows = [
+            w for w in _walk_widgets(win.ignored_leftovers_group) if isinstance(w, Adw.ActionRow)
+        ]
+        assert any((r.get_title() or "") == ignored_path for r in rows)
+        target_row = next(r for r in rows if (r.get_title() or "") == ignored_path)
+        restore_buttons = [
+            w for w in _walk_widgets(target_row) if isinstance(w, Gtk.Button)
+        ]
+        assert len(restore_buttons) == 1
+
+        unignored = []
+        reloaded = []
+        monkeypatch.setattr(
+            win.orchestrator,
+            "unignore_leftover",
+            lambda p: unignored.append(p)
+            or setattr(win.config, "ignored_leftovers", [x for x in win.config.ignored_leftovers if x != p])
+            or True,
+        )
+        monkeypatch.setattr(win, "reload_leftovers_from_db", lambda: reloaded.append("leftovers"))
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: reloaded.append("home"))
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+
+        restore_buttons[0].emit("clicked")
+        assert unignored == [ignored_path]
+        assert "leftovers" in reloaded
+        assert win.config.ignored_leftovers == []
+        empty_rows = [
+            w for w in _walk_widgets(win.ignored_leftovers_group) if isinstance(w, Adw.ActionRow)
+        ]
+        assert not any((r.get_title() or "") == ignored_path for r in empty_rows)
+        assert any("no ignored" in (r.get_title() or "").lower() for r in empty_rows)
+    finally:
+        win.destroy()
+
+
+def test_rollback_button_disabled_when_no_rollback_archives(monkeypatch):
+    from pathlib import Path
+    from ulum.gui import window as window_mod
+
+    _Gtk, _Adw, win = _create_window()
+    try:
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+
+        monkeypatch.setattr(window_mod.SelfUpdater, "list_rollback_packages", lambda: [])
+        win._refresh_rollback_state_async()
+        assert win.btn_rollback.get_sensitive() is False
+        assert "no rollback" in (win.btn_rollback.get_tooltip_text() or "").lower()
+        assert "no rollback" in (win.rollback_row.get_subtitle() or "").lower()
+
+        fake_pkg = Path("/tmp/ulum_0.9.0_all.deb")
+        monkeypatch.setattr(window_mod.SelfUpdater, "list_rollback_packages", lambda: [fake_pkg])
+        win._refresh_rollback_state_async()
+        assert win.btn_rollback.get_sensitive() is True
+        assert fake_pkg.name in (win.rollback_row.get_subtitle() or "")
+    finally:
+        win.destroy()

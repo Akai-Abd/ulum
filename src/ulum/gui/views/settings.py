@@ -98,15 +98,19 @@ def build_settings_view(win: "MainWindow") -> None:
     win._suppress_channel_save = False
     self_group.add(win.channel_row)
 
-    rollback_row = Adw.ActionRow(
+    win.rollback_row = Adw.ActionRow(
         title="Rollback Archive",
-        subtitle="Restore a previous ULUM .deb created automatically before upgrades.",
+        subtitle="No rollback archive available yet. Created automatically before upgrades.",
     )
     win.btn_rollback = _make_button("Restore Previous Rollback", "edit-undo-symbolic")
     win.btn_rollback.set_valign(Gtk.Align.CENTER)
+    win.btn_rollback.set_sensitive(False)
+    win.btn_rollback.set_tooltip_text(
+        "No rollback archive available yet. Archives are created automatically before upgrades."
+    )
     win.btn_rollback.connect("clicked", lambda _b: win.on_rollback_clicked())
-    rollback_row.add_suffix(win.btn_rollback)
-    self_group.add(rollback_row)
+    win.rollback_row.add_suffix(win.btn_rollback)
+    self_group.add(win.rollback_row)
     page.add(self_group)
 
     # Held & Excluded Packages Group

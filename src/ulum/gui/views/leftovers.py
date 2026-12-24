@@ -31,9 +31,9 @@ def build_leftovers_view(win: "MainWindow") -> None:
     box.set_margin_end(14)
 
     tbar = _make_action_bar()
-    btn_scan = _make_button("Find Residual Files", "system-search-symbolic")
-    btn_scan.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
-    tbar.append(btn_scan)
+    win.btn_scan_leftovers = _make_button("Find Residual Files", "system-search-symbolic")
+    win.btn_scan_leftovers.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
+    tbar.append(win.btn_scan_leftovers)
 
     btn_clean = _make_button(
         "Clean Verified Leftovers", "user-trash-symbolic", destructive=True
@@ -105,21 +105,33 @@ def build_leftovers_view(win: "MainWindow") -> None:
     win.leftover_stack = Gtk.Stack()
     win.leftover_stack.set_vexpand(True)
     win.leftover_stack.add_named(scroller, "list")
+
+    left_loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    left_loading.set_valign(Gtk.Align.CENTER)
+    left_loading.set_halign(Gtk.Align.CENTER)
+    win.leftover_loading_spinner = Gtk.Spinner()
+    win.leftover_loading_spinner.set_size_request(32, 32)
+    left_loading.append(win.leftover_loading_spinner)
+    lbl_left_loading = Gtk.Label(label="Scanning for leftover files...")
+    lbl_left_loading.add_css_class("title-3")
+    left_loading.append(lbl_left_loading)
+    win.leftover_stack.add_named(left_loading, "loading")
+
     left_empty = Adw.StatusPage(
         icon_name="user-trash-symbolic",
         title="No Leftovers Found",
         description="Scan your system to discover orphaned config, cache, and data folders.",
     )
-    btn_empty_scan = _make_button("Find Residual Files", "system-search-symbolic", suggested=True)
-    btn_empty_scan.set_halign(Gtk.Align.CENTER)
-    btn_empty_scan.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
-    left_empty.set_child(btn_empty_scan)
+    win.btn_leftover_empty_scan = _make_button("Find Residual Files", "system-search-symbolic", suggested=True)
+    win.btn_leftover_empty_scan.set_halign(Gtk.Align.CENTER)
+    win.btn_leftover_empty_scan.connect("clicked", lambda _b: win.on_scan_leftovers_clicked())
+    left_empty.set_child(win.btn_leftover_empty_scan)
     win.leftover_stack.add_named(left_empty, "empty")
     win.leftover_store.connect(
         "items-changed",
-        lambda m, *_: win.leftover_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        lambda *_a: win._sync_leftovers_stack_state(),
     )
-    win.leftover_stack.set_visible_child_name("empty")
+    win._sync_leftovers_stack_state()
     box.append(win.leftover_stack)
 
     win.leftover_selection_bar = SelectionBar()
@@ -133,5 +145,18 @@ def build_leftovers_view(win: "MainWindow") -> None:
     win.btn_ignore_leftovers.connect("clicked", lambda _b: win.on_ignore_selected_leftover_clicked())
     win.leftover_selection_bar.add_action(win.btn_ignore_leftovers)
     box.append(win.leftover_selection_bar)
+
+    win.ignored_leftovers_group = Adw.PreferencesGroup(
+        title="Ignored Leftovers",
+        description="Paths excluded from future residual file scans.",
+    )
+    ignored_scroller = Gtk.ScrolledWindow()
+    ignored_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    ignored_scroller.set_propagate_natural_height(True)
+    ignored_scroller.set_max_content_height(180)
+    ignored_scroller.set_child(win.ignored_leftovers_group)
+    box.append(ignored_scroller)
+    win._ignored_leftover_rows = []
+    win.reload_ignored_leftovers()
 
     win.view_stack.add_named(box, "leftovers")
