@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Contrast, Dialog Layout & Stale Schema Copy (`src/ulum/gui/dialogs.py`, `src/ulum/gui/window.py`)**: Improved status pill contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, placed the orphan autoremove checkbox as an `Adw.ActionRow` prefix widget, and updated stale schema copy.
 - **Selection Sensitivity, Checkbox Accessibility, Home Deductions & History Empty State (`src/ulum/gui/window.py`)**: Fixed bulk selection button sensitivity, added per-row accessible labels on checkbox cells (cleared on unbind), improved Home deduction handling, and fixed the History empty state and status color mapping.
 - **Home Check Busy Guard, Incomplete State & Toast Markup Safety (`src/ulum/gui/window.py`)**: Synced busy sensitivity on `btn_home_check`, switched the Updates empty state to **Check Incomplete** when source failure banner is revealed, and set `set_use_markup(False)` on `Adw.Toast`.
-- Expanded test suite to **201 passed** (`PYTHONPATH=src xvfb-run -a pytest -v`, adding 36 GTK4 UI/UX overhaul tests in `tests/unit/test_ui_ux_overhaul.py`).
+- Expanded test suite to **211 passed** (`PYTHONPATH=src xvfb-run -a pytest -v`, adding 46 GTK4 UI/UX overhaul tests in `tests/unit/test_ui_ux_overhaul.py`).
 
 ---
 

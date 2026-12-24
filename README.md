@@ -208,7 +208,7 @@ PYTHONPATH=src xvfb-run -a pytest -v
 ```
 
 ```text
-201 passed (includes tests/unit/test_ui_ux_overhaul.py with 36 GTK4 UI/UX overhaul tests,
+211 passed (includes tests/unit/test_ui_ux_overhaul.py with 46 GTK4 UI/UX overhaul tests,
 plus tests/unit/test_v080_features.py, tests/unit/test_gui.py, and all core/CLI/integration suites)
 ```
 
