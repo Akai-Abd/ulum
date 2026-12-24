@@ -50,6 +50,18 @@ def _run_async(coro):
             return pool.submit(asyncio.run, coro).result()
     return asyncio.run(coro)
 
+
+def should_prompt_update_confirmation(
+    require_confirmation: bool,
+    has_critical_warning: bool,
+    yes_flag: bool = False,
+) -> bool:
+    """Return True if an update should prompt for interactive confirmation."""
+    if yes_flag:
+        return False
+    return bool(require_confirmation or has_critical_warning)
+
+
 class Orchestrator:
     def __init__(self, repo: Repository, config: UlumConfig):
         self.repo = repo

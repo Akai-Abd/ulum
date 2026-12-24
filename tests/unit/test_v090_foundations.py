@@ -580,3 +580,229 @@ def test_orchestrator_bulk_live_fallback_does_not_leak_stale_cross_scope_rows(tm
     assert meta["source_scope"] == "user"
     assert meta["urgency"] == "Security"
     conn.close()
+
+
+# --- Task 4: Wire config.require_confirmation for Routine Updates ---
+
+
+def test_should_prompt_update_confirmation_rules():
+    from ulum.core.orchestrator import should_prompt_update_confirmation
+
+    assert should_prompt_update_confirmation(True, False, False) is True
+    assert should_prompt_update_confirmation(False, False, False) is False
+    assert should_prompt_update_confirmation(False, True, False) is True
+    assert should_prompt_update_confirmation(True, True, True) is False
+    assert should_prompt_update_confirmation(False, True, True) is False
+
+
+def test_cli_update_honors_require_confirmation_and_critical_warning(tmp_path):
+    from unittest.mock import MagicMock
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "cli_confirm.db")
+    repo = Repository(conn)
+    runner = CliRunner()
+
+    def _make_orc(require_confirmation: bool, is_large: bool):
+        orc = MagicMock()
+        orc.repo = repo
+        orc.config = UlumConfig(require_confirmation=require_confirmation)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 2 * 1024**3 if is_large else 1024,
+            "is_large_download": is_large,
+            "formatted_size": "2.0 GB" if is_large else "1.0 KB",
+        }
+        orc.execute_updates.return_value = [("apt", ExecutionResult(True, 0, "ok"))]
+        return orc
+
+    # 1. require_confirmation=False, routine update -> skips Confirm.ask
+    orc = _make_orc(require_confirmation=False, is_large=False)
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc), \
+         patch("ulum.cli.app.Confirm.ask") as mock_ask:
+        res = runner.invoke(app, ["update", "--all"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_not_called()
+    orc.execute_updates.assert_called_once()
+
+    # 2. require_confirmation=False, single package -> skips Confirm.ask
+    orc_pkg = _make_orc(require_confirmation=False, is_large=False)
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_pkg), \
+         patch("ulum.cli.app.Confirm.ask") as mock_ask:
+        res = runner.invoke(app, ["update", "apt:curl"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_not_called()
+    orc_pkg.execute_updates.assert_called_once()
+
+    # 3. require_confirmation=False, large download -> still prompts
+    orc_large = _make_orc(require_confirmation=False, is_large=True)
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_large), \
+         patch("ulum.cli.app.Confirm.ask", return_value=False) as mock_ask:
+        res = runner.invoke(app, ["update", "--all"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_called_once()
+    orc_large.execute_updates.assert_not_called()
+
+    # 4. require_confirmation=False, large download, --yes -> skips Confirm.ask
+    orc_yes = _make_orc(require_confirmation=False, is_large=True)
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_yes), \
+         patch("ulum.cli.app.Confirm.ask") as mock_ask:
+        res = runner.invoke(app, ["update", "--all", "--yes"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_not_called()
+    orc_yes.execute_updates.assert_called_once()
+
+    # 5. require_confirmation=True, routine update -> prompts
+    orc_req = _make_orc(require_confirmation=True, is_large=False)
+    with patch("ulum.cli.app.get_orchestrator", return_value=orc_req), \
+         patch("ulum.cli.app.Confirm.ask", return_value=False) as mock_ask:
+        res = runner.invoke(app, ["update", "--all"])
+    assert res.exit_code == 0, res.output
+    mock_ask.assert_called_once()
+    orc_req.execute_updates.assert_not_called()
+    conn.close()
+
+
+def test_gui_update_handlers_honor_require_confirmation_and_safety_override(tmp_path, monkeypatch):
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "gui_confirm.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        conn = init_db(tmp_path / "gui_confirm.db")
+        repo = Repository(conn)
+        win.repo = repo
+        win.orchestrator.repo = repo
+
+        dialog_calls = []
+        stream_calls = []
+        monkeypatch.setattr(
+            "ulum.gui.window.show_update_confirm_dialog",
+            lambda _p, **kw: dialog_calls.append(kw["heading"]),
+        )
+        monkeypatch.setattr(
+            win,
+            "run_operation_stream",
+            lambda label, task, _done: (
+                stream_calls.append(label),
+                task(lambda _l: None, type("E", (), {"is_set": lambda _s: False})()),
+            ),
+        )
+        monkeypatch.setattr(win, "_sync_after_update", lambda r: r)
+        monkeypatch.setattr(win, "_snapshot_preflight_tool", lambda: None)
+        monkeypatch.setattr(
+            win.orchestrator,
+            "execute_updates",
+            lambda **_kw: [("apt", ExecutionResult(True, 0, "ok"))],
+        )
+
+        # Routine security update: skips dialog when require_confirmation=False
+        repo.save_updates([
+            UpdateRecord(
+                ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "8.5.0"),
+                "8.6.0",
+                urgency="Security",
+                download_size_bytes=1024,
+            )
+        ])
+        win.reload_updates_data(run_home_diagnostics=False)
+        win.upd_store.get_item(0).selected = True
+        win.config.require_confirmation = False
+
+        for handler in (
+            win.on_update_security_only_clicked,
+            win.on_update_selected_clicked,
+            win.on_update_all_clicked,
+        ):
+            dialog_calls.clear()
+            stream_calls.clear()
+            handler()
+            assert dialog_calls == [], f"{handler.__name__} unexpectedly prompted"
+            assert len(stream_calls) == 1, f"{handler.__name__} did not proceed"
+
+        # Routine updates prompt when require_confirmation=True
+        win.config.require_confirmation = True
+        for handler in (
+            win.on_update_security_only_clicked,
+            win.on_update_selected_clicked,
+            win.on_update_all_clicked,
+        ):
+            dialog_calls.clear()
+            stream_calls.clear()
+            handler()
+            assert len(dialog_calls) == 1, f"{handler.__name__} did not prompt when required"
+            assert stream_calls == []
+
+        # Critical warning: kernel update still prompts when require_confirmation=False
+        win.config.require_confirmation = False
+        repo.save_updates([
+            UpdateRecord(
+                ApplicationRecord(
+                    SourceType.APT,
+                    ScopeType.SYSTEM,
+                    "linux-image-6.8.0-55-generic",
+                    "Linux Kernel",
+                    "6.8.0-50",
+                ),
+                "6.8.0-55",
+                urgency="Security",
+                download_size_bytes=1024,
+            )
+        ])
+        win.reload_updates_data(run_home_diagnostics=False)
+        win.upd_store.get_item(0).selected = True
+        for handler in (
+            win.on_update_security_only_clicked,
+            win.on_update_selected_clicked,
+            win.on_update_all_clicked,
+        ):
+            dialog_calls.clear()
+            stream_calls.clear()
+            handler()
+            assert len(dialog_calls) == 1, f"{handler.__name__} skipped prompt for kernel update"
+            assert stream_calls == []
+
+        # Critical warning: large download still prompts when require_confirmation=False
+        repo.save_updates([
+            UpdateRecord(
+                ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "big-pkg", "big-pkg", "1.0"),
+                "2.0",
+                urgency="Security",
+                download_size_bytes=2 * 1024 * 1024 * 1024,
+            )
+        ])
+        win.reload_updates_data(run_home_diagnostics=False)
+        win.upd_store.get_item(0).selected = True
+        for handler in (
+            win.on_update_security_only_clicked,
+            win.on_update_selected_clicked,
+            win.on_update_all_clicked,
+        ):
+            dialog_calls.clear()
+            stream_calls.clear()
+            handler()
+            assert len(dialog_calls) == 1, f"{handler.__name__} skipped prompt for large download"
+            assert stream_calls == []
+        conn.close()
+    finally:
+        win.destroy()

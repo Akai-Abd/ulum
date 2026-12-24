@@ -19,7 +19,7 @@ from ulum.cli.display import (
 )
 from ulum.core.config import get_user_home, load_config
 from ulum.core.models import is_security_only
-from ulum.core.orchestrator import Orchestrator
+from ulum.core.orchestrator import Orchestrator, should_prompt_update_confirmation
 from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
 from ulum.db.database import get_db_path, init_db
 from ulum.db.repository import Repository
@@ -250,12 +250,18 @@ def update_cmd(
     if security_only:
         console.print("[bold cyan]Filtering exclusively to Security and Critical updates (APT-only)...[/bold cyan]")
 
+    has_critical_warning = False
     if not identifier and not dry_run:
         dl_summary = orc.get_update_download_summary()
         if dl_summary["is_large_download"]:
+            has_critical_warning = True
             console.print(f"[bold yellow]⚠️ Metered Connection Warning:[/bold yellow] Large download of {dl_summary['formatted_size']} required.")
 
-    if not yes and not dry_run:
+    if not dry_run and should_prompt_update_confirmation(
+        orc.config.require_confirmation,
+        has_critical_warning,
+        yes_flag=yes,
+    ):
         if security_only:
             target_desc = "all pending SECURITY and CRITICAL packages"
         else:
