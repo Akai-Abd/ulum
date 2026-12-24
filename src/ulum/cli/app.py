@@ -653,7 +653,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'OUT=$("$1" check --json) && COUNT=$(python3 -c "import json,sys; print(json.load(sys.stdin).get(\\"count\\",0))" <<< "$OUT"); if [ "$COUNT" -gt 0 ]; then notify-send "ULUM Updates Available" "$COUNT updates are ready for installation." --icon=software-update-available; fi' _ "{systemd_bin}"
+ExecStart=/bin/bash -c 'OUT=$("$1" check --json) || exit 0; read -r COUNT SEC <<< "$(python3 -c "import json,sys; d=json.load(sys.stdin); u=d.get(\\"updates\\",[]); sec=sum(1 for x in u if str(x.get(\\"urgency\\",\\"\\")).strip().capitalize() in (\\"Security\\",\\"Critical\\")); print(d.get(\\"count\\",0), sec)" <<< "$OUT")"; COUNT=${{COUNT:-0}}; SEC=${{SEC:-0}}; if [ "$COUNT" -gt 0 ] 2>/dev/null && command -v notify-send >/dev/null 2>&1; then if [ "$SEC" -gt 0 ] 2>/dev/null; then MSG="$COUNT update(s) ready ($SEC security)."; else MSG="$COUNT update(s) ready for installation."; fi; notify-send "ULUM Updates Available" "$MSG" --icon=software-update-available; fi' _ "{systemd_bin}"
 """
     timer_content = """[Unit]
 Description=Run ULUM background check daily

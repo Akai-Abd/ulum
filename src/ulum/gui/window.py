@@ -152,6 +152,12 @@ def _init_styles() -> None:
     .bento-card {
         padding: 16px;
     }
+    .action-flowbox > flowboxchild {
+        padding: 0;
+    }
+    .action-flowbox > flowboxchild:hover {
+        background: transparent;
+    }
     """
     display = Gdk.Display.get_default()
     if display is None:
@@ -199,6 +205,21 @@ def _make_button(
     if destructive:
         btn.add_css_class("destructive-action")
     return btn
+
+
+def _make_action_bar() -> Gtk.FlowBox:
+    """Responsive button bar that wraps cleanly instead of clipping the window/close button."""
+    bar = Gtk.FlowBox()
+    bar.add_css_class("action-flowbox")
+    bar.set_selection_mode(Gtk.SelectionMode.NONE)
+    bar.set_homogeneous(False)
+    bar.set_column_spacing(8)
+    bar.set_row_spacing(6)
+    bar.set_min_children_per_line(1)
+    bar.set_max_children_per_line(8)
+    bar.set_valign(Gtk.Align.START)
+    bar.set_halign(Gtk.Align.FILL)
+    return bar
 
 
 def _make_text_column(
@@ -299,12 +320,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._on_window_destroy)
 
-        # Render cached data immediately, run local doctor asynchronously
+        # Render cached data immediately, run local doctor + silent update check asynchronously
         self.reload_installed_data()
         self.reload_updates_data(run_home_diagnostics=False)
         self.reload_leftovers_from_db()
         self.reload_history_data()
         self._refresh_home_async()
+        self._auto_check_updates_async()
 
     # ─────────────────────────────────────────────────────────────
     # SHELL: SIDEBAR, HEADERBAR, TOAST OVERLAY & LIVE DRAWER
@@ -444,6 +466,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.split_view.set_show_content(True)
         if view_id == "settings" and not getattr(self, "_apt_holds_loaded", False):
             self._refresh_apt_holds_async()
+            self._refresh_schedule_status_async()
 
     def _update_badge(self, view_id: str, count: int) -> None:
         badge = self._nav_badges.get(view_id)
@@ -480,6 +503,83 @@ class MainWindow(Adw.ApplicationWindow):
         self.op_progress.pulse()
         return True
 
+    def _send_desktop_notification(self, title: str, body: str) -> None:
+        """Send a non-blocking desktop notification via Gio.Notification or notify-send."""
+        if self._is_destroyed:
+            return
+        app = self.get_application()
+        if app is not None:
+            try:
+                notif = Gio.Notification.new(title)
+                notif.set_body(body)
+                notif.set_icon(Gio.ThemedIcon.new("software-update-available"))
+                app.send_notification("ulum-updates-available", notif)
+                return
+            except Exception:
+                pass
+        import shutil
+        import subprocess
+        if shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    ["notify-send", title, body, "--icon=software-update-available"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
+    def _auto_check_updates_async(self) -> None:
+        """Silently check for pending updates on launch (no root prompt) and notify if new ones exist."""
+        def worker() -> None:
+            if self._is_destroyed:
+                return
+            try:
+                detailed = self.orchestrator.check_updates_detailed(refresh=False)
+            except Exception:
+                return
+            GLib.idle_add(self._apply_auto_check_result, detailed)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_auto_check_result(self, detailed: Optional[Dict[str, Any]]) -> bool:
+        if self._is_destroyed or not detailed:
+            return False
+        updates = detailed.get("updates") or []
+        is_cached = bool(detailed.get("is_cached", False))
+        self.reload_updates_data(run_home_diagnostics=False)
+        if not is_cached and updates:
+            sec_count = sum(
+                1 for u in updates if is_security_only(getattr(u, "urgency", "Unknown"))
+            )
+            if sec_count > 0:
+                msg = f"{len(updates)} update(s) available ({sec_count} security)."
+            else:
+                msg = f"{len(updates)} update(s) available."
+            self.toast(msg, timeout=5)
+            self._send_desktop_notification("ULUM Updates Available", msg)
+        return False
+
+    def _is_cancelled_result(self, res: Any) -> bool:
+        if isinstance(res, list):
+            return any(
+                len(entry) >= 2 and getattr(entry[1], "exit_code", None) == 130
+                for entry in res
+            )
+        return getattr(res, "exit_code", None) == 130
+
+    def _is_failed_result(self, res: Any) -> bool:
+        if res is None:
+            return False
+        if isinstance(res, list):
+            return (not res) or any(
+                len(entry) >= 2 and hasattr(entry[1], "success") and not entry[1].success
+                for entry in res
+            )
+        if hasattr(res, "success"):
+            return not res.success
+        return False
+
     def run_operation_stream(
         self, title: str, task_func: Callable, on_complete: Optional[Callable] = None
     ) -> None:
@@ -511,12 +611,16 @@ class MainWindow(Adw.ApplicationWindow):
                 return False
             if self._bg_jobs == 0:
                 self.spinner.stop()
-            if cancel_event.is_set():
+            if cancel_event.is_set() or self._is_cancelled_result(res):
                 self.drawer.finish("cancelled")
-            elif err:
+                self.drawer.revealer.set_reveal_child(False)
+            elif err or self._is_failed_result(res):
                 self.drawer.finish("error")
+                self.drawer.log_expander.set_expanded(True)
+                self.drawer.revealer.set_reveal_child(True)
             else:
                 self.drawer.finish("ok")
+                self.drawer.revealer.set_reveal_child(False)
             if on_complete:
                 on_complete(res, err)
             return False
@@ -686,11 +790,15 @@ class MainWindow(Adw.ApplicationWindow):
         hero_card.append(pills)
         root.append(hero_card)
 
-        # Responsive 2-column Bento Grid
-        grid = Gtk.Grid()
+        # Responsive 2-column Bento FlowBox (automatically collapses to 1 column on narrow windows)
+        grid = Gtk.FlowBox()
+        grid.add_css_class("action-flowbox")
+        grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        grid.set_homogeneous(True)
         grid.set_column_spacing(14)
         grid.set_row_spacing(14)
-        grid.set_column_homogeneous(True)
+        grid.set_min_children_per_line(1)
+        grid.set_max_children_per_line(2)
 
         # Card: /boot & Kernels
         boot_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -708,13 +816,14 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.progress_boot = Gtk.ProgressBar()
         self.progress_boot.set_show_text(True)
+        self.progress_boot.set_ellipsize(Pango.EllipsizeMode.END)
         self.progress_boot.set_text("Inspecting storage...")
         boot_card.append(self.progress_boot)
 
         self.btn_clean_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
         self.btn_clean_kernels.connect("clicked", lambda _b: self.on_clean_kernels_clicked())
         boot_card.append(self.btn_clean_kernels)
-        grid.attach(boot_card, 0, 0, 1, 1)
+        grid.append(boot_card)
 
         # Card: Quick Actions
         qa_group = Adw.PreferencesGroup(title="Quick Actions")
@@ -738,7 +847,7 @@ class MainWindow(Adw.ApplicationWindow):
         row_qa_left.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
         row_qa_left.connect("activated", lambda _r: self._select_view("leftovers"))
         qa_group.add(row_qa_left)
-        grid.attach(qa_group, 1, 0, 1, 1)
+        grid.append(qa_group)
 
         # Card: Repository Health
         repo_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -754,7 +863,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_repo_status.set_wrap(True)
         repo_card.append(self.lbl_repo_status)
 
-        repo_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        repo_btns = _make_action_bar()
         btn_open_doc = _make_button("Open Diagnostics", "dialog-information-symbolic")
         btn_open_doc.connect("clicked", lambda _b: self._select_view("doctor"))
         repo_btns.append(btn_open_doc)
@@ -762,7 +871,7 @@ class MainWindow(Adw.ApplicationWindow):
         btn_restore.connect("clicked", lambda _b: self.on_restore_repos_clicked())
         repo_btns.append(btn_restore)
         repo_card.append(repo_btns)
-        grid.attach(repo_card, 0, 1, 1, 1)
+        grid.append(repo_card)
 
         # Card: Residual Storage
         left_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -781,7 +890,7 @@ class MainWindow(Adw.ApplicationWindow):
         btn_rev_left = _make_button("Open Leftovers", "go-next-symbolic")
         btn_rev_left.connect("clicked", lambda _b: self._select_view("leftovers"))
         left_card.append(btn_rev_left)
-        grid.attach(left_card, 1, 1, 1, 1)
+        grid.append(left_card)
 
         root.append(grid)
 
@@ -931,7 +1040,7 @@ class MainWindow(Adw.ApplicationWindow):
         box.set_margin_start(14)
         box.set_margin_end(14)
 
-        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbar = _make_action_bar()
         self.btn_check_upd = _make_button("Check Updates", "view-refresh-symbolic")
         self.btn_check_upd.connect("clicked", lambda _b: self.on_check_updates_clicked())
         tbar.append(self.btn_check_upd)
@@ -953,23 +1062,21 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self.btn_update_all.connect("clicked", lambda _b: self.on_update_all_clicked())
         tbar.append(self.btn_update_all)
+        box.append(tbar)
 
-        spacer = Gtk.Box()
-        spacer.set_hexpand(True)
-        tbar.append(spacer)
-
+        upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
         self.upd_source_dropdown.connect(
             "notify::selected", lambda *_a: self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
         )
-        tbar.append(self.upd_source_dropdown)
+        upd_filter_bar.append(self.upd_source_dropdown)
 
         self.upd_urgency_dropdown = Gtk.DropDown.new(Gtk.StringList.new(URGENCY_OPTIONS), None)
         self.upd_urgency_dropdown.connect(
             "notify::selected", lambda *_a: self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
         )
-        tbar.append(self.upd_urgency_dropdown)
-        box.append(tbar)
+        upd_filter_bar.append(self.upd_urgency_dropdown)
+        box.append(upd_filter_bar)
 
         self.upd_store = Gio.ListStore.new(UpdateItem)
         self.upd_filter = Gtk.CustomFilter.new(self._upd_filter_func)
@@ -1172,7 +1279,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
-                if error:
+                if self._is_cancelled_result(results):
+                    self.toast("Security update cancelled.")
+                elif error:
                     show_error_dialog(self, "Update Failed", str(error))
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
@@ -1186,8 +1295,8 @@ class MainWindow(Adw.ApplicationWindow):
                 else:
                     msg = f"Processed {len(sec_targets)} security update(s)."
                     if get_reboot_status()["required"]:
-                        msg += " Reboot required."
-                    self.toast(msg)
+                        msg += "\n\nReboot required to finish applying system updates."
+                    show_info_dialog(self, "Security Updates Complete", msg)
 
             self.run_operation_stream(f"Security Updates ({len(sec_targets)})", task, done)
 
@@ -1230,7 +1339,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
-                if error:
+                if self._is_cancelled_result(results):
+                    self.toast(f"Update cancelled for {qualified_id}.")
+                elif error:
                     show_error_dialog(self, "Update Failed", str(error))
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
@@ -1240,10 +1351,10 @@ class MainWindow(Adw.ApplicationWindow):
                     )
                     show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
                 else:
-                    msg = f"Updated {qualified_id}."
+                    msg = f"Successfully updated {qualified_id}."
                     if get_reboot_status()["required"]:
-                        msg += " Reboot required."
-                    self.toast(msg)
+                        msg += "\n\nReboot required to finish applying system updates."
+                    show_info_dialog(self, "Update Complete", msg)
 
             self.run_operation_stream(f"Updating {qualified_id}", task, done)
 
@@ -1281,7 +1392,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
-                if error:
+                if self._is_cancelled_result(results):
+                    self.toast("Update cancelled.")
+                elif error:
                     show_error_dialog(self, "Update Failed", str(error))
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
@@ -1293,10 +1406,10 @@ class MainWindow(Adw.ApplicationWindow):
                         self, "Update Failed", err_msg or "No updates were processed."
                     )
                 else:
-                    msg = "All updates finished processing."
+                    msg = "All pending updates finished successfully."
                     if get_reboot_status()["required"]:
-                        msg += " Reboot required."
-                    self.toast(msg)
+                        msg += "\n\nReboot required to finish applying system updates."
+                    show_info_dialog(self, "Updates Complete", msg)
 
             self.run_operation_stream("Updating All Software", task, done)
 
@@ -1361,7 +1474,7 @@ class MainWindow(Adw.ApplicationWindow):
         scroller.set_child(self.inst_view)
         box.append(scroller)
 
-        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_bar = _make_action_bar()
         btn_uninstall = _make_button("Standard Uninstall", "user-trash-symbolic")
         btn_uninstall.connect("clicked", lambda _b: self.on_remove_clicked(complete=False))
         act_bar.append(btn_uninstall)
@@ -1375,10 +1488,6 @@ class MainWindow(Adw.ApplicationWindow):
         btn_deps = _make_button("Inspect Dependencies", "dialog-information-symbolic")
         btn_deps.connect("clicked", lambda _b: self.on_inspect_deps_clicked())
         act_bar.append(btn_deps)
-
-        spacer = Gtk.Box()
-        spacer.set_hexpand(True)
-        act_bar.append(spacer)
 
         btn_integrate = _make_button("Integrate AppImages", "list-add-symbolic", suggested=True)
         btn_integrate.connect("clicked", lambda _b: self.on_integrate_appimages_clicked())
@@ -1476,7 +1585,12 @@ class MainWindow(Adw.ApplicationWindow):
                         self.reload_updates_data(run_home_diagnostics=False)
                         self.reload_history_data()
                         self._refresh_home_async()
-                        self.toast(f"Removed {qualified_id}.")
+                        mode_txt = "complete removal" if complete else "uninstallation"
+                        show_info_dialog(
+                            self,
+                            "Removal Complete",
+                            f"Successfully finished {mode_txt} of {qualified_id}.",
+                        )
 
                 mode_label = "Complete Removal" if complete else "Uninstall"
                 self.run_operation_stream(f"{mode_label}: {qualified_id}", task, done)
@@ -1539,7 +1653,7 @@ class MainWindow(Adw.ApplicationWindow):
         box.set_margin_start(14)
         box.set_margin_end(14)
 
-        tbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbar = _make_action_bar()
         btn_scan = _make_button("Find Residual Files", "system-search-symbolic")
         btn_scan.connect("clicked", lambda _b: self.on_scan_leftovers_clicked())
         tbar.append(btn_scan)
@@ -1735,7 +1849,9 @@ class MainWindow(Adw.ApplicationWindow):
                     return exec_res
 
                 def done(exec_res, err):
-                    if err:
+                    if self._is_cancelled_result(exec_res):
+                        self.toast("System cleanup cancelled.")
+                    elif err:
                         show_error_dialog(self, "System Cleanup Failed", str(err))
                     elif exec_res and not exec_res.success:
                         self.reload_installed_data()
@@ -1748,7 +1864,12 @@ class MainWindow(Adw.ApplicationWindow):
                     else:
                         self.reload_installed_data()
                         self._refresh_home_async()
-                        self.toast("Orphan & cache cleanup complete.")
+                        actions = ", ".join(exec_res.removed_items) if exec_res and exec_res.removed_items else "No changes required"
+                        show_info_dialog(
+                            self,
+                            "System Cleanup Complete",
+                            f"Finished orphan and cache cleanup.\n\nCompleted: {actions}",
+                        )
 
                 self.run_operation_stream("System & Runtime Cleanup", task, done)
 
@@ -1844,7 +1965,9 @@ class MainWindow(Adw.ApplicationWindow):
             def done(exec_res, error):
                 self._refresh_home_async()
                 self.reload_history_data()
-                if error or (exec_res and not exec_res.success):
+                if self._is_cancelled_result(exec_res):
+                    self.toast("Kernel cleanup cancelled.")
+                elif error or (exec_res and not exec_res.success):
                     err = error or (
                         exec_res.error_summary if exec_res else "Kernel cleanup failed"
                     )
@@ -1854,7 +1977,11 @@ class MainWindow(Adw.ApplicationWindow):
                         f"{err}\n\nDo NOT reboot until fixed: run 'sudo apt --fix-broken install'",
                     )
                 else:
-                    self.toast(f"Purged {len(pkgs)} obsolete kernel package(s) (~{space}).")
+                    show_info_dialog(
+                        self,
+                        "Kernel Cleanup Complete",
+                        f"Successfully purged {len(pkgs)} obsolete kernel package(s) (~{space}).",
+                    )
 
             self.run_operation_stream(
                 f"Purging {len(pkgs)} Obsolete Kernel Packages", task, done
@@ -1876,7 +2003,7 @@ class MainWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
 
         actions_group = Adw.PreferencesGroup(title="Repair Actions")
-        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_bar = _make_action_bar()
         btn_run = _make_button("Run Diagnostics", "view-refresh-symbolic", suggested=True)
         btn_run.connect("clicked", lambda _b: self.reload_doctor_data())
         act_bar.append(btn_run)
@@ -1945,13 +2072,21 @@ class MainWindow(Adw.ApplicationWindow):
             if error:
                 show_error_dialog(self, "Fix Repos Failed", str(error))
                 return
-            cnt = res.get("disabled_count", 0)
-            msg = (
-                f"Disabled {cnt} broken repository source(s)."
-                if cnt
-                else "All APT repositories are healthy."
-            )
-            self.toast(msg)
+            errs = (res or {}).get("errors") or []
+            cnt = (res or {}).get("disabled_count", 0)
+            if errs:
+                show_error_dialog(
+                    self,
+                    "Fix Repos Completed With Errors",
+                    f"Disabled {cnt} source(s), but encountered error(s):\n" + "\n".join(str(e) for e in errs),
+                )
+            else:
+                msg = (
+                    f"Disabled {cnt} broken repository source(s)."
+                    if cnt
+                    else "All APT repositories are healthy."
+                )
+                show_info_dialog(self, "Repository Check Complete", msg)
             self.reload_doctor_data()
 
         self.run_in_background(task, done)
@@ -1964,13 +2099,21 @@ class MainWindow(Adw.ApplicationWindow):
             if error:
                 show_error_dialog(self, "Restore Failed", str(error))
                 return
-            cnt = res.get("restored_count", 0)
-            msg = (
-                f"Restored {cnt} repository source file(s) from backups."
-                if cnt
-                else "No repository backups found."
-            )
-            self.toast(msg)
+            errs = (res or {}).get("errors") or []
+            cnt = (res or {}).get("restored_count", 0)
+            if errs:
+                show_error_dialog(
+                    self,
+                    "Restore Completed With Errors",
+                    f"Restored {cnt} file(s), but encountered error(s):\n" + "\n".join(str(e) for e in errs),
+                )
+            else:
+                msg = (
+                    f"Restored {cnt} repository source file(s) from backups."
+                    if cnt
+                    else "No repository backups found."
+                )
+                show_info_dialog(self, "Restore Backups Complete", msg)
             self.reload_doctor_data()
 
         self.run_in_background(task, done)
@@ -1983,8 +2126,19 @@ class MainWindow(Adw.ApplicationWindow):
             if error:
                 show_error_dialog(self, "Lock Repair Failed", str(error))
                 return
-            rem = len(res.get("removed_stale_locks", []))
-            self.toast(f"Removed {rem} stale lock(s) and checked dpkg state.")
+            rem = len((res or {}).get("removed_stale_locks", []))
+            if not (res or {}).get("success", True):
+                show_error_dialog(
+                    self,
+                    "Lock Repair Issues",
+                    f"Removed {rem} stale lock(s), but dpkg --configure or apt-get install -f reported an error.",
+                )
+            else:
+                show_info_dialog(
+                    self,
+                    "Lock Repair Complete",
+                    f"Removed {rem} stale lock(s) and verified dpkg/apt state.",
+                )
             self.reload_doctor_data()
 
         self.run_in_background(task, done)
@@ -2099,6 +2253,22 @@ class MainWindow(Adw.ApplicationWindow):
         self._suppress_adapter_saves = False
         page.add(sources_group)
 
+        # Background Update Notifications Group (systemd user timer)
+        notif_group = Adw.PreferencesGroup(
+            title="Update Notifications",
+            description="Automatically check for updates in the background and show desktop alerts.",
+        )
+        self._suppress_schedule_toggle = True
+        self.switch_schedule = Adw.SwitchRow(
+            use_markup=False,
+            title="Daily Background Update Check",
+            subtitle="Uses systemd user timer (ulum-check.timer) without asking for your password",
+        )
+        self.switch_schedule.connect("notify::active", self._on_schedule_toggled)
+        self._suppress_schedule_toggle = False
+        notif_group.add(self.switch_schedule)
+        page.add(notif_group)
+
         # Self-Updater Group
         self_group = Adw.PreferencesGroup(
             title="ULUM Application Updates",
@@ -2167,6 +2337,63 @@ class MainWindow(Adw.ApplicationWindow):
         page.add(env_group)
 
         self.view_stack.add_named(page, "settings")
+
+    def _refresh_schedule_status_async(self) -> None:
+        import subprocess
+
+        def task():
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "is-active", "ulum-check.timer"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                return res.stdout.strip() == "active"
+            except Exception:
+                return False
+
+        def done(is_active, error):
+            if error is None and hasattr(self, "switch_schedule"):
+                self._suppress_schedule_toggle = True
+                self.switch_schedule.set_active(bool(is_active))
+                self._suppress_schedule_toggle = False
+
+        self.run_in_background(task, done)
+
+    def _on_schedule_toggled(self, switch_row: Adw.SwitchRow, _param: Any) -> None:
+        if getattr(self, "_suppress_schedule_toggle", False):
+            return
+        import shutil
+        import subprocess
+
+        enable = switch_row.get_active()
+        ulum_bin = shutil.which("ulum") or f"{Path.home()}/.local/bin/ulum"
+        flag = "--install" if enable else "--uninstall"
+
+        def task():
+            return subprocess.run(
+                [ulum_bin, "schedule", flag],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        def done(res, error):
+            if error or (res and res.returncode != 0):
+                self._suppress_schedule_toggle = True
+                switch_row.set_active(not enable)
+                self._suppress_schedule_toggle = False
+                err_txt = str(error) if error else ((res.stderr or res.stdout or "Failed updating timer").strip())
+                show_error_dialog(self, "Background Timer Error", err_txt)
+            else:
+                self.toast(
+                    "Daily background update checks enabled."
+                    if enable
+                    else "Daily background update checks disabled."
+                )
+
+        self.run_in_background(task, done)
 
     def _refresh_apt_holds_async(self) -> None:
         def task():

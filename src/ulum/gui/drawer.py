@@ -4,7 +4,7 @@ from typing import Callable, Optional
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+from gi.repository import Gtk, Pango
 
 
 class OperationDrawer:
@@ -31,6 +31,7 @@ class OperationDrawer:
         self.lbl_title.add_css_class("heading")
         self.lbl_title.set_xalign(0)
         self.lbl_title.set_hexpand(True)
+        self.lbl_title.set_ellipsize(Pango.EllipsizeMode.END)
         top_row.append(self.lbl_title)
 
         self.btn_cancel = Gtk.Button(label="Cancel")
@@ -46,6 +47,7 @@ class OperationDrawer:
 
         self.progress = Gtk.ProgressBar()
         self.progress.set_show_text(True)
+        self.progress.set_ellipsize(Pango.EllipsizeMode.END)
         self.progress.set_text("Preparing...")
         card.append(self.progress)
 

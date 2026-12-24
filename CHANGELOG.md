@@ -45,7 +45,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removed outdated `"in v0.4"` strings from `cli/app.py` and `utils/self_update.py`.
   - Fixed `SnapAdapter` `preserved_items` text when `complete=True` and added warnings for removing Snap base/core packages (`snapd`, `bare`, `core*`) and Flatpak runtimes/platforms/themes.
   - Skipped full cross-source `get_update_download_summary()` scans in `ulum update` for single-target or `--dry-run` invocations.
-- Expanded test suite to **148/148 passing tests** (added `tests/unit/test_audit_fixes_9_to_18.py`, `tests/unit/test_uninstall_and_db_fixes.py`, `tests/unit/test_v070_features.py`, `tests/unit/test_system_cleanup.py`, and `tests/unit/test_review_regressions.py`, plus new widget assertions in `tests/unit/test_gui.py`).
+- **Responsive GUI Overflow & Close-Button Clipping Fix (`src/ulum/gui/window.py`, `src/ulum/gui/drawer.py`)**:
+  - Replaced rigid horizontal `Gtk.Box` button bars in Leftovers (`997 px` min), Updates (`870 px` min), Installed (`703 px` min), Diagnostics (`605 px` min), and Home `repo_btns` with wrapping `Gtk.FlowBox` action bars (`_make_action_bar()`), and moved Updates source/urgency dropdowns to a compact filter row.
+  - Replaced Home's rigid 2-column `Gtk.Grid` (`698 px` min) with a responsive 1–2 column `Gtk.FlowBox`.
+  - Added `Pango.EllipsizeMode.END` to `OperationDrawer` title and progress labels (reducing revealed drawer min width from `681 px` to `216 px`) and Home's `/boot` progress bar.
+  - Eliminated the `AdwNavigationSplitView` overflow (`1207 px` requested inside `1100 px` → `570 px` max across all 7 tabs) that clipped the right-side headerbar/close button and view edges.
+- **Completion Popups, Polkit Session Caching & Auto-Notifications (`assets/org.ulum.pkexec.policy`, `src/ulum/cli/app.py`, `src/ulum/gui/window.py`)**:
+  - Updated `org.ulum.pkexec.policy` `<allow_active>` from `auth_admin` to `auth_admin_keep` (keeping `allow_any` and `allow_inactive` strict `auth_admin`), eliminating repeated password prompts across APT, Flatpak, Snap, cleanup, and Doctor commands during a single desktop maintenance session.
+  - Fixed `run_operation_stream()` to detect failed `ExecutionResult` / `(source, ExecutionResult)` lists (not only raised exceptions) and cancellations (`exit_code == 130`): auto-closes the drawer on success/cancel, and keeps it open with `Live Output Log` expanded on error.
+  - Added clear `Adw.AlertDialog` completion popups for `Security Only`, `Update Selected`, `Update All`, `Uninstall`/`Complete Uninstall`, `Clean Orphans & Cache`, `Clean Old Kernels`, and Doctor repair actions; cancellations now show a calm toast instead of an error dialog, and Doctor repair errors are surfaced instead of falsely claiming repositories are healthy.
+  - Added silent zero-password startup update checks (`_auto_check_updates_async()`) with desktop notifications (`Gio.Notification` / `notify-send`) when fresh updates are detected, plus a **Daily Background Update Check** `Adw.SwitchRow` in Settings wired to `ulum schedule`.
+  - Hardened `ulum schedule --install` systemd unit command to guard missing `notify-send`, default empty counts (`COUNT=${COUNT:-0}`), and include security update counts.
+- Expanded test suite to **152/152 passing tests** (added `tests/unit/test_ux_polkit_and_notifications.py`, `test_gui_all_views_and_drawer_fit_without_horizontal_overflow` in `tests/unit/test_gui.py`, `tests/unit/test_audit_fixes_9_to_18.py`, `tests/unit/test_uninstall_and_db_fixes.py`, `tests/unit/test_v070_features.py`, `tests/unit/test_system_cleanup.py`, and `tests/unit/test_review_regressions.py`).
 
 ---
 

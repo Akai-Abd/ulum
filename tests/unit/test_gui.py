@@ -158,3 +158,40 @@ def test_configure_gsk_renderer_legacy_nvidia(tmp_path):
     env_none = {}
     assert _configure_gsk_renderer(environ=env_none, nvidia_version_path=tmp_path / "missing") is None
     assert "GSK_RENDERER" not in env_none
+
+
+def test_gui_all_views_and_drawer_fit_without_horizontal_overflow():
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gtk
+        from ulum.gui.window import MainWindow, NAV_ITEMS
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        default_w, _default_h = win.get_default_size()
+        # Every view must stay compact so Adw.NavigationSplitView never clips header/close button
+        for view_id, _label, _icon in NAV_ITEMS:
+            child = win.view_stack.get_child_by_name(view_id)
+            assert child is not None, f"Missing view '{view_id}'"
+            min_w = child.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+            assert min_w <= 560, f"View '{view_id}' min width {min_w}px exceeds 560px budget"
+
+        split_min_w = win.split_view.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        assert split_min_w <= default_w, (
+            f"NavigationSplitView min width {split_min_w}px exceeds default window width {default_w}px"
+        )
+
+        # Long operation titles in the bottom drawer must ellipsize instead of pushing Cancel off-screen
+        win.drawer.start("Complete Removal: flatpak:org.nickvision.tubeconverter//master " + ("x" * 40))
+        drawer_min_w = win.drawer.revealer.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        assert drawer_min_w <= 560, f"OperationDrawer min width {drawer_min_w}px exceeds 560px budget"
+    finally:
+        win.destroy()
