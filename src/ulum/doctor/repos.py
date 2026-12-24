@@ -183,7 +183,7 @@ class AptRepoDoctor:
                         import tempfile
                         tmp_name = None
                         try:
-                            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+                            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir="/tmp", delete=False) as tf:
                                 tf.write(new_content)
                                 tmp_name = tf.name
                             cp_res = run_cmd(["cp", tmp_name, str(file_path)], require_root=True)

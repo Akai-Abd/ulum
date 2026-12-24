@@ -1710,3 +1710,47 @@ def test_ci_and_release_workflows_are_pinned_and_gated():
     assert release_text.index("lintian --fail-on error") < release_text.index("Upload Stable Release Asset")
     assert release_text.index("desktop-file-validate assets/ulum.desktop") < release_text.index("Upload Stable Release Asset")
 
+
+def test_disable_broken_entry_stages_tempfile_in_tmp_ignoring_tmpdir(tmp_path: Path, monkeypatch):
+    import tempfile
+    from ulum.doctor import repos as repos_mod
+    from ulum.doctor.repos import AptRepoDoctor
+
+    source_file = tmp_path / "broken.list"
+    source_file.write_text("deb https://example.invalid/ubuntu noble main\n", encoding="utf-8")
+    custom_tmp = tmp_path / "custom_tmp"
+    custom_tmp.mkdir()
+    backup_file = tmp_path / "broken.list.ulum-backup-20261225-000000"
+
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "access", lambda _path, _mode: False)
+
+    captured: list[tuple[list[str], bool]] = []
+
+    def fake_run_cmd(cmd, require_root=False, **_kwargs):
+        captured.append((list(cmd), require_root))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    entry = {
+        "file": str(source_file),
+        "line_number": 1,
+        "reason": "404 Not Found",
+        "file_type": "list",
+    }
+
+    with patch.object(AptRepoDoctor, "create_backup", return_value=backup_file), \
+         patch.object(repos_mod, "run_cmd", side_effect=fake_run_cmd):
+        ok, msg = AptRepoDoctor.disable_broken_entry(entry)
+
+    assert ok is True, msg
+    assert len(captured) == 1
+    cmd, require_root = captured[0]
+    assert require_root is True
+    assert cmd[0] == "cp" and cmd[2] == str(source_file)
+    staged_path = Path(cmd[1])
+    assert staged_path.parent == Path("/tmp"), f"Expected /tmp staging dir, got {staged_path}"
+    assert not staged_path.exists()
+
+
