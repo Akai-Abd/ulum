@@ -1330,15 +1330,18 @@ def test_fetch_busy_guards_disable_triggers_and_prevent_duplicate_jobs(monkeypat
         assert len(pending) == 1
         assert win.btn_check_upd.get_sensitive() is False
         assert win.btn_upd_empty_check.get_sensitive() is False
+        assert win.btn_home_check.get_sensitive() is False
         assert win.btn_header_action.get_sensitive() is False
         # Even on Home, contextual header action maps to Check Updates.
         win._select_view("home", show_content=True)
         assert win.btn_header_action.get_sensitive() is False
+        assert win.btn_home_check.get_sensitive() is False
         # Completing with error must still re-enable buttons.
         _task, done = pending.pop()
         done(None, RuntimeError("network down"))
         assert win.btn_check_upd.get_sensitive() is True
         assert win.btn_upd_empty_check.get_sensitive() is True
+        assert win.btn_home_check.get_sensitive() is True
         assert win.btn_header_action.get_sensitive() is True
 
         # Installed scan
@@ -1473,5 +1476,71 @@ def test_rollback_button_disabled_when_no_rollback_archives(monkeypatch):
         win._refresh_rollback_state_async()
         assert win.btn_rollback.get_sensitive() is True
         assert fake_pkg.name in (win.rollback_row.get_subtitle() or "")
+    finally:
+        win.destroy()
+
+
+def test_updates_empty_state_shows_incomplete_when_failure_banner_revealed(temp_db, monkeypatch):
+    _Gtk, _Adw, win = _create_window()
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+        # Simulate a prior successful check so last_check_at is set.
+        repo.set_setting("last_check_at", "2026-12-25T10:00:00+00:00")
+        monkeypatch.setattr(
+            win.orchestrator,
+            "check_updates_detailed",
+            lambda refresh=False, source=None, timeout=30.0: {
+                "updates": [],
+                "source_status": {
+                    "apt": {"status": "success", "elapsed": 0.1, "count": 0, "error": None},
+                    "flatpak": {
+                        "status": "failed",
+                        "elapsed": 0.2,
+                        "count": 0,
+                        "error": "Connection reset",
+                    },
+                },
+                "is_cached": False,
+            },
+        )
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: None)
+
+        win.on_check_updates_clicked()
+        assert win.upd_failure_banner.get_revealed() is True
+        assert win.upd_stack.get_visible_child_name() == "empty"
+        assert (win.upd_empty_page.get_title() or "") == "Check Incomplete"
+        assert (win.upd_empty_page.get_icon_name() or "") == "dialog-warning-symbolic"
+        assert "all caught up" not in (win.upd_empty_page.get_title() or "").lower()
+
+        # Clearing the failure banner restores "All Caught Up".
+        win.upd_failure_banner.set_revealed(False)
+        win._sync_updates_stack_state()
+        assert (win.upd_empty_page.get_title() or "") == "All Caught Up"
+    finally:
+        win.destroy()
+
+
+def test_toast_disables_pango_markup_for_special_chars_in_paths(monkeypatch):
+    _Gtk, Adw, win = _create_window()
+    try:
+        captured = []
+        orig_add = Adw.ToastOverlay.add_toast
+
+        def _spy_add(self_overlay, toast_obj):
+            captured.append(toast_obj)
+            return orig_add(self_overlay, toast_obj)
+
+        monkeypatch.setattr(Adw.ToastOverlay, "add_toast", _spy_add)
+        tricky_path = "/tmp/my & app <test> dir"
+        win.toast(f"Restored leftover path: {tricky_path}")
+
+        assert len(captured) == 1
+        toast_obj = captured[0]
+        assert toast_obj.get_use_markup() is False
+        assert toast_obj.get_title() == f"Restored leftover path: {tricky_path}"
     finally:
         win.destroy()

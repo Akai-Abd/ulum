@@ -527,7 +527,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._active_fetches.discard(kind)
         sensitive = not busy
         if kind == "updates":
-            for attr in ("btn_check_upd", "btn_upd_empty_check"):
+            for attr in ("btn_check_upd", "btn_upd_empty_check", "btn_home_check"):
                 if hasattr(self, attr):
                     getattr(self, attr).set_sensitive(sensitive)
             if hasattr(self, "upd_stack"):
@@ -602,6 +602,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self._is_destroyed:
             return
         t = Adw.Toast.new(message)
+        t.set_use_markup(False)
         t.set_timeout(timeout)
         self.toast_overlay.add_toast(t)
 
@@ -1053,8 +1054,18 @@ class MainWindow(Adw.ApplicationWindow):
             self.upd_stack.set_visible_child_name("filtered_empty")
             return
         if hasattr(self, "upd_empty_page"):
+            has_failure = (
+                hasattr(self, "upd_failure_banner")
+                and self.upd_failure_banner.get_revealed()
+            )
             last_check = self.repo.get_setting("last_check_at")
-            if last_check:
+            if has_failure:
+                self.upd_empty_page.set_icon_name("dialog-warning-symbolic")
+                self.upd_empty_page.set_title("Check Incomplete")
+                self.upd_empty_page.set_description(
+                    "Some update sources failed to respond. Retry to verify your system is up to date."
+                )
+            elif last_check:
                 self.upd_empty_page.set_icon_name("emblem-ok-symbolic")
                 self.upd_empty_page.set_title("All Caught Up")
                 self.upd_empty_page.set_description(
