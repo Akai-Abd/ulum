@@ -111,6 +111,15 @@ VIEW_TITLES: Dict[str, tuple[str, str]] = {
     "settings": ("Settings & About", "Package sources, self-updater, and environment"),
 }
 
+HEADER_ACTIONS: Dict[str, tuple[str, str, str]] = {
+    "home": ("Check Updates", "view-refresh-symbolic", "on_check_updates_clicked"),
+    "updates": ("Check Updates", "view-refresh-symbolic", "on_check_updates_clicked"),
+    "installed": ("Scan Apps", "system-search-symbolic", "on_scan_clicked"),
+    "leftovers": ("Scan Leftovers", "system-search-symbolic", "on_scan_leftovers_clicked"),
+    "doctor": ("Run Diagnostics", "view-refresh-symbolic", "reload_doctor_data"),
+    "history": ("Refresh", "view-refresh-symbolic", "reload_history_data"),
+}
+
 __all__ = ["MainWindow", "UlumApplication", "calculate_health_score", "run_gui"]
 
 
@@ -268,6 +277,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._nav_badges: Dict[str, Gtk.Label] = {}
         self._doctor_rows: List[Adw.ActionRow] = []
         self._syncing_nav = False
+        self._current_view_id = "home"
+        self._register_window_actions()
 
         # Responsive NavigationSplitView shell
         self.split_view = Adw.NavigationSplitView()
@@ -386,15 +397,34 @@ class MainWindow(Adw.ApplicationWindow):
         toolbar_view = Adw.ToolbarView()
 
         self.header = Adw.HeaderBar()
-        self.btn_scan = _make_button("Scan System", "system-search-symbolic")
-        self.btn_scan.connect("clicked", lambda _b: self.on_scan_clicked())
-        self.header.pack_start(self.btn_scan)
+        self.btn_header_action = _make_button("Check Updates", "view-refresh-symbolic")
+        action_box = self.btn_header_action.get_child()
+        self._header_action_icon = action_box.get_first_child()
+        self._header_action_label = action_box.get_last_child()
+        self.btn_header_action.connect("clicked", lambda _b: self._on_header_action_clicked())
+        self.header.pack_start(self.btn_header_action)
 
         info = get_system_info()
         self.window_title = Adw.WindowTitle.new(
             "Home", f"{info.distro_name} {info.distro_version} ({info.arch}, Linux {info.kernel})"
         )
         self.header.set_title_widget(self.window_title)
+
+        menu_section_log = Gio.Menu()
+        menu_section_log.append("View Last Log", "win.view-last-log")
+        menu_section_app = Gio.Menu()
+        menu_section_app.append("Keyboard Shortcuts", "win.show-shortcuts")
+        menu_section_app.append("About ULUM", "win.about")
+        primary_menu = Gio.Menu()
+        primary_menu.append_section(None, menu_section_log)
+        primary_menu.append_section(None, menu_section_app)
+
+        self.btn_menu = Gtk.MenuButton()
+        self.btn_menu.set_icon_name("open-menu-symbolic")
+        self.btn_menu.set_tooltip_text("Main Menu")
+        self.btn_menu.update_property([Gtk.AccessibleProperty.LABEL], ["Main Menu"])
+        self.btn_menu.set_menu_model(primary_menu)
+        self.header.pack_end(self.btn_menu)
 
         self.spinner = Gtk.Spinner()
         self.header.pack_end(self.spinner)
@@ -432,12 +462,72 @@ class MainWindow(Adw.ApplicationWindow):
         if view_id in VIEW_TITLES:
             self._select_view(view_id, show_content=True)
 
+    def _register_window_actions(self) -> None:
+        for name, callback in (
+            ("view-last-log", self._on_view_last_log_action),
+            ("show-shortcuts", self._on_show_shortcuts_action),
+            ("about", self._on_about_action),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+    def _on_view_last_log_action(self, *_args: Any) -> None:
+        if self.drawer.log_buffer.get_char_count() == 0:
+            self.toast("No operation log yet.")
+            return
+        self.drawer.log_expander.set_expanded(True)
+        self.drawer.revealer.set_reveal_child(True)
+
+    def _on_show_shortcuts_action(self, *_args: Any) -> None:
+        self.toast("Keyboard shortcuts coming in Shortcuts dialog.")
+
+    def _on_about_action(self, *_args: Any) -> None:
+        dlg = Adw.AboutDialog(
+            application_name="ULUM",
+            application_icon="ulum",
+            version=__version__,
+            developer_name="Abdurrahman",
+            website="https://github.com/Akai-Abd/ulum",
+            issue_url="https://github.com/Akai-Abd/ulum/issues",
+            license_type=Gtk.License.MIT_X11,
+            comments=(
+                "Universal Linux Update Manager — unified updates and safe removal "
+                "for APT, Flatpak, Snap, and AppImage."
+            ),
+            copyright="© 2026 Abdurrahman",
+        )
+        dlg.present(self)
+
+    def _update_header_action(self, view_id: str) -> None:
+        self._current_view_id = view_id
+        action = HEADER_ACTIONS.get(view_id)
+        if action is None:
+            self.btn_header_action.set_visible(False)
+            return
+        label, icon_name, _handler_name = action
+        self._header_action_icon.set_from_icon_name(icon_name)
+        self._header_action_label.set_text(label)
+        self.btn_header_action.set_tooltip_text(label)
+        self.btn_header_action.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        self.btn_header_action.set_visible(True)
+
+    def _on_header_action_clicked(self) -> None:
+        action = HEADER_ACTIONS.get(self._current_view_id)
+        if action is None:
+            return
+        _label, _icon_name, handler_name = action
+        handler = getattr(self, handler_name, None)
+        if callable(handler):
+            handler()
+
     def _select_view(self, view_id: str, show_content: bool = True) -> None:
         self.view_stack.set_visible_child_name(view_id)
         title, subtitle = VIEW_TITLES.get(view_id, ("ULUM", ""))
         self.window_title.set_title(title)
         self.window_title.set_subtitle(subtitle)
         self.content_page.set_title(title)
+        self._update_header_action(view_id)
         row = self._nav_rows.get(view_id)
         if row is not None:
             self._syncing_nav = True

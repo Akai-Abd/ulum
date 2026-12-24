@@ -451,3 +451,139 @@ def test_history_view_empty_state_status_colors_and_short_labels(temp_db, monkey
                 assert not lbl.has_css_class(stale), f"{status_val} leaked stale .{stale}"
     finally:
         win.destroy()
+
+
+def _collect_menu_items(menu_model, Gio):
+    items = []
+    for i in range(menu_model.get_n_items()):
+        section = menu_model.get_item_link(i, Gio.MENU_LINK_SECTION)
+        if section is not None:
+            items.extend(_collect_menu_items(section, Gio))
+            continue
+        label = menu_model.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_LABEL, None)
+        action = menu_model.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_ACTION, None)
+        items.append((
+            label.get_string() if label is not None else "",
+            action.get_string() if action is not None else "",
+        ))
+    return items
+
+
+def test_header_action_contextual_per_view_and_dispatches(monkeypatch):
+    Gtk, _Adw, win = _create_window()
+    try:
+        expected = [
+            ("home", "Check Updates", True, "on_check_updates_clicked"),
+            ("updates", "Check Updates", True, "on_check_updates_clicked"),
+            ("installed", "Scan Apps", True, "on_scan_clicked"),
+            ("leftovers", "Scan Leftovers", True, "on_scan_leftovers_clicked"),
+            ("doctor", "Run Diagnostics", True, "reload_doctor_data"),
+            ("history", "Refresh", True, "reload_history_data"),
+            ("settings", None, False, None),
+        ]
+
+        assert hasattr(win, "btn_header_action")
+        assert not hasattr(win, "btn_scan"), "Permanent Scan System button should be replaced"
+
+        for view_id, expected_label, expected_visible, handler_name in expected:
+            win._select_view(view_id, show_content=True)
+            assert win.btn_header_action.get_visible() is expected_visible, (
+                f"View {view_id!r} header action visibility mismatch"
+            )
+            if expected_visible:
+                lbl_widget = win.btn_header_action.get_child().get_last_child()
+                assert isinstance(lbl_widget, Gtk.Label)
+                assert lbl_widget.get_text() == expected_label
+                assert win.btn_header_action.get_tooltip_text() == expected_label
+
+                calls = []
+                monkeypatch.setattr(win, handler_name, lambda c=calls, h=handler_name: c.append(h))
+                win.btn_header_action.emit("clicked")
+                assert calls == [handler_name], (
+                    f"Clicking header action on {view_id!r} should call {handler_name}"
+                )
+    finally:
+        win.destroy()
+
+
+def test_primary_menu_items_a11y_and_window_actions(monkeypatch):
+    Gtk, Adw = _load_gtk()
+    from gi.repository import Gio
+    from ulum import __version__
+
+    a11y_calls = []
+    orig_update = Gtk.MenuButton.update_property
+
+    def _spy_update(self, props, values):
+        a11y_calls.append((list(props), list(values)))
+        return orig_update(self, props, values)
+
+    monkeypatch.setattr(Gtk.MenuButton, "update_property", _spy_update)
+
+    _Gtk, _Adw, win = _create_window()
+    try:
+        assert hasattr(win, "btn_menu")
+        assert isinstance(win.btn_menu, Gtk.MenuButton)
+        assert win.btn_menu.get_icon_name() == "open-menu-symbolic"
+        assert win.btn_menu.get_tooltip_text() == "Main Menu"
+        assert any(
+            props == [Gtk.AccessibleProperty.LABEL] and values == ["Main Menu"]
+            for props, values in a11y_calls
+        ), "Primary Menu button must set AccessibleProperty.LABEL to 'Main Menu'"
+
+        menu_model = win.btn_menu.get_menu_model()
+        assert menu_model is not None
+        menu_items = _collect_menu_items(menu_model, Gio)
+        assert menu_items == [
+            ("View Last Log", "win.view-last-log"),
+            ("Keyboard Shortcuts", "win.show-shortcuts"),
+            ("About ULUM", "win.about"),
+        ]
+
+        # All referenced win.* actions must be registered on the window.
+        for action_name in ("view-last-log", "show-shortcuts", "about"):
+            assert win.lookup_action(action_name) is not None, (
+                f"Action win.{action_name} is not registered"
+            )
+
+        # view-last-log with empty buffer shows a toast instead of opening empty drawer.
+        toasts = []
+        monkeypatch.setattr(win, "toast", lambda msg, **_kw: toasts.append(msg))
+        win.drawer.log_buffer.set_text("")
+        win.drawer.revealer.set_reveal_child(False)
+        win.lookup_action("view-last-log").activate(None)
+        assert not win.drawer.revealer.get_reveal_child()
+        assert toasts and "no operation log" in toasts[-1].lower()
+
+        # view-last-log with existing output reveals and expands the drawer.
+        win.drawer.log_buffer.set_text("Done updating apt:vim\n")
+        win.drawer.log_expander.set_expanded(False)
+        win.drawer.revealer.set_reveal_child(False)
+        win.lookup_action("view-last-log").activate(None)
+        assert win.drawer.revealer.get_reveal_child()
+        assert win.drawer.log_expander.get_expanded()
+
+        # show-shortcuts fires cleanly and gives user feedback.
+        toasts.clear()
+        win.lookup_action("show-shortcuts").activate(None)
+        assert toasts and "shortcut" in toasts[-1].lower()
+
+        # about presents an Adw.AboutDialog populated with ULUM metadata.
+        presented = []
+        monkeypatch.setattr(
+            Adw.AboutDialog,
+            "present",
+            lambda self_dlg, parent=None: presented.append((self_dlg, parent)),
+        )
+        win.lookup_action("about").activate(None)
+        assert len(presented) == 1
+        dlg, parent = presented[0]
+        assert parent is win
+        assert isinstance(dlg, Adw.AboutDialog)
+        assert dlg.get_application_name() == "ULUM"
+        assert dlg.get_application_icon() == "ulum"
+        assert dlg.get_version() == __version__
+        assert dlg.get_license_type() == Gtk.License.MIT_X11
+        assert "github.com/Akai-Abd/ulum" in (dlg.get_website() or "")
+    finally:
+        win.destroy()
