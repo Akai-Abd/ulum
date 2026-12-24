@@ -159,6 +159,7 @@ def build_home_view(win: "MainWindow") -> None:
     boot_hdr = Gtk.Label(label="/boot Partition & Kernels")
     boot_hdr.add_css_class("heading")
     boot_hdr.set_xalign(0)
+    boot_hdr.set_wrap(True)
     boot_card.append(boot_hdr)
 
     win.lbl_boot_status = Gtk.Label(label="Inspecting kernels...")
@@ -187,6 +188,7 @@ def build_home_view(win: "MainWindow") -> None:
     qa_hdr = Gtk.Label(label="Quick Actions")
     qa_hdr.add_css_class("heading")
     qa_hdr.set_xalign(0)
+    qa_hdr.set_wrap(True)
     qa_card.append(qa_hdr)
 
     qa_list = Gtk.ListBox()
@@ -237,6 +239,7 @@ def build_home_view(win: "MainWindow") -> None:
     repo_hdr = Gtk.Label(label="Repository Health")
     repo_hdr.add_css_class("heading")
     repo_hdr.set_xalign(0)
+    repo_hdr.set_wrap(True)
     repo_card.append(repo_hdr)
 
     win.lbl_repo_status = Gtk.Label(label="Checking repository sources...")
@@ -262,6 +265,7 @@ def build_home_view(win: "MainWindow") -> None:
     left_hdr = Gtk.Label(label="Residual Storage & Leftovers")
     left_hdr.add_css_class("heading")
     left_hdr.set_xalign(0)
+    left_hdr.set_wrap(True)
     left_card.append(left_hdr)
 
     win.lbl_leftover_status = Gtk.Label(label="Verified Leftovers: 0 B")

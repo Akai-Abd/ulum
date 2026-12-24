@@ -199,6 +199,16 @@ def test_gui_all_views_and_drawer_fit_without_horizontal_overflow():
             f"NavigationSplitView min width {split_min_w}px exceeds default window width {default_w}px"
         )
 
+        # Home bento card headers must wrap so wider distro/CI fonts never overflow 560px
+        for card in win._home_cards:
+            child_w = card.get_first_child()
+            while child_w is not None:
+                if isinstance(child_w, Gtk.Label) and child_w.has_css_class("heading"):
+                    assert child_w.get_wrap() is True, (
+                        f"Home card heading '{child_w.get_label()}' must wrap"
+                    )
+                child_w = child_w.get_next_sibling()
+
         # Long operation titles in the bottom drawer must ellipsize instead of pushing Cancel off-screen
         win.drawer.start("Complete Removal: flatpak:org.nickvision.tubeconverter//master " + ("x" * 40))
         drawer_min_w = win.drawer.revealer.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
