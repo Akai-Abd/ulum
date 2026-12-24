@@ -51,9 +51,11 @@ def _prepare_cmd_and_env(
                 if helper_args is not None:
                     full_cmd = ["pkexec", str(HELPER_BIN_PATH)] + helper_args
                 else:
+                    logger.warning("Falling back to direct pkexec for unmapped command: %s", full_cmd[0])
                     prog = shutil.which(full_cmd[0]) or full_cmd[0]
                     full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
             else:
+                logger.warning("ulum-helper not installed at %s; falling back to direct pkexec for: %s", HELPER_BIN_PATH, full_cmd[0])
                 prog = shutil.which(full_cmd[0]) or full_cmd[0]
                 full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
         elif command_exists("sudo"):
@@ -65,9 +67,11 @@ def _prepare_cmd_and_env(
                 if helper_args is not None:
                     full_cmd = ["pkexec", str(HELPER_BIN_PATH)] + helper_args
                 else:
+                    logger.warning("Falling back to direct pkexec for unmapped command: %s", full_cmd[0])
                     prog = shutil.which(full_cmd[0]) or full_cmd[0]
                     full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
             else:
+                logger.warning("ulum-helper not installed at %s; falling back to direct pkexec for: %s", HELPER_BIN_PATH, full_cmd[0])
                 prog = shutil.which(full_cmd[0]) or full_cmd[0]
                 full_cmd = ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
         else:

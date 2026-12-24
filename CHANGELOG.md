@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.0] - 2026-12-25
+
+### ✨ Added
+
+- **Flatpak Permission-Store Cleanup & App/Runtime Separation (`flatpak.py`, `snap.py`, `gui/models.py`, `gui/window.py`)**: Added `is_flatpak_runtime()` and `is_snap_base()`, enhanced Flatpak runtime removal warnings with dependent app IDs, added a **Type** column and `All Types` / `Apps Only` / `Runtimes & Bases` filter in Installed Software, and executed `flatpak permission-reset <app-id>` as the desktop user during Complete Uninstall when no other branch/scope remains installed.
+- **APT Removal Dry-Run Simulation & Orphan Autoremove (`apt.py`, `core/models.py`, `removal/planner.py`, `gui/dialogs.py`)**: Added `AptAdapter.parse_apt_removal_simulation()` (`apt-get -s purge/remove`) to preview exact packages removed, orphaned dependencies, and freed package disk space, plus an optional **Also autoremove orphaned dependencies** checkbox in the removal dialog.
+- **Interactive Selective Cleanup in Complete Uninstall (`gui/dialogs.py`, `gui/window.py`)**: Added per-folder `Gtk.CheckButton` rows (with live freed-size totals) in `show_removal_confirm_dialog()` so users can keep individual residual directories while removing others.
+- **Update Changelogs & Release Notes Preview (`apt.py`, `flatpak.py`, `snap.py`, `orchestrator.py`, `cli/app.py`, `gui/dialogs.py`, `gui/window.py`)**: Added `get_changelog()` across APT, Flatpak, and Snap, `ulum changelog <id>`, and GUI **Inspect Changelog** (`show_changelog_dialog()`).
+- **Pre-Update & Pre-Kernel Snapshots (`removal/kernels.py`, `utils/helper.py`, `gui/dialogs.py`, `gui/window.py`)**: Added `KernelCleaner.create_snapshot()` for Timeshift and Snapper, allow-listed `snapshot-create` in `ulum-helper` with strict comment validation, and wired optional snapshot checkboxes into update and kernel cleanup dialogs (aborting safely on snapshot failure).
+- **Multi-Select Bulk Operations & Per-Row Progress (`gui/models.py`, `gui/window.py`)**: Added checkbox columns + **Select all** toggles on Updates and Leftovers `ColumnView`s for bulk `Update Selected`, `Hold`, `Delete Selected`, and `Ignore Selected`, plus a live-bound, color-coded **Status** column (`Pending` / `Updating...` / `Done` / `Failed`) on Updates rows.
+- **Stable / Nightly Self-Update Channel & Rolling CI (`core/config.py`, `utils/self_update.py`, `cli/app.py`, `gui/window.py`, `.github/workflows/release.yml`)**: Added persisted `update_channel` (`"stable"` | `"nightly"`), `--channel` on `ulum self-update`, an **Update Channel** `Adw.ComboRow` in Settings, and extended GitHub Actions CI to publish a rolling `nightly` pre-release on pushes to `main` (after `pytest` passes) with `make_latest: "false"` alongside normal `v*` tag releases.
+- **Home Dashboard Polish & Empty States (`gui/window.py`)**: Added theme-safe Libadwaita CSS semantic tokens (light & dark theme contrast), Home Hero **Check Updates** / **Update All (N)** actions, `"Checked … · Scanned …"` freshness readout, snapshot readiness badge, clickable deduction shortcut chips, balanced non-homogeneous bento cards (replacing duplicate Leftovers quick action with **Clean Orphans & Cache**), `Adw.StatusPage` empty states across Updates/Installed/Leftovers, status icons + relative timestamps in Recent Operations, and color-coded **Urgency** cells.
+
+### 🔧 Fixed
+
+- **`pkexec`-Only Stale Lock Repair & Helper Fallback Logging (`doctor/health.py`, `utils/process.py`)**: Enabled stale lock removal in `SystemDoctor.repair_stale_locks()` when only `pkexec` is available (without `sudo`), and logged warnings whenever `_prepare_cmd_and_env()` falls back to direct `pkexec` instead of `/usr/bin/ulum-helper`.
+- Expanded test suite to **165/165 passing tests** (added `tests/unit/test_v080_features.py` including `update_channel`/nightly self-update and relative-time tests, plus GTK4 selective cleanup & multi-select interaction tests in `tests/unit/test_gui.py`).
+
+---
+
 ## [0.7.1] - 2026-12-25
 
 ### ✨ Added

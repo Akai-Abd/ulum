@@ -209,7 +209,7 @@ def test_item15_gui_home_pills_case_insensitive_and_item11_async_stream_removal(
         monkeypatch.setattr(win.inst_selection, "get_selected_item", lambda: DummyItem())
         monkeypatch.setattr(win.orchestrator, "plan_removal", lambda *a, **kw: (safe_plan.application, safe_plan))
         monkeypatch.setattr(win, "run_in_background", lambda task, done: used_bg.append(True) or done(task(), None))
-        monkeypatch.setattr("ulum.gui.window.show_removal_confirm_dialog", lambda _p, _pl, on_confirm: on_confirm())
+        monkeypatch.setattr("ulum.gui.window.show_removal_confirm_dialog", lambda _p, _pl, on_confirm=None, on_confirm_plan=None: (on_confirm_plan(_pl) if on_confirm_plan else on_confirm()))
         monkeypatch.setattr(
             win,
             "run_operation_stream",

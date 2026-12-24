@@ -32,6 +32,55 @@ class KernelCleaner:
         return None
 
     @classmethod
+    def create_snapshot(
+        cls,
+        tool: Optional[str] = None,
+        comment: str = "ULUM pre-operation snapshot",
+        on_line=None,
+        cancel_event=None,
+    ) -> ExecutionResult:
+        """Create a pre-operation system snapshot using Timeshift or Snapper."""
+        chosen = (tool or cls.detect_snapshot_tool() or "").strip().lower()
+        safe_comment = re.sub(r"[^A-Za-z0-9 ._:/()+-]", " ", str(comment)).strip()[:120]
+        if not safe_comment or safe_comment.startswith("-"):
+            safe_comment = "ULUM pre-operation snapshot"
+
+        if chosen == "timeshift":
+            cmd = ["timeshift", "--create", "--comments", safe_comment, "--tags", "O"]
+        elif chosen == "snapper":
+            cmd = ["snapper", "create", "--description", safe_comment]
+        elif chosen == "btrfs":
+            msg = "Automatic Btrfs snapshots require a configured subvolume. Install Timeshift or Snapper."
+            return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+        else:
+            msg = "No supported snapshot tool (Timeshift or Snapper) detected."
+            return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
+
+        if on_line:
+            on_line(f"[SNAPSHOT] Creating {chosen} snapshot: {safe_comment}")
+        env = {"LC_ALL": "C.UTF-8"}
+        if on_line is not None or cancel_event is not None:
+            res = run_cmd_stream(cmd, require_root=True, env=env, on_line=on_line, cancel_event=cancel_event)
+        else:
+            res = run_cmd(cmd, require_root=True, env=env, timeout=600)
+
+        out = res.stdout or ""
+        err = res.stderr or ""
+        err_summary = (
+            (err.strip() or out.strip() or f"{chosen} snapshot failed (exit {res.returncode})")
+            if res.returncode != 0
+            else None
+        )
+        return ExecutionResult(
+            success=(res.returncode == 0),
+            exit_code=res.returncode,
+            stdout=out,
+            stderr=err,
+            removed_items=[],
+            error_summary=err_summary,
+        )
+
+    @classmethod
     def check_dkms_modules(cls) -> List[str]:
         """Checks for active DKMS kernel modules."""
         if not command_exists("dkms"):

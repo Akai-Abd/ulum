@@ -330,6 +330,23 @@ class Orchestrator:
             logger.debug("Failed reading apt-mark holds: %s", e)
         return []
 
+    def get_changelog(self, identifier: str, scope: Optional[str] = None) -> str:
+        """Fetch changelog / release notes text for a qualified package ID."""
+        if ":" in identifier:
+            src, pkg = identifier.split(":", 1)
+        else:
+            app = self.repo.get_application_by_id(identifier, scope=scope)
+            src, pkg = (app.source.value, app.package_id) if app else ("apt", identifier)
+        adapter = self.adapters.get(src)
+        if not adapter or not adapter.is_available():
+            return f"Source '{src}' is not available on this system."
+        if not hasattr(adapter, "get_changelog"):
+            return f"Changelogs are not supported for '{src}' packages."
+        sig = inspect.signature(adapter.get_changelog)
+        if "scope" in sig.parameters and scope:
+            return str(adapter.get_changelog(pkg, scope=scope))
+        return str(adapter.get_changelog(pkg))
+
     def add_exclusion(self, identifier: str) -> str:
         """Add a normalized qualified package ID to config.excluded_packages and persist atomically."""
         norm = normalize_qualified_id(identifier)

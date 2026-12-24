@@ -19,6 +19,8 @@ MAX_ROLLBACK_ARCHIVES = 3
 
 GITHUB_REPO = "Akai-Abd/ulum"
 API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+NIGHTLY_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/nightly"
+ALLOWED_CHANNELS = frozenset({"stable", "nightly"})
 ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "github.com",
     "objects.githubusercontent.com",
@@ -36,11 +38,20 @@ class SelfUpdater:
     """Checks for new ULUM application releases on GitHub and handles automated upgrades."""
 
     @classmethod
-    def check_latest_release(cls, current_version: Optional[str] = None, timeout: int = 5) -> Dict[str, Any]:
-        """Queries GitHub API to determine if a newer ULUM release exists."""
+    def check_latest_release(
+        cls,
+        current_version: Optional[str] = None,
+        timeout: int = 5,
+        channel: str = "stable",
+    ) -> Dict[str, Any]:
+        """Queries GitHub API to determine if a newer ULUM release exists on the selected channel."""
         cur_version = current_version or __version__
+        selected_channel = channel.strip().lower() if isinstance(channel, str) else "stable"
+        if selected_channel not in ALLOWED_CHANNELS:
+            selected_channel = "stable"
+        target_url = NIGHTLY_API_URL if selected_channel == "nightly" else API_URL
         req = urllib.request.Request(
-            API_URL,
+            target_url,
             headers={
                 "User-Agent": f"ULUM/{cur_version}",
                 "Accept": "application/vnd.github.v3+json",
@@ -53,15 +64,11 @@ class SelfUpdater:
                         "success": False,
                         "error": f"GitHub returned HTTP status {response.status}",
                         "current_version": cur_version,
+                        "channel": selected_channel,
                     }
                 data = json.loads(response.read().decode("utf-8"))
 
             tag_name = data.get("tag_name", "").strip()
-            latest_version = tag_name.lstrip("v")
-            current_tuple = parse_version_tuple(cur_version)
-            latest_tuple = parse_version_tuple(latest_version)
-
-            update_available = latest_tuple > current_tuple
 
             # Find .deb download URL and checksum in release assets
             deb_url = None
@@ -74,6 +81,18 @@ class SelfUpdater:
                     deb_url = asset.get("browser_download_url")
                     deb_name = name
 
+            if selected_channel == "nightly":
+                # Extract version string from rolling nightly deb filename (e.g. ulum_0.8.0+nightly.abc1234_all.deb)
+                m_deb = re.search(r"ulum_([^_]+)_all\.deb", deb_name or "")
+                latest_version = m_deb.group(1) if m_deb else (tag_name.lstrip("v") or "nightly")
+                cur_norm = cur_version.strip()
+                update_available = bool(deb_url) and (latest_version != cur_norm)
+            else:
+                latest_version = tag_name.lstrip("v")
+                current_tuple = parse_version_tuple(cur_version)
+                latest_tuple = parse_version_tuple(latest_version)
+                update_available = latest_tuple > current_tuple
+
             body = data.get("body", "") or ""
             sha_match = re.search(r"SHA256[^a-fA-F0-9]*([a-fA-F0-9]{64})\b", body, re.IGNORECASE)
             if not sha_match:
@@ -83,6 +102,7 @@ class SelfUpdater:
 
             return {
                 "success": True,
+                "channel": selected_channel,
                 "current_version": cur_version,
                 "latest_version": latest_version,
                 "tag_name": tag_name,
@@ -99,6 +119,7 @@ class SelfUpdater:
             logger.warning("Could not check ULUM updates (offline or network error): %s", e)
             return {
                 "success": False,
+                "channel": selected_channel,
                 "error": f"Network unreachable: {e.reason if hasattr(e, 'reason') else e}",
                 "current_version": cur_version,
                 "update_available": False,
@@ -107,6 +128,7 @@ class SelfUpdater:
             logger.error("Error checking ULUM updates: %s", e)
             return {
                 "success": False,
+                "channel": selected_channel,
                 "error": str(e),
                 "current_version": cur_version,
                 "update_available": False,

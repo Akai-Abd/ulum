@@ -40,6 +40,7 @@ class UlumConfig:
     ignored_leftovers: List[str] = field(default_factory=list)
     require_confirmation: bool = True
     log_level: str = "INFO"
+    update_channel: str = "stable"
 
 
 def normalize_qualified_id(identifier: str) -> str:
@@ -64,12 +65,15 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
+        raw_channel = str(data.get("update_channel", "stable")).strip().lower()
+        channel = raw_channel if raw_channel in ("stable", "nightly") else "stable"
         return UlumConfig(
             enabled_adapters=data.get("enabled_adapters", ["apt", "flatpak", "snap", "appimage"]),
             excluded_packages=data.get("excluded_packages", []),
             ignored_leftovers=data.get("ignored_leftovers", []),
             require_confirmation=data.get("require_confirmation", True),
             log_level=str(data.get("log_level", "INFO")).upper(),
+            update_channel=channel,
         )
     except Exception:
         return UlumConfig()
@@ -80,12 +84,14 @@ def save_config(config: UlumConfig, config_path: Path | None = None) -> None:
     adapters_str = ", ".join(json.dumps(str(a)) for a in config.enabled_adapters)
     excluded_str = ", ".join(json.dumps(str(p)) for p in config.excluded_packages)
     ignored_str = ", ".join(json.dumps(str(p)) for p in config.ignored_leftovers)
+    safe_channel = config.update_channel if config.update_channel in ("stable", "nightly") else "stable"
     content = f"""# ULUM Configuration
 enabled_adapters = [{adapters_str}]
 excluded_packages = [{excluded_str}]
 ignored_leftovers = [{ignored_str}]
 require_confirmation = {str(config.require_confirmation).lower()}
 log_level = {json.dumps(str(config.log_level))}
+update_channel = {json.dumps(safe_channel)}
 """
     tmp_path = path.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:

@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.7.1  
-**Status:** Complete (v0.7.1 — Schema v4 persistent download sizes, uninstall/audit/helper hardening, responsive GTK4 UI, Polkit caching & auto-notifications — 153/153 tests passing)  
+**Document version:** 0.8.0  
+**Status:** Complete (v0.8.0 — Uninstall safety & selective cleanup, changelogs, snapshots, multi-select & per-row progress, polished Home dashboard, and Stable/Nightly OTA channels — 165/165 tests passing)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -443,14 +443,26 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - **Responsive GUI Layout Hardening (`window.py`, `drawer.py`)**: Replaced rigid horizontal `Gtk.Box` action toolbars in Home (`repo_btns`), Updates, Installed, Leftovers, and Diagnostics with wrapping `Gtk.FlowBox` bars (`_make_action_bar()`), moved Updates source/urgency dropdowns into a compact filter row, replaced Home's rigid 2-column `Gtk.Grid` with a responsive 1–2 column `Gtk.FlowBox`, and added `Pango.EllipsizeMode.END` to `OperationDrawer` title/progress labels (and `/boot` progress bar), reducing `Adw.NavigationSplitView` minimum width from `1207 px` (clipping the right-side close button in `1100×720`) to `<= 570 px` across all 7 tabs.
   - **Completion Popups, Polkit Session Caching & Auto-Notifications (`assets/org.ulum.pkexec.policy`, `cli/app.py`, `gui/window.py`)**: Changed Polkit `allow_active` to `auth_admin_keep` (keeping `allow_any`/`allow_inactive` strict `auth_admin`) so active desktop sessions enter their password once per maintenance window instead of once per command; updated `run_operation_stream()` to detect `ExecutionResult.success == False` and `exit_code == 130` (auto-closing drawer on success/cancel, expanding log on error); added completion `Adw.AlertDialog` popups for updates, removals, cleanups, kernel purges, and Doctor repairs (plus surfacing Doctor repair errors); added silent zero-password startup update checks with `Gio.Notification`/`notify-send` alerts; hardened `ulum schedule --install` to guard `notify-send`/empty counts and include security counts; and added a **Daily Background Update Check** switch in GUI Settings.
 
+### 7.23 Uninstall safety, selective cleanup, changelogs, snapshots, multi-select, dashboard polish & update channels (v0.8.0)
+
+- **Flatpak Permission-Store Cleanup & App/Runtime Separation (`flatpak.py`, `snap.py`, `gui/models.py`, `gui/window.py`)**: Exported `is_flatpak_runtime()` and `is_snap_base()`, listed dependent installed apps inside Flatpak runtime removal warnings, added a **Type** column and `Apps Only` / `Runtimes & Bases` dropdown filter in Installed Software, and ran `flatpak permission-reset <app-id>` as the desktop user during Complete Uninstall when no other branch/scope shares the app ID.
+- **Real APT Removal Simulation & Orphan Autoremove (`apt.py`, `core/models.py`, `removal/planner.py`, `gui/dialogs.py`)**: Added `AptAdapter.parse_apt_removal_simulation()` running `apt-get -s purge/remove` to populate exact `packages_to_remove`, `dependencies_to_remove`, and `freed_package_bytes` (summed with residual directories in `RemovalPlanner`). Added an optional **Also autoremove orphaned dependencies** checkbox in `show_removal_confirm_dialog()` triggering `apt-get autoremove -y` after a successful purge.
+- **Interactive Selective Cleanup Dialog (`gui/dialogs.py`, `gui/window.py`)**: Added per-folder `Gtk.CheckButton` controls (checked by default) inside Complete Uninstall confirmation dialogs with live freed-size total updates, passing only checked residual candidates to `RemovalExecutor` via `on_confirm_plan`.
+- **Update Changelogs & Release Notes Preview (`apt.py`, `flatpak.py`, `snap.py`, `orchestrator.py`, `cli/app.py`, `gui/dialogs.py`, `gui/window.py`)**: Added `get_changelog()` across APT (`apt-get changelog`), Flatpak (`flatpak remote-info --log`), and Snap (`snap info`), exposed via `Orchestrator.get_changelog()`, `ulum changelog <id>`, and the GUI **Inspect Changelog** button + scrollable monospace `Adw.Dialog`.
+- **Pre-Update & Pre-Kernel Snapshots (`removal/kernels.py`, `utils/helper.py`, `gui/dialogs.py`, `gui/window.py`)**: Added `KernelCleaner.create_snapshot()` supporting `timeshift` and `snapper` (returning an explicit message for raw `btrfs`), allow-listed `snapshot-create` in `ulum-helper` with strict tool/comment validation, and wired optional snapshot checkboxes into update and kernel cleanup confirmation dialogs (aborting safely if snapshot creation fails).
+- **Multi-Select Bulk Operations & Per-Row Status (`gui/models.py`, `gui/window.py`)**: Added GObject `selected` properties and checkbox columns + **Select all** toggles to Updates and Leftovers `ColumnView`s (preserving `Gtk.SingleSelection` compatibility) so `Update Selected`, `Hold`, `Delete Selected`, and `Ignore Selected` operate on all checked rows, plus a live-bound `status_label` column (`Pending` / `Updating...` / `Done` / `Failed`) on Updates rows.
+- **`pkexec`-Only Stale Lock Repair & Fallback Diagnostics (`doctor/health.py`, `utils/process.py`)**: Allowed `SystemDoctor.repair_stale_locks()` to proceed on `pkexec`-only systems (no `sudo` required) and added warning logs whenever `_prepare_cmd_and_env()` falls back to direct `pkexec` instead of `/usr/bin/ulum-helper`.
+- **Dashboard UI Polish (`gui/window.py`)**: Switched pill, badge, and table cell colors to Libadwaita theme-safe semantic tokens (`@error_color`, `@warning_color`, `@accent_color`, `@success_color`); added Home Hero **Check Updates** / **Update All (N)** actions, `"Checked … · Scanned …"` freshness readout, snapshot readiness badge, and clickable deduction fix chips; removed `set_homogeneous(True)` on the Home bento grid for balanced card heights and replaced the duplicate Leftovers quick action with **Clean Orphans & Cache**; added `Adw.StatusPage` empty states across Updates, Installed, and Leftovers; added status icons and relative timestamps to Recent Operations; and color-coded Updates `Urgency` and `Status` cells.
+- **Stable / Nightly Self-Update Channel (`core/config.py`, `utils/self_update.py`, `cli/app.py`, `gui/window.py`, `.github/workflows/release.yml`)**: Added persisted `update_channel` (`"stable"` | `"nightly"`), `--channel` on `ulum self-update`, an **Update Channel** `Adw.ComboRow` in Settings, and extended GitHub Actions CI to publish rolling `nightly` pre-releases on pushes to `main` (after `pytest` passes) with `make_latest: "false"` alongside normal `v*` tag releases.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**19** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
+Executable: `ulum` (**20** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
 
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.7.1`) |
+| `ulum version` | Show ULUM version (`0.8.0`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with per-source timings, download estimates, reboot status, and JSON output |
@@ -462,12 +474,13 @@ Executable: `ulum` (**19** implemented commands in `src/ulum/cli/app.py`, plus `
 | `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers or manage the persistent ignore list |
 | `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT caches |
 | `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |
+| `ulum changelog <identifier> [--scope <system\|user>]` | Display package changelog or release notes |
 | `ulum history [--limit <n>]` | Show update history |
 | `ulum removal-history [--limit <n>]` | Show removal history |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
 | `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications (JSON-backed) |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or remove launchers |
-| `ulum self-update [--check] [--rollback] [--yes]` | Check for new ULUM releases on GitHub, apply SHA256-verified updates, or roll back to an archived `.deb` |
+| `ulum self-update [--check] [--channel <stable\|nightly>] [--rollback] [--yes]` | Check for new ULUM releases on GitHub (`stable` or rolling `nightly` channel), apply SHA256-verified updates, or roll back to an archived `.deb` |
 
 > Package exclusions (`excluded_packages`), leftover ignores (`ignored_leftovers`), and adapter toggles are persisted atomically via `config.toml` and manageable from both CLI and GUI.
 

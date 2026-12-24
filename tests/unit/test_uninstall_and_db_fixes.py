@@ -451,7 +451,9 @@ def test_gui_on_remove_clicked_blocks_unsafe_and_wires_scope_and_updates_reload(
         )
         monkeypatch.setattr(
             "ulum.gui.window.show_removal_confirm_dialog",
-            lambda _p, _plan, on_confirm: on_confirm(),
+            lambda _p, _plan, on_confirm=None, on_confirm_plan=None: (
+                on_confirm_plan(_plan) if on_confirm_plan else on_confirm()
+            ),
         )
         monkeypatch.setattr(
             win,

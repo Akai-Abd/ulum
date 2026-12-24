@@ -70,6 +70,9 @@ class RemovalPlan:
     cleanup_items: list[CleanupCandidate]
     preserved_items: list[str]
     estimated_freed_bytes: int = 0
+    freed_package_bytes: int = 0
+    autoremove_orphans: bool = False
+    permission_reset_id: Optional[str] = None
     is_safe: bool = True
     safety_warnings: list[str] = field(default_factory=list)
 

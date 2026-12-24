@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "main"
 
 jobs:
   build-and-release:
@@ -32,35 +34,77 @@ jobs:
           .ci-venv/bin/pip install -e . pytest
           xvfb-run -a .ci-venv/bin/pytest -v
 
-      - name: Build Debian Package
+      - name: Build Debian Package (Stable Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          ./scripts/build_deb.sh
+
+      - name: Build Debian Package (Rolling Nightly)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re, subprocess
+          sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+          pyproject = pathlib.Path("pyproject.toml")
+          text = pyproject.read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+          base_ver = m.group(1) if m else "0.0.0"
+          nightly_ver = f"{base_ver}+nightly.{sha}"
+          pyproject.write_text(
+              re.sub(r'^version\s*=\s*"[^"]+"', f'version = "{nightly_ver}"', text, count=1, flags=re.MULTILINE),
+              encoding="utf-8",
+          )
+          init_py = pathlib.Path("src/ulum/__init__.py")
+          init_text = init_py.read_text(encoding="utf-8")
+          init_py.write_text(
+              re.sub(r'__version__\s*=\s*"[^"]+"', f'__version__ = "{nightly_ver}"', init_text, count=1),
+              encoding="utf-8",
+          )
+          print(f"Prepared nightly version: {nightly_ver}")
+          EOF
           ./scripts/build_deb.sh
 
       - name: Generate Release Notes & SHA256
         run: |
           python3 - << 'EOF'
-          import glob, hashlib, pathlib, re
-          tag = "${{ github.ref_name }}".lstrip("v")
-          deb_path = sorted(glob.glob(f"dist/ulum_{tag}_*.deb") or glob.glob("dist/*.deb"))[0]
+          import glob, hashlib, os, pathlib, re, subprocess
+          is_nightly = os.environ.get("GITHUB_REF") == "refs/heads/main"
+          debs = sorted(glob.glob("dist/ulum_*_all.deb"))
+          deb_path = debs[-1]
           deb_name = pathlib.Path(deb_path).name
           sha256 = hashlib.sha256(pathlib.Path(deb_path).read_bytes()).hexdigest()
-          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog)
-          notes = m.group(1).strip() if m else f"Release v{tag}"
-          body = (
-              f"{notes}\n\n---\n\n"
-              f"### 📦 Installation & Upgrade\n"
-              f"- **In-App**: Open ULUM → **Settings** → **Check GitHub Releases** → **Upgrade Application**\n"
-              f"- **CLI**: `ulum self-update`\n"
-              f"- **Manual**: `sudo dpkg -i {deb_name}`\n\n"
-              f"### 🔐 Cryptographic Verification\n"
-              f"- **Asset**: `{deb_name}`\n"
-              f"- **SHA256**: `{sha256}`\n"
-          )
+          if is_nightly:
+              short_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+              body = (
+                  f"Rolling nightly build from `main` commit `{short_sha}`.\n\n"
+                  f"### 📦 Installation & Upgrade\n"
+                  f"- **In-App**: Open ULUM → **Settings** → set **Update Channel** to **Nightly Builds** → **Check Releases**\n"
+                  f"- **CLI**: `ulum self-update --channel nightly`\n"
+                  f"- **Manual**: `sudo dpkg -i {deb_name}`\n\n"
+                  f"### 🔐 Cryptographic Verification\n"
+                  f"- **Asset**: `{deb_name}`\n"
+                  f"- **SHA256**: `{sha256}`\n"
+              )
+          else:
+              tag = os.environ.get("GITHUB_REF_NAME", "").lstrip("v")
+              changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+              m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog)
+              notes = m.group(1).strip() if m else f"Release v{tag}"
+              body = (
+                  f"{notes}\n\n---\n\n"
+                  f"### 📦 Installation & Upgrade\n"
+                  f"- **In-App**: Open ULUM → **Settings** → **Check Releases** → **Upgrade Application**\n"
+                  f"- **CLI**: `ulum self-update`\n"
+                  f"- **Manual**: `sudo dpkg -i {deb_name}`\n\n"
+                  f"### 🔐 Cryptographic Verification\n"
+                  f"- **Asset**: `{deb_name}`\n"
+                  f"- **SHA256**: `{sha256}`\n"
+              )
           pathlib.Path("dist/release_notes.md").write_text(body, encoding="utf-8")
           EOF
 
-      - name: Upload Release Asset
+      - name: Upload Stable Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: ULUM ${{ github.ref_name }}
@@ -68,5 +112,20 @@ jobs:
           files: dist/ulum_*_all.deb
           draft: false
           prerelease: false
+          make_latest: "true"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Rolling Nightly Pre-Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: ULUM Nightly (Rolling Build)
+          body_path: dist/release_notes.md
+          files: dist/ulum_*+nightly.*_all.deb
+          draft: false
+          prerelease: true
+          make_latest: "false"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

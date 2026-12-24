@@ -240,14 +240,82 @@ class AptAdapter(BaseAdapter):
             rdeps.append(item)
         return list(dict.fromkeys(rdeps))
 
-    def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
-        native_cmd = (
-            ["apt-get", "purge", "-y", target.package_id]
-            if complete
-            else ["apt-get", "remove", "-y", target.package_id]
+    @staticmethod
+    def parse_apt_removal_simulation(stdout: str, target_pkg: str) -> tuple[List[str], List[str], int]:
+        """Parse 'apt-get -s purge/remove' output into (packages_to_remove, orphaned_deps, freed_bytes)."""
+        removed: List[str] = []
+        orphans: List[str] = []
+        freed_bytes = 0
+
+        if not stdout:
+            return [target_pkg], [], 0
+
+        # 1. Extract packages from 'Purg pkg' / 'Remv pkg' lines (authoritative dry-run actions)
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            m_act = re.match(r"^(?:Purg|Remv)\s+([^\s\[]+)", stripped)
+            if m_act:
+                pkg = m_act.group(1).strip().rstrip("*")
+                if pkg and pkg not in removed:
+                    removed.append(pkg)
+
+        # 2. Extract 'The following packages will be REMOVED:' block as fallback if no Purg/Remv lines
+        in_removed_block = False
+        in_orphan_block = False
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("The following packages were automatically installed and are no longer required:"):
+                in_orphan_block = True
+                in_removed_block = False
+                continue
+            if stripped.startswith("The following packages will be REMOVED:"):
+                in_removed_block = True
+                in_orphan_block = False
+                continue
+            if in_orphan_block:
+                if not stripped or stripped.startswith("Use 'apt") or stripped.endswith(":"):
+                    in_orphan_block = False
+                else:
+                    for tok in stripped.split():
+                        pkg = tok.rstrip("*")
+                        if pkg and pkg not in orphans:
+                            orphans.append(pkg)
+                continue
+            if in_removed_block:
+                if not stripped or re.match(r"^\d+\s+upgraded", stripped) or stripped.endswith(":"):
+                    in_removed_block = False
+                elif not removed:
+                    for tok in stripped.split():
+                        pkg = tok.rstrip("*")
+                        if pkg and pkg not in removed:
+                            removed.append(pkg)
+
+        if target_pkg not in removed:
+            removed.insert(0, target_pkg)
+        elif removed[0] != target_pkg:
+            removed.remove(target_pkg)
+            removed.insert(0, target_pkg)
+
+        # 3. Extract freed disk space line
+        m_freed = re.search(
+            r"After this operation,\s*([\d.,]+\s*[kKMGT]?B)\s+disk space will be freed",
+            stdout,
+            re.IGNORECASE,
         )
+        if m_freed:
+            freed_bytes = parse_byte_size(m_freed.group(1))
+
+        # Exclude packages already being directly purged from orphan list
+        removed_set = set(removed)
+        orphans = [p for p in orphans if p not in removed_set]
+        return removed, orphans, freed_bytes
+
+    def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
+        verb = "purge" if complete else "remove"
+        native_cmd = ["apt-get", verb, "-y", target.package_id]
         packages_to_remove = [target.package_id]
         dependencies_to_remove: List[str] = []
+        freed_package_bytes = 0
         safety_warnings: List[str] = []
         has_critical_rdeps = False
 
@@ -260,6 +328,24 @@ class AptAdapter(BaseAdapter):
                 safety_warnings.append(
                     f"Warning: {len(rdeps)} installed package(s) depend on {target.package_id}: {', '.join(rdeps[:5])}"
                 )
+
+        # Dry-run simulation to preview exact packages removed, orphaned deps, and freed disk size
+        try:
+            sim_res = run_cmd(
+                ["apt-get", "-s", verb, target.package_id],
+                env={"LC_ALL": "C.UTF-8"},
+                timeout=20,
+            )
+            if (
+                getattr(sim_res, "returncode", 1) == 0
+                and isinstance(getattr(sim_res, "stdout", None), str)
+                and sim_res.stdout.strip()
+            ):
+                packages_to_remove, dependencies_to_remove, freed_package_bytes = (
+                    self.parse_apt_removal_simulation(sim_res.stdout, target.package_id)
+                )
+        except Exception:
+            pass
 
         cleanup_items: List[CleanupCandidate] = []
         if complete:
@@ -289,27 +375,39 @@ class AptAdapter(BaseAdapter):
             dependencies_to_remove=dependencies_to_remove,
             cleanup_items=cleanup_items,
             preserved_items=["Personal documents in ~", "/etc/systemd/*"],
+            estimated_freed_bytes=freed_package_bytes,
+            freed_package_bytes=freed_package_bytes,
             safety_warnings=safety_warnings,
             is_safe=(not has_critical_rdeps and len(safety_warnings) == 0),
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        res = run_cmd(
-            plan.native_command,
-            require_root=True,
-            env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
-        )
+        env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
+        res = run_cmd(plan.native_command, require_root=True, env=env)
+        stdout = res.stdout or ""
+        stderr = res.stderr or ""
+        removed_items = list(plan.packages_to_remove) if res.returncode == 0 else []
+
+        if res.returncode == 0 and getattr(plan, "autoremove_orphans", False):
+            auto_res = run_cmd(["apt-get", "autoremove", "-y"], require_root=True, env=env)
+            if auto_res.stdout:
+                stdout = f"{stdout}\n--- Autoremove Orphans ---\n{auto_res.stdout}".strip()
+            if auto_res.stderr:
+                stderr = f"{stderr}\n{auto_res.stderr}".strip()
+            if auto_res.returncode == 0 and plan.dependencies_to_remove:
+                removed_items.extend(plan.dependencies_to_remove)
+
         err_summary = (
-            (res.stderr or "").strip() or (res.stdout or "").strip() or f"APT removal failed (exit {res.returncode})"
+            stderr.strip() or stdout.strip() or f"APT removal failed (exit {res.returncode})"
             if res.returncode != 0
             else None
         )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
-            removed_items=(plan.packages_to_remove if res.returncode == 0 else []),
+            stdout=stdout,
+            stderr=stderr,
+            removed_items=removed_items,
             error_summary=err_summary,
         )
 
@@ -347,3 +445,13 @@ class AptAdapter(BaseAdapter):
         size = parse_byte_size(m.group(0)) if m else 0
         self._last_download_size = size
         return size
+
+    def get_changelog(self, package_id: str) -> str:
+        """Fetch Debian/Ubuntu package changelog text via apt-get changelog."""
+        if not self.is_available():
+            return "APT is not available on this system."
+        res = run_cmd(["apt-get", "changelog", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=25)
+        if getattr(res, "returncode", 1) == 0 and (res.stdout or "").strip():
+            return res.stdout.strip()
+        err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        return err or f"No changelog available for '{package_id}'."

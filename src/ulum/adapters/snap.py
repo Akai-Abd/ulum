@@ -14,6 +14,12 @@ from ulum.core.models import (
 )
 from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
+
+def is_snap_base(package_id: str) -> bool:
+    """Return True if a Snap package ID is a base/core runtime snap."""
+    return package_id in ("snapd", "bare") or package_id.startswith("core")
+
+
 class SnapAdapter(BaseAdapter):
     @property
     def name(self) -> str:
@@ -131,7 +137,7 @@ class SnapAdapter(BaseAdapter):
             else ["Snap snapshot revisions (use complete removal to purge)"]
         )
         safety_warnings: List[str] = []
-        if target.package_id in ("snapd", "bare") or target.package_id.startswith("core"):
+        if is_snap_base(target.package_id):
             safety_warnings.append(
                 f"Warning: '{target.package_id}' is a base/core Snap package. Removing it may break other installed snaps."
             )
@@ -176,3 +182,13 @@ class SnapAdapter(BaseAdapter):
     def verify_state(self, package_id: str) -> bool:
         res = run_cmd(["snap", "list", package_id])
         return res.returncode == 0
+
+    def get_changelog(self, package_id: str) -> str:
+        """Fetch Snap metadata/release notes via 'snap info <pkg>'."""
+        if not self.is_available():
+            return "Snap is not available on this system."
+        res = run_cmd(["snap", "info", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=25)
+        if getattr(res, "returncode", 1) == 0 and (res.stdout or "").strip():
+            return res.stdout.strip()
+        err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        return err or f"No info available for Snap '{package_id}'."

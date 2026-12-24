@@ -37,7 +37,10 @@ class RemovalPlanner:
             dependencies_to_remove=raw_plan.dependencies_to_remove,
             cleanup_items=verified_items,
             preserved_items=raw_plan.preserved_items,
-            estimated_freed_bytes=total_bytes,
+            estimated_freed_bytes=max(0, int(raw_plan.freed_package_bytes or 0)) + total_bytes,
+            freed_package_bytes=max(0, int(raw_plan.freed_package_bytes or 0)),
+            autoremove_orphans=raw_plan.autoremove_orphans,
+            permission_reset_id=raw_plan.permission_reset_id,
             is_safe=is_safe,
             safety_warnings=warnings,
         )

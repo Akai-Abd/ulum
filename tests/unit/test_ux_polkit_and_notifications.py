@@ -102,7 +102,7 @@ def test_gui_drawer_error_state_auto_close_completion_popup_and_auto_notify(temp
         # 3. Cancelled update shows calm toast, NOT an error dialog
         monkeypatch.setattr(win.orchestrator, "execute_updates", lambda **kw: [("apt", ExecutionResult(success=False, exit_code=130, error_summary="Operation cancelled by user."))])
         monkeypatch.setattr(win, "_sync_after_update", lambda r: r)
-        monkeypatch.setattr("ulum.gui.window.show_update_confirm_dialog", lambda _p, **kw: kw["on_confirm"]())
+        monkeypatch.setattr("ulum.gui.window.show_update_confirm_dialog", lambda _p, **kw: kw["on_confirm_options"](False) if "on_confirm_options" in kw else kw["on_confirm"]())
         repo.save_updates([UpdateRecord(ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "curl", "curl", "1"), "2")])
         win.reload_updates_data(run_home_diagnostics=False)
         win.on_update_all_clicked()

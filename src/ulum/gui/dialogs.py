@@ -38,6 +38,8 @@ def show_confirm_dialog(
     destructive: bool = False,
     suggested: bool = False,
     on_confirm: Optional[Callable[[], None]] = None,
+    checkbox_label: Optional[str] = None,
+    on_confirm_checked: Optional[Callable[[bool], None]] = None,
 ) -> Adw.AlertDialog:
     dlg = Adw.AlertDialog(heading=title, body=message)
     dlg.add_response("cancel", "Cancel")
@@ -49,13 +51,26 @@ def show_confirm_dialog(
     elif suggested:
         dlg.set_response_appearance("confirm", Adw.ResponseAppearance.SUGGESTED)
 
+    chk: Optional[Gtk.CheckButton] = None
+    if checkbox_label:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(6)
+        chk = Gtk.CheckButton(label=checkbox_label)
+        chk.set_active(False)
+        box.append(chk)
+        dlg.set_extra_child(box)
+    dlg._option_check = chk  # type: ignore[attr-defined]
+
     def _on_response(dialog: Adw.AlertDialog, result) -> None:
         try:
             choice = dialog.choose_finish(result)
         except Exception:
             return
-        if choice == "confirm" and on_confirm:
-            on_confirm()
+        if choice == "confirm":
+            if on_confirm_checked is not None:
+                on_confirm_checked(bool(chk.get_active()) if chk is not None else False)
+            elif on_confirm is not None:
+                on_confirm()
 
     dlg.choose(parent, None, _on_response)
     return dlg
@@ -64,12 +79,18 @@ def show_confirm_dialog(
 def show_removal_confirm_dialog(
     parent: Gtk.Window,
     plan: RemovalPlan,
-    on_confirm: Callable[[], None],
+    on_confirm: Optional[Callable[[], None]] = None,
+    on_confirm_plan: Optional[Callable[[RemovalPlan], None]] = None,
 ) -> Adw.AlertDialog:
-    """Presents an Adw.AlertDialog summarizing a RemovalPlan before execution."""
+    """Presents an Adw.AlertDialog summarizing a RemovalPlan with interactive cleanup selection."""
     mode_str = "Complete (Purge Config & Data)" if plan.complete else "Standard Uninstall"
-    body = f"Mode: {mode_str}"
-    dlg = Adw.AlertDialog(heading=f"Remove {plan.application.qualified_id}?", body=body)
+    body_lines = [f"Mode: {mode_str}"]
+    pkg_freed = int(getattr(plan, "freed_package_bytes", 0) or 0)
+    if pkg_freed > 0:
+        body_lines.append(f"Package disk space freed: ~{format_bytes(pkg_freed)}")
+    if getattr(plan, "permission_reset_id", None):
+        body_lines.append(f"Also resets Flatpak permissions for {plan.permission_reset_id}")
+    dlg = Adw.AlertDialog(heading=f"Remove {plan.application.qualified_id}?", body="\n".join(body_lines))
     dlg.add_response("cancel", "Cancel")
     dlg.add_response("remove", "Proceed with Removal")
     dlg.set_close_response("cancel")
@@ -89,6 +110,37 @@ def show_removal_confirm_dialog(
     cmd_group.add(cmd_row)
     extra.append(cmd_group)
 
+    if len(plan.packages_to_remove) > 1:
+        pkgs_group = Adw.PreferencesGroup(
+            title=f"Packages to Remove ({len(plan.packages_to_remove)})"
+        )
+        preview = ", ".join(plan.packages_to_remove[:12])
+        if len(plan.packages_to_remove) > 12:
+            preview += f" (+{len(plan.packages_to_remove) - 12} more)"
+        p_row = Adw.ActionRow(use_markup=False, title=preview)
+        p_row.add_css_class("monospace")
+        pkgs_group.add(p_row)
+        extra.append(pkgs_group)
+
+    chk_autoremove: Optional[Gtk.CheckButton] = None
+    if plan.dependencies_to_remove:
+        orphans_group = Adw.PreferencesGroup(
+            title=f"Orphaned Dependencies ({len(plan.dependencies_to_remove)})"
+        )
+        preview = ", ".join(plan.dependencies_to_remove[:12])
+        if len(plan.dependencies_to_remove) > 12:
+            preview += f" (+{len(plan.dependencies_to_remove) - 12} more)"
+        o_row = Adw.ActionRow(use_markup=False, title=preview)
+        orphans_group.add(o_row)
+        if plan.application.source.value == "apt":
+            chk_autoremove = Gtk.CheckButton(label="Also autoremove orphaned dependencies")
+            chk_autoremove.set_active(bool(getattr(plan, "autoremove_orphans", False)))
+            chk_autoremove.set_margin_top(4)
+            auto_row = Adw.ActionRow(use_markup=False, title="")
+            auto_row.set_child(chk_autoremove)
+            orphans_group.add(auto_row)
+        extra.append(orphans_group)
+
     if plan.safety_warnings:
         warn_group = Adw.PreferencesGroup(title="Safety Warnings")
         for warning in plan.safety_warnings:
@@ -97,9 +149,13 @@ def show_removal_confirm_dialog(
             warn_group.add(w_row)
         extra.append(warn_group)
 
+    item_checks: List[tuple[object, Gtk.CheckButton]] = []
     if plan.cleanup_items:
         total_label = format_bytes(plan.estimated_freed_bytes)
-        paths_group = Adw.PreferencesGroup(title=f"Residual Paths ({total_label})")
+        paths_group = Adw.PreferencesGroup(
+            title=f"Residual Paths to Remove (Total est. freed: {total_label})"
+        )
+        paths_group.set_description("Uncheck any folder you want to keep.")
         scroller = Gtk.ScrolledWindow()
         scroller.set_min_content_height(100)
         scroller.set_max_content_height(180)
@@ -107,18 +163,39 @@ def show_removal_confirm_dialog(
         listbox = Gtk.ListBox()
         listbox.set_selection_mode(Gtk.SelectionMode.NONE)
         listbox.add_css_class("boxed-list")
+
+        def _update_total_label(*_args) -> None:
+            selected_bytes = pkg_freed + sum(
+                int(getattr(it, "estimated_size_bytes", 0) or 0)
+                for it, chk in item_checks
+                if chk.get_active()
+            )
+            paths_group.set_title(
+                f"Residual Paths to Remove (Total est. freed: {format_bytes(selected_bytes)})"
+            )
+
         for item in plan.cleanup_items:
             row = Adw.ActionRow(
                 use_markup=False,
                 title=str(item.path),
-                subtitle=format_bytes(item.estimated_size_bytes),
+                subtitle=f"{item.candidate_type} · {format_bytes(item.estimated_size_bytes)}",
             )
+            chk = Gtk.CheckButton()
+            chk.set_active(True)
+            chk.set_valign(Gtk.Align.CENTER)
+            chk.connect("toggled", _update_total_label)
+            row.add_prefix(chk)
+            row.set_activatable_widget(chk)
             listbox.append(row)
+            item_checks.append((item, chk))
         scroller.set_child(listbox)
         paths_group.add(scroller)
         extra.append(paths_group)
 
     dlg.set_extra_child(extra)
+    # Expose controls cleanly for inspection/tests
+    dlg._cleanup_checks = item_checks  # type: ignore[attr-defined]
+    dlg._autoremove_check = chk_autoremove  # type: ignore[attr-defined]
 
     def _on_response(dialog: Adw.AlertDialog, result) -> None:
         try:
@@ -126,7 +203,27 @@ def show_removal_confirm_dialog(
         except Exception:
             return
         if choice == "remove":
-            on_confirm()
+            if on_confirm_plan is not None:
+                from dataclasses import replace
+                selected_items = []
+                for it, chk in item_checks:
+                    if chk.get_active():
+                        it.approved = True
+                        selected_items.append(it)
+                selected_bytes = pkg_freed + sum(
+                    int(getattr(it, "estimated_size_bytes", 0) or 0) for it in selected_items
+                )
+                updated_plan = replace(
+                    plan,
+                    cleanup_items=selected_items,
+                    estimated_freed_bytes=selected_bytes,
+                    autoremove_orphans=(
+                        bool(chk_autoremove.get_active()) if chk_autoremove is not None else False
+                    ),
+                )
+                on_confirm_plan(updated_plan)
+            elif on_confirm is not None:
+                on_confirm()
 
     dlg.choose(parent, None, _on_response)
     return dlg
@@ -175,6 +272,45 @@ def show_dependencies_dialog(
     return dlg
 
 
+def show_changelog_dialog(
+    parent: Gtk.Window,
+    qualified_id: str,
+    changelog_text: str,
+) -> Adw.Dialog:
+    """Shows package changelog or release notes in a scrollable monospace Adw.Dialog."""
+    dlg = Adw.Dialog(title=f"Changelog — {qualified_id}")
+    dlg.set_content_width(640)
+    dlg.set_content_height(480)
+
+    toolbar_view = Adw.ToolbarView()
+    toolbar_view.add_top_bar(Adw.HeaderBar())
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_vexpand(True)
+    scroller.set_hexpand(True)
+    scroller.set_margin_top(12)
+    scroller.set_margin_bottom(12)
+    scroller.set_margin_start(12)
+    scroller.set_margin_end(12)
+
+    tv = Gtk.TextView()
+    tv.set_editable(False)
+    tv.set_cursor_visible(False)
+    tv.set_monospace(True)
+    tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    tv.set_top_margin(8)
+    tv.set_bottom_margin(8)
+    tv.set_left_margin(8)
+    tv.set_right_margin(8)
+    tv.get_buffer().set_text(changelog_text or "No changelog available.")
+    scroller.set_child(tv)
+
+    toolbar_view.set_content(scroller)
+    dlg.set_child(toolbar_view)
+    dlg.present(parent)
+    return dlg
+
+
 def show_update_confirm_dialog(
     parent: Gtk.Window,
     heading: str,
@@ -184,8 +320,10 @@ def show_update_confirm_dialog(
     includes_kernel: bool = False,
     sample_packages: Optional[List[str]] = None,
     on_confirm: Optional[Callable[[], None]] = None,
+    snapshot_tool: Optional[str] = None,
+    on_confirm_options: Optional[Callable[[bool], None]] = None,
 ) -> Adw.AlertDialog:
-    """Pre-flight confirmation dialog summarizing update count, bandwidth, and reboot risk."""
+    """Pre-flight confirmation dialog summarizing update count, bandwidth, snapshot option, and reboot risk."""
     lines = [f"Ready to install {target_count} update(s)."]
     if download_size_bytes > 0:
         lines.append(f"Estimated download size: {format_bytes(download_size_bytes)}")
@@ -199,6 +337,11 @@ def show_update_confirm_dialog(
             preview += f" (+{len(sample_packages) - 6} more)"
         lines.append(f"Packages: {preview}")
 
+    checkbox_label = (
+        f"Create {snapshot_tool.capitalize()} snapshot before updating"
+        if snapshot_tool in ("timeshift", "snapper")
+        else None
+    )
     return show_confirm_dialog(
         parent,
         title=heading,
@@ -206,4 +349,6 @@ def show_update_confirm_dialog(
         confirm_label="Install Updates",
         suggested=True,
         on_confirm=on_confirm,
+        checkbox_label=checkbox_label,
+        on_confirm_checked=on_confirm_options,
     )

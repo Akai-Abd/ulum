@@ -546,7 +546,7 @@ class SystemDoctor:
                     break
                 except OSError:
                     pass
-            if is_stale and (is_root() or command_exists("sudo")):
+            if is_stale and (is_root() or command_exists("sudo") or command_exists("pkexec")):
                 try:
                     run_cmd(["rm", "-f", str(lock)], require_root=True)
                     removed_locks.append(str(lock))

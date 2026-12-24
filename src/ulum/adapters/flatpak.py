@@ -16,6 +16,18 @@ from ulum.core.models import (
 from ulum.utils.fs import parse_byte_size
 from ulum.utils.process import command_exists, is_root, run_cmd, run_cmd_stream
 
+
+def is_flatpak_runtime(target: ApplicationRecord) -> bool:
+    """Return True if a Flatpak ApplicationRecord represents a runtime or extension."""
+    app_base_id = target.package_id.split("//")[0]
+    return (
+        (target.install_location is not None and "/runtime/" in target.install_location)
+        or app_base_id.endswith((".Platform", ".Locale", ".Debug", ".Sources"))
+        or ".Platform." in app_base_id
+        or app_base_id.startswith("org.gtk.Gtk3theme.")
+    )
+
+
 class FlatpakAdapter(BaseAdapter):
     def __init__(self):
         self._last_download_size: Optional[int] = None
@@ -267,6 +279,30 @@ class FlatpakAdapter(BaseAdapter):
             error_summary=err_summary,
         )
 
+    def _find_runtime_dependents(self, runtime_base_id: str) -> List[str]:
+        """Return installed Flatpak app IDs that reference the given runtime ID."""
+        try:
+            res = run_cmd(
+                ["flatpak", "list", "--app", "--columns=application,runtime"],
+                env=self._flatpak_env(),
+                timeout=15,
+            )
+            if getattr(res, "returncode", 1) != 0 or not isinstance(getattr(res, "stdout", None), str):
+                return []
+            dependents: List[str] = []
+            for line in res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 2:
+                    continue
+                app_id = parts[0].strip()
+                rt_ref = parts[1].strip()
+                if rt_ref and (rt_ref.split("/", 1)[0] == runtime_base_id or runtime_base_id in rt_ref):
+                    if app_id and app_id not in dependents:
+                        dependents.append(app_id)
+            return dependents
+        except Exception:
+            return []
+
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
         installed = self.list_installed()
         scope_installed = [a for a in installed if a.source_scope == target.source_scope]
@@ -280,26 +316,37 @@ class FlatpakAdapter(BaseAdapter):
         cleanup_items: List[CleanupCandidate] = []
         preserved_items = ["Unused runtimes (run 'flatpak uninstall --unused' separately)"]
         safety_warnings: List[str] = []
+        permission_reset_id: Optional[str] = None
         app_base_id = target.package_id.split("//")[0]
-        is_runtime = (
-            (target.install_location is not None and "/runtime/" in target.install_location)
-            or app_base_id.endswith((".Platform", ".Locale", ".Debug", ".Sources"))
-            or ".Platform." in app_base_id
-            or app_base_id.startswith("org.gtk.Gtk3theme.")
-        )
+        is_runtime = is_flatpak_runtime(target)
         if is_runtime:
-            safety_warnings.append(
-                f"Warning: '{ref}' is a Flatpak runtime/extension. Removing it may affect apps that depend on it."
-            )
+            dependents = self._find_runtime_dependents(app_base_id)
+            if dependents:
+                sample = ", ".join(dependents[:5])
+                more = f" (+{len(dependents) - 5} more)" if len(dependents) > 5 else ""
+                safety_warnings.append(
+                    f"Warning: '{ref}' is a Flatpak runtime/extension currently used by: {sample}{more}."
+                )
+            else:
+                safety_warnings.append(
+                    f"Warning: '{ref}' is a Flatpak runtime/extension. Removing it may affect apps that depend on it."
+                )
         if complete:
             app_base_id = target.package_id.split("//")[0]
+            def _norm_ref(pid: str) -> str:
+                return pid if "//" in pid else f"{pid}//stable"
+
+            target_norm = _norm_ref(target.package_id)
+            matching_base = [a for a in installed if a.package_id.split("//")[0] == app_base_id]
+            has_other_install = bool(matching_base) and any(
+                not (a.source_scope == target.source_scope and _norm_ref(a.package_id) == target_norm)
+                for a in matching_base
+            )
+            if not is_runtime and matching_base and not has_other_install:
+                permission_reset_id = app_base_id
+
             var_app_dir = get_user_home() / ".var" / "app" / app_base_id
             if var_app_dir.exists():
-                def _norm_ref(pid: str) -> str:
-                    return pid if "//" in pid else f"{pid}//stable"
-
-                target_norm = _norm_ref(target.package_id)
-                matching_base = [a for a in installed if a.package_id.split("//")[0] == app_base_id]
                 if not matching_base:
                     preserved_items.append(
                         f"{var_app_dir} (could not verify whether another branch or scope of '{app_base_id}' is installed)"
@@ -307,27 +354,22 @@ class FlatpakAdapter(BaseAdapter):
                     safety_warnings.append(
                         f"Preserved Flatpak data directory '{var_app_dir}' because ULUM could not verify installed branches/scopes for '{app_base_id}'."
                     )
-                else:
-                    has_other_install = any(
-                        not (a.source_scope == target.source_scope and _norm_ref(a.package_id) == target_norm)
-                        for a in matching_base
+                elif has_other_install:
+                    preserved_items.append(
+                        f"{var_app_dir} (shared with another installed branch or scope of '{app_base_id}')"
                     )
-                    if has_other_install:
-                        preserved_items.append(
-                            f"{var_app_dir} (shared with another installed branch or scope of '{app_base_id}')"
+                    safety_warnings.append(
+                        f"Preserved shared Flatpak data directory '{var_app_dir}' because another branch or scope of '{app_base_id}' is still installed."
+                    )
+                else:
+                    cleanup_items.append(
+                        CleanupCandidate(
+                            path=var_app_dir,
+                            candidate_type="data",
+                            evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
+                            confidence=ConfidenceLevel.VERIFIED,
                         )
-                        safety_warnings.append(
-                            f"Preserved shared Flatpak data directory '{var_app_dir}' because another branch or scope of '{app_base_id}' is still installed."
-                        )
-                    else:
-                        cleanup_items.append(
-                            CleanupCandidate(
-                                path=var_app_dir,
-                                candidate_type="data",
-                                evidence=f"Flatpak sandbox data directory matches application ID '{app_base_id}'",
-                                confidence=ConfidenceLevel.VERIFIED,
-                            )
-                        )
+                    )
 
         return RemovalPlan(
             application=target,
@@ -337,6 +379,7 @@ class FlatpakAdapter(BaseAdapter):
             dependencies_to_remove=[],
             cleanup_items=cleanup_items,
             preserved_items=preserved_items,
+            permission_reset_id=permission_reset_id,
             is_safe=True,
             safety_warnings=safety_warnings,
         )
@@ -346,17 +389,37 @@ class FlatpakAdapter(BaseAdapter):
             res = self._run_user_flatpak(plan.native_command)
         else:
             res = run_cmd(plan.native_command, require_root=True, env=self._flatpak_env())
+
+        stdout = res.stdout or ""
+        stderr = res.stderr or ""
+        removed_items = list(plan.packages_to_remove) if res.returncode == 0 else []
+
+        # Reset desktop-user Flatpak permission-store entries during Complete Uninstall
+        perm_id = getattr(plan, "permission_reset_id", None)
+        if res.returncode == 0 and plan.complete and perm_id:
+            try:
+                perm_res = self._run_user_flatpak(["flatpak", "permission-reset", perm_id])
+                if getattr(perm_res, "returncode", 1) == 0:
+                    note = f"Reset Flatpak permissions for {perm_id}"
+                    stdout = f"{stdout}\n{note}".strip()
+                    removed_items.append(f"flatpak-permissions:{perm_id}")
+                else:
+                    perm_err = (getattr(perm_res, "stderr", "") or getattr(perm_res, "stdout", "") or "").strip()
+                    stderr = f"{stderr}\nWarning: flatpak permission-reset {perm_id} failed: {perm_err}".strip()
+            except Exception as e:
+                stderr = f"{stderr}\nWarning: flatpak permission-reset {perm_id} error: {e}".strip()
+
         err_summary = (
-            (res.stderr or "").strip() or (res.stdout or "").strip() or f"flatpak uninstall failed (exit {res.returncode})"
+            stderr.strip() or stdout.strip() or f"flatpak uninstall failed (exit {res.returncode})"
             if res.returncode != 0
             else None
         )
         return ExecutionResult(
             success=(res.returncode == 0),
             exit_code=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
-            removed_items=(plan.packages_to_remove if res.returncode == 0 else []),
+            stdout=stdout,
+            stderr=stderr,
+            removed_items=removed_items,
             error_summary=err_summary,
         )
 
@@ -412,3 +475,30 @@ class FlatpakAdapter(BaseAdapter):
                 total_bytes += parse_byte_size(line.strip())
         self._last_download_size = total_bytes
         return total_bytes
+
+    def get_changelog(self, package_id: str, scope: Optional[str] = None) -> str:
+        """Fetch Flatpak commit log/release notes via 'flatpak remote-info --log'."""
+        if not self.is_available():
+            return "Flatpak is not available on this system."
+        installed = self.list_installed()
+        ref = self._disambiguate_ref(package_id, installed)
+        matching = [a for a in installed if a.package_id in (package_id, ref)]
+        is_user = (
+            (scope or "").lower() == ScopeType.USER.value
+            or (bool(matching) and all(a.source_scope == ScopeType.USER for a in matching))
+        )
+        scope_flag = "--user" if is_user else "--system"
+
+        # Detect origin remote first (defaults to flathub if unavailable)
+        origin = "flathub"
+        origin_cmd = ["flatpak", "info", scope_flag, "--show-origin", ref]
+        origin_res = self._run_user_flatpak(origin_cmd) if is_user else run_cmd(origin_cmd, env=self._flatpak_env())
+        if getattr(origin_res, "returncode", 1) == 0 and (getattr(origin_res, "stdout", "") or "").strip():
+            origin = origin_res.stdout.strip().splitlines()[0].strip()
+
+        cmd = ["flatpak", "remote-info", scope_flag, "--log", origin, ref]
+        res = self._run_user_flatpak(cmd, timeout=25) if is_user else run_cmd(cmd, env=self._flatpak_env(), timeout=25)
+        if getattr(res, "returncode", 1) == 0 and (res.stdout or "").strip():
+            return res.stdout.strip()
+        err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        return err or f"No changelog/log available for Flatpak '{ref}'."

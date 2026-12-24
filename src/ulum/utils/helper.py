@@ -14,6 +14,7 @@ from typing import List, Optional, Sequence, Tuple
 _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]+[\w.+-]*$")
 _PKG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_/~-]*$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
+_SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
 _DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 _ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
 _ALLOWED_LOCK_FILES = frozenset({
@@ -199,6 +200,18 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
                 return None, {}, f"Refusing non-kernel package in kernel-purge: {pkg!r}"
         return ["apt-get", "purge", "-y"] + rest, dict(_ENV_SAFE), ""
 
+    if action == "snapshot-create":
+        if len(rest) != 2:
+            return None, {}, "snapshot-create expects <timeshift|snapper> <comment>."
+        tool, comment = rest[0], rest[1]
+        if not _SNAPSHOT_COMMENT_RE.match(comment) or comment.startswith("-"):
+            return None, {}, f"Invalid snapshot comment: {comment!r}"
+        if tool == "timeshift":
+            return ["timeshift", "--create", "--comments", comment, "--tags", "O"], {"LC_ALL": "C.UTF-8"}, ""
+        if tool == "snapper":
+            return ["snapper", "create", "--description", comment], {"LC_ALL": "C.UTF-8"}, ""
+        return None, {}, f"Unsupported snapshot tool: {tool!r}"
+
     if action == "deb-install":
         allow_downgrades = False
         if rest and rest[0] == "--allow-downgrades":
@@ -291,6 +304,14 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 return ["snap-remove", "--purge", rest[1]]
             if len(rest) == 1 and not rest[0].startswith("-"):
                 return ["snap-remove", rest[0]]
+
+    if prog == "timeshift" and len(args) == 5 and args[0] == "--create" and args[1] == "--comments" and args[3] == "--tags" and args[4] == "O":
+        if _SNAPSHOT_COMMENT_RE.match(args[2]) and not args[2].startswith("-"):
+            return ["snapshot-create", "timeshift", args[2]]
+
+    if prog == "snapper" and len(args) == 3 and args[0] == "create" and args[1] == "--description":
+        if _SNAPSHOT_COMMENT_RE.match(args[2]) and not args[2].startswith("-"):
+            return ["snapshot-create", "snapper", args[2]]
 
     if prog == "flatpak" and "--system" in args:
         if args[:1] == ["uninstall"] and "--unused" in args:

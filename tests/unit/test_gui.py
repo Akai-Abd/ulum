@@ -80,6 +80,16 @@ def test_gui_window_initialization():
         assert hasattr(win, "lbl_upgrade_btn")
         assert hasattr(win, "reboot_banner")
         assert hasattr(win, "btn_hold_selected")
+        assert hasattr(win, "btn_changelog")
+        assert hasattr(win, "kind_dropdown")
+        assert hasattr(win, "chk_upd_select_all")
+        assert hasattr(win, "chk_leftover_select_all")
+        assert hasattr(win, "lbl_home_freshness")
+        assert hasattr(win, "btn_home_update")
+        assert hasattr(win, "upd_stack")
+        assert hasattr(win, "inst_stack")
+        assert hasattr(win, "leftover_stack")
+        assert hasattr(win, "channel_row")
         assert hasattr(win, "holds_group")
         assert win.btn_upgrade_self.get_sensitive() is False
         assert hasattr(win, "op_revealer")
@@ -193,5 +203,225 @@ def test_gui_all_views_and_drawer_fit_without_horizontal_overflow():
         win.drawer.start("Complete Removal: flatpak:org.nickvision.tubeconverter//master " + ("x" * 40))
         drawer_min_w = win.drawer.revealer.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
         assert drawer_min_w <= 560, f"OperationDrawer min width {drawer_min_w}px exceeds 560px budget"
+    finally:
+        win.destroy()
+
+
+def test_selective_cleanup_dialog_checkboxes_and_autoremove_filter_plan(monkeypatch):
+    from pathlib import Path
+    from ulum.core.models import (
+        ApplicationRecord,
+        CleanupCandidate,
+        ConfidenceLevel,
+        RemovalPlan,
+        ScopeType,
+        SourceType,
+    )
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+        from ulum.gui.dialogs import show_removal_confirm_dialog
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        app = ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "obs-studio", "OBS Studio", "30.0")
+        cfg_cand = CleanupCandidate(
+            path=Path("/home/user/.config/obs-studio"),
+            candidate_type="config",
+            evidence="match",
+            confidence=ConfidenceLevel.VERIFIED,
+            estimated_size_bytes=1 * 1024 * 1024,
+        )
+        cache_cand = CleanupCandidate(
+            path=Path("/home/user/.cache/obs-studio"),
+            candidate_type="cache",
+            evidence="match",
+            confidence=ConfidenceLevel.VERIFIED,
+            estimated_size_bytes=5 * 1024 * 1024,
+        )
+        plan = RemovalPlan(
+            application=app,
+            complete=True,
+            native_command=["apt-get", "purge", "-y", "obs-studio"],
+            packages_to_remove=["obs-studio"],
+            dependencies_to_remove=["libunused0"],
+            cleanup_items=[cfg_cand, cache_cand],
+            preserved_items=[],
+            freed_package_bytes=10 * 1024 * 1024,
+            estimated_freed_bytes=16 * 1024 * 1024,
+        )
+
+        captured_cb = {}
+
+        def _fake_choose(self_dlg, _parent, _cancellable, cb):
+            captured_cb["cb"] = cb
+
+        monkeypatch.setattr(Adw.AlertDialog, "choose", _fake_choose)
+        monkeypatch.setattr(Adw.AlertDialog, "choose_finish", lambda _self, _res: "remove")
+
+        confirmed = []
+        dlg = show_removal_confirm_dialog(win, plan, on_confirm_plan=lambda p: confirmed.append(p))
+
+        assert len(dlg._cleanup_checks) == 2
+        assert dlg._autoremove_check is not None
+        assert dlg._autoremove_check.get_active() is False
+
+        # Uncheck ~/.config/obs-studio, keep ~/.cache/obs-studio, opt into orphan autoremove
+        cfg_chk = dlg._cleanup_checks[0][1]
+        cache_chk = dlg._cleanup_checks[1][1]
+        assert cfg_chk.get_active() is True
+        assert cache_chk.get_active() is True
+        cfg_chk.set_active(False)
+        dlg._autoremove_check.set_active(True)
+
+        # Verify live freed-size total in the group title updated to 15.0 MB (10 MB pkg + 5 MB cache)
+        paths_group = cfg_chk.get_ancestor(Adw.PreferencesGroup)
+        assert paths_group is not None
+        assert "15.0 MB" in paths_group.get_title()
+
+        # Simulate clicking "Proceed with Removal"
+        captured_cb["cb"](dlg, None)
+        assert len(confirmed) == 1
+        final_plan = confirmed[0]
+        assert [c.path for c in final_plan.cleanup_items] == [cache_cand.path]
+        assert final_plan.cleanup_items[0].approved is True
+        assert final_plan.estimated_freed_bytes == 15 * 1024 * 1024
+        assert final_plan.autoremove_orphans is True
+    finally:
+        win.destroy()
+
+
+def test_gui_multiselect_bulk_updates_leftovers_and_per_row_status(temp_db, monkeypatch):
+    from ulum.core.models import (
+        ApplicationRecord,
+        CleanupCandidate,
+        ConfidenceLevel,
+        ExecutionResult,
+        ScopeType,
+        SourceType,
+        UpdateRecord,
+    )
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import GLib, Gtk
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        repo, _ = temp_db
+        win.repo = repo
+        win.orchestrator.repo = repo
+
+        # 1. Multi-select updates + Select all + per-row status transitions
+        repo.save_updates([
+            UpdateRecord(ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, f"pkg-{i}", f"pkg-{i}", "1.0"), "2.0")
+            for i in range(3)
+        ])
+        win.reload_updates_data(run_home_diagnostics=False)
+        assert win.upd_store.get_n_items() == 3
+
+        # Select all toggle checks and unchecks all visible rows
+        win.chk_upd_select_all.set_active(True)
+        assert all(win.upd_store.get_item(i).selected for i in range(3))
+        win.chk_upd_select_all.set_active(False)
+        assert not any(win.upd_store.get_item(i).selected for i in range(3))
+
+        # Check only pkg-0 and pkg-2
+        win.upd_store.get_item(0).selected = True
+        win.upd_store.get_item(2).selected = True
+        win._update_selected_count_label()
+        lbl_box = win.btn_update_selected.get_child()
+        assert isinstance(lbl_box, Gtk.Box)
+        assert lbl_box.get_last_child().get_text() == "Update Selected (2)"
+
+        seen_targets = []
+        seen_statuses = []
+
+        def _fake_exec(targets=None, **_kw):
+            seen_targets.extend(targets or [])
+            return [
+                (
+                    "apt",
+                    ExecutionResult(
+                        success=(t != "apt:pkg-2"),
+                        exit_code=(0 if t != "apt:pkg-2" else 1),
+                        error_summary=("boom" if t == "apt:pkg-2" else None),
+                    ),
+                )
+                for t in (targets or [])
+            ]
+
+        monkeypatch.setattr(win.orchestrator, "execute_updates", _fake_exec)
+        monkeypatch.setattr(win, "_sync_after_update", lambda r: r)
+        monkeypatch.setattr(GLib, "idle_add", lambda fn, *a: seen_statuses.append((a[0], a[1])) or fn(*a))
+        monkeypatch.setattr(win, "_snapshot_preflight_tool", lambda: None)
+        monkeypatch.setattr(
+            "ulum.gui.window.show_update_confirm_dialog",
+            lambda _p, **kw: kw["on_confirm_options"](False),
+        )
+        monkeypatch.setattr(
+            win,
+            "run_operation_stream",
+            lambda _title, task, _done: task(lambda _l: None, type("E", (), {"is_set": lambda _s: False})()),
+        )
+
+        win.on_update_selected_clicked()
+        assert seen_targets == ["apt:pkg-0", "apt:pkg-2"]
+        assert (["apt:pkg-0"], "Updating...") in seen_statuses
+        assert (["apt:pkg-0"], "Done") in seen_statuses
+        assert (["apt:pkg-2"], "Updating...") in seen_statuses
+        assert (["apt:pkg-2"], "Failed") in seen_statuses
+        assert win.upd_store.get_item(0).status_label == "Done"
+        assert win.upd_store.get_item(1).status_label == "Pending"
+        assert win.upd_store.get_item(2).status_label == "Failed"
+
+        # 2. Multi-select leftovers deletion targets only checked rows
+        repo.save_cleanup_candidates(
+            [
+                CleanupCandidate(path=f"/tmp/ulum-leftover-{i}", candidate_type="cache", evidence="test", confidence=ConfidenceLevel.VERIFIED, estimated_size_bytes=1024 * (i + 1))
+                for i in range(3)
+            ],
+            source="system",
+            package_id="<residual>",
+        )
+        win.reload_leftovers_from_db()
+        assert win.leftover_store.get_n_items() == 3
+        win.leftover_store.get_item(0).selected = True
+        win.leftover_store.get_item(2).selected = True
+
+        removed_targets = []
+        monkeypatch.setattr(
+            "ulum.gui.window.remove_cleanup_candidates",
+            lambda targets, _repo: removed_targets.extend(t["path"] for t in targets) or ([t["path"] for t in targets], []),
+        )
+        monkeypatch.setattr(
+            "ulum.gui.window.show_confirm_dialog",
+            lambda _p, **kw: kw["on_confirm"](),
+        )
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr(win, "toast", lambda _m: None)
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: None)
+
+        win.on_clean_selected_leftover_clicked()
+        assert sorted(removed_targets) == ["/tmp/ulum-leftover-0", "/tmp/ulum-leftover-2"]
     finally:
         win.destroy()

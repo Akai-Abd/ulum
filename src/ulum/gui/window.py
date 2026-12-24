@@ -37,6 +37,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from ulum import __version__
 from ulum.adapters.appimage import AppImageAdapter
+from ulum.adapters.flatpak import is_flatpak_runtime
+from ulum.adapters.snap import is_snap_base
 from ulum.cli.display import format_bytes
 from ulum.core.config import load_config, save_config
 from ulum.core.models import is_security_only
@@ -48,6 +50,7 @@ from ulum.db.repository import Repository
 from ulum.doctor.health import DoctorReport, SystemDoctor
 from ulum.doctor.repos import AptRepoDoctor
 from ulum.gui.dialogs import (
+    show_changelog_dialog,
     show_confirm_dialog,
     show_dependencies_dialog,
     show_error_dialog,
@@ -88,6 +91,7 @@ VIEW_TITLES: Dict[str, tuple[str, str]] = {
 
 URGENCY_OPTIONS = ["All Urgencies", "Security", "Critical", "Feature", "Unknown"]
 SOURCE_OPTIONS = ["All Sources", "apt", "flatpak", "snap", "appimage"]
+KIND_OPTIONS = ["All Types", "Apps Only", "Runtimes & Bases"]
 ADAPTER_DESCRIPTIONS = {
     "apt": "System Debian packages and security repositories",
     "flatpak": "Sandboxed applications and shared runtimes (system and user)",
@@ -98,8 +102,35 @@ ADAPTER_DESCRIPTIONS = {
 __all__ = ["MainWindow", "UlumApplication", "calculate_health_score", "run_gui"]
 
 
+def format_relative_time(iso_ts: Optional[str]) -> str:
+    """Format an ISO-8601 UTC timestamp as a concise human-readable relative label."""
+    if not iso_ts:
+        return "Never"
+    import datetime
+    try:
+        raw = str(iso_ts).strip().replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        delta_s = int((now - dt).total_seconds())
+        if delta_s < 0:
+            return "just now"
+        if delta_s < 60:
+            return "just now"
+        if delta_s < 3600:
+            return f"{delta_s // 60}m ago"
+        if delta_s < 86400:
+            return f"{delta_s // 3600}h ago"
+        if delta_s < 7 * 86400:
+            return f"{delta_s // 86400}d ago"
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(iso_ts)[:19]
+
+
 def _init_styles() -> None:
-    """Applies minimal Libadwaita-harmonized styling for pills, badges, and drawer padding."""
+    """Applies minimal Libadwaita-harmonized, light/dark-safe styling."""
     css = """
     .op-drawer-card {
         padding: 12px;
@@ -110,16 +141,16 @@ def _init_styles() -> None:
         font-weight: 600;
     }
     .pill-danger {
-        background-color: alpha(#e01b24, 0.16);
-        color: #ff7b63;
+        background-color: alpha(@error_color, 0.16);
+        color: @error_color;
     }
     .pill-warning {
-        background-color: alpha(#e5a50a, 0.18);
-        color: #e5a50a;
+        background-color: alpha(@warning_color, 0.20);
+        color: @warning_color;
     }
     .pill-info {
-        background-color: alpha(#3584e4, 0.16);
-        color: #62a0ea;
+        background-color: alpha(@accent_color, 0.16);
+        color: @accent_color;
     }
     .pill-neutral {
         background-color: alpha(@window_fg_color, 0.10);
@@ -146,11 +177,20 @@ def _init_styles() -> None:
         font-weight: 700;
         color: #ffffff;
     }
-    .status-healthy { background-color: #26a269; }
-    .status-degraded { background-color: #e5a50a; color: #1f1f1f; }
-    .status-critical { background-color: #c01c28; }
+    .status-healthy { background-color: @success_bg_color; color: @success_fg_color; }
+    .status-degraded { background-color: @warning_bg_color; color: @warning_fg_color; }
+    .status-critical { background-color: @error_bg_color; color: @error_fg_color; }
+    .cell-danger { color: @error_color; font-weight: 600; }
+    .cell-warning { color: @warning_color; font-weight: 600; }
+    .cell-accent { color: @accent_color; font-weight: 600; }
+    .cell-success { color: @success_color; font-weight: 600; }
     .bento-card {
         padding: 16px;
+    }
+    .deduction-chip {
+        border-radius: 8px;
+        padding: 3px 10px;
+        font-size: 12px;
     }
     .action-flowbox > flowboxchild {
         padding: 0;
@@ -256,6 +296,189 @@ def _make_text_column(
     col = Gtk.ColumnViewColumn.new(title, factory)
     col.set_resizable(True)
     col.set_expand(expand)
+    return col
+
+
+def _make_check_column(on_toggled: Optional[Callable[[], None]] = None) -> Gtk.ColumnViewColumn:
+    """Create a multi-select checkbox column bound to item.selected."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        chk = Gtk.CheckButton()
+        chk.set_halign(Gtk.Align.CENTER)
+        chk.set_valign(Gtk.Align.CENTER)
+        chk.set_margin_start(4)
+        chk.set_margin_end(4)
+        chk._item_ref = None  # type: ignore[attr-defined]
+        chk._prop_handler = None  # type: ignore[attr-defined]
+
+        def _toggled(btn: Gtk.CheckButton) -> None:
+            it = getattr(btn, "_item_ref", None)
+            if it is not None and bool(it.selected) != bool(btn.get_active()):
+                it.selected = bool(btn.get_active())
+                if on_toggled is not None:
+                    on_toggled()
+
+        chk.connect("toggled", _toggled)
+        list_item.set_child(chk)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        chk = list_item.get_child()
+        if chk is None or item is None:
+            return
+        old_item = getattr(chk, "_item_ref", None)
+        old_hid = getattr(chk, "_prop_handler", None)
+        if old_item is not None and old_hid is not None:
+            try:
+                old_item.disconnect(old_hid)
+            except Exception:
+                pass
+        chk._item_ref = None  # type: ignore[attr-defined]
+        chk.set_active(bool(item.selected))
+        chk._item_ref = item  # type: ignore[attr-defined]
+
+        def _on_prop(obj, _pspec) -> None:
+            if chk.get_active() != bool(obj.selected):
+                chk.set_active(bool(obj.selected))
+
+        chk._prop_handler = item.connect("notify::selected", _on_prop)  # type: ignore[attr-defined]
+
+    def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
+        chk = list_item.get_child()
+        if chk is None:
+            return
+        old_item = getattr(chk, "_item_ref", None)
+        old_hid = getattr(chk, "_prop_handler", None)
+        if old_item is not None and old_hid is not None:
+            try:
+                old_item.disconnect(old_hid)
+            except Exception:
+                pass
+        chk._item_ref = None  # type: ignore[attr-defined]
+        chk._prop_handler = None  # type: ignore[attr-defined]
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    factory.connect("unbind", on_unbind)
+    col = Gtk.ColumnViewColumn.new("", factory)
+    col.set_resizable(False)
+    col.set_fixed_width(40)
+    return col
+
+
+def _make_urgency_column(title: str = "Urgency") -> Gtk.ColumnViewColumn:
+    """Create a color-coded urgency column for UpdateItem rows."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label()
+        lbl.set_xalign(0)
+        lbl.set_margin_start(6)
+        lbl.set_margin_end(6)
+        lbl.set_margin_top(6)
+        lbl.set_margin_bottom(6)
+        list_item.set_child(lbl)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        lbl = list_item.get_child()
+        if item is None or lbl is None:
+            return
+        urg = str(getattr(item, "urgency", "Unknown"))
+        lbl.set_text(urg)
+        for cls in ("cell-danger", "cell-warning", "cell-accent", "dim-label"):
+            lbl.remove_css_class(cls)
+        low = urg.strip().lower()
+        if low == "security":
+            lbl.add_css_class("cell-danger")
+        elif low == "critical":
+            lbl.add_css_class("cell-warning")
+        elif low == "feature":
+            lbl.add_css_class("cell-accent")
+        else:
+            lbl.add_css_class("dim-label")
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    return col
+
+
+def _apply_status_style(lbl: Gtk.Label, text: str) -> None:
+    for cls in ("cell-danger", "cell-success", "cell-accent", "dim-label"):
+        lbl.remove_css_class(cls)
+    low = text.strip().lower()
+    if low == "done":
+        lbl.add_css_class("cell-success")
+    elif low == "failed":
+        lbl.add_css_class("cell-danger")
+    elif "updating" in low:
+        lbl.add_css_class("cell-accent")
+    else:
+        lbl.add_css_class("dim-label")
+
+
+def _make_status_column(title: str = "Status") -> Gtk.ColumnViewColumn:
+    """Create a live-updating, color-coded status column bound to UpdateItem.status_label."""
+    factory = Gtk.SignalListItemFactory()
+
+    def on_setup(_factory, list_item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label()
+        lbl.set_xalign(0)
+        lbl.set_margin_start(6)
+        lbl.set_margin_end(6)
+        lbl.set_margin_top(6)
+        lbl.set_margin_bottom(6)
+        lbl._item_ref = None  # type: ignore[attr-defined]
+        lbl._prop_handler = None  # type: ignore[attr-defined]
+        list_item.set_child(lbl)
+
+    def on_bind(_factory, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        lbl = list_item.get_child()
+        if lbl is None or item is None:
+            return
+        old_item = getattr(lbl, "_item_ref", None)
+        old_hid = getattr(lbl, "_prop_handler", None)
+        if old_item is not None and old_hid is not None:
+            try:
+                old_item.disconnect(old_hid)
+            except Exception:
+                pass
+        val = str(item.status_label)
+        lbl.set_text(val)
+        _apply_status_style(lbl, val)
+        lbl._item_ref = item  # type: ignore[attr-defined]
+
+        def _on_status(obj, _p) -> None:
+            cur = str(obj.status_label)
+            lbl.set_text(cur)
+            _apply_status_style(lbl, cur)
+
+        lbl._prop_handler = item.connect("notify::status-label", _on_status)  # type: ignore[attr-defined]
+
+    def on_unbind(_factory, list_item: Gtk.ListItem) -> None:
+        lbl = list_item.get_child()
+        if lbl is None:
+            return
+        old_item = getattr(lbl, "_item_ref", None)
+        old_hid = getattr(lbl, "_prop_handler", None)
+        if old_item is not None and old_hid is not None:
+            try:
+                old_item.disconnect(old_hid)
+            except Exception:
+                pass
+        lbl._item_ref = None  # type: ignore[attr-defined]
+        lbl._prop_handler = None  # type: ignore[attr-defined]
+
+    factory.connect("setup", on_setup)
+    factory.connect("bind", on_bind)
+    factory.connect("unbind", on_unbind)
+    col = Gtk.ColumnViewColumn.new(title, factory)
+    col.set_resizable(True)
+    col.set_fixed_width(105)
     return col
 
 
@@ -726,11 +949,30 @@ class MainWindow(Adw.ApplicationWindow):
         hero_card.add_css_class("card")
         hero_card.add_css_class("bento-card")
 
+        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hero_meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hero_meta.set_hexpand(True)
+
         eyebrow = Gtk.Label(label="SYSTEM HEALTH SCORE")
         eyebrow.add_css_class("caption")
         eyebrow.add_css_class("dim-label")
         eyebrow.set_xalign(0)
-        hero_card.append(eyebrow)
+        hero_meta.append(eyebrow)
+
+        self.lbl_home_freshness = Gtk.Label(label="Last check: Not yet")
+        self.lbl_home_freshness.add_css_class("caption")
+        self.lbl_home_freshness.add_css_class("dim-label")
+        self.lbl_home_freshness.set_xalign(0)
+        self.lbl_home_freshness.set_ellipsize(Pango.EllipsizeMode.END)
+        hero_meta.append(self.lbl_home_freshness)
+        hero_top.append(hero_meta)
+
+        self.lbl_snapshot_badge = Gtk.Label(label="")
+        self.lbl_snapshot_badge.add_css_class("sidebar-badge")
+        self.lbl_snapshot_badge.set_valign(Gtk.Align.CENTER)
+        self.lbl_snapshot_badge.set_visible(False)
+        hero_top.append(self.lbl_snapshot_badge)
+        hero_card.append(hero_top)
 
         score_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.lbl_health_score = Gtk.Label(label="100")
@@ -748,7 +990,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_health_badge.add_css_class("status-healthy")
         self.lbl_health_badge.set_valign(Gtk.Align.CENTER)
         score_row.append(self.lbl_health_badge)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        score_row.append(spacer)
+
         hero_card.append(score_row)
+
+        hero_actions = _make_action_bar()
+        self.btn_home_check = _make_button("Check Updates", "view-refresh-symbolic")
+        self.btn_home_check.connect("clicked", lambda _b: self.on_check_updates_clicked())
+        hero_actions.append(self.btn_home_check)
+
+        self.btn_home_update = _make_button(
+            "Update All", "software-update-available-symbolic", suggested=True
+        )
+        self.btn_home_update.connect("clicked", lambda _b: self.on_update_all_clicked())
+        hero_actions.append(self.btn_home_update)
+        hero_card.append(hero_actions)
 
         self.level_health = Gtk.LevelBar()
         self.level_health.set_min_value(0)
@@ -764,6 +1023,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_health_deductions.set_xalign(0)
         self.lbl_health_deductions.set_wrap(True)
         hero_card.append(self.lbl_health_deductions)
+
+        self.deductions_box = _make_action_bar()
+        self.deductions_box.set_visible(False)
+        hero_card.append(self.deductions_box)
 
         # Interactive Urgency Metric Pills
         pills = Gtk.FlowBox()
@@ -790,11 +1053,11 @@ class MainWindow(Adw.ApplicationWindow):
         hero_card.append(pills)
         root.append(hero_card)
 
-        # Responsive 2-column Bento FlowBox (automatically collapses to 1 column on narrow windows)
+        # Responsive 2-column Bento FlowBox (non-homogeneous so short cards never stretch awkwardly)
         grid = Gtk.FlowBox()
         grid.add_css_class("action-flowbox")
         grid.set_selection_mode(Gtk.SelectionMode.NONE)
-        grid.set_homogeneous(True)
+        grid.set_homogeneous(False)
         grid.set_column_spacing(14)
         grid.set_row_spacing(14)
         grid.set_min_children_per_line(1)
@@ -820,34 +1083,49 @@ class MainWindow(Adw.ApplicationWindow):
         self.progress_boot.set_text("Inspecting storage...")
         boot_card.append(self.progress_boot)
 
+        boot_btns = _make_action_bar()
         self.btn_clean_kernels = _make_button("Clean Old Kernels", "edit-clear-symbolic")
         self.btn_clean_kernels.connect("clicked", lambda _b: self.on_clean_kernels_clicked())
-        boot_card.append(self.btn_clean_kernels)
+        boot_btns.append(self.btn_clean_kernels)
+        boot_card.append(boot_btns)
         grid.append(boot_card)
 
-        # Card: Quick Actions
-        qa_group = Adw.PreferencesGroup(title="Quick Actions")
+        # Card: Quick Actions (consistent bento card chrome, no duplicate Leftovers row)
+        qa_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        qa_card.add_css_class("card")
+        qa_card.add_css_class("bento-card")
+        qa_hdr = Gtk.Label(label="Quick Actions")
+        qa_hdr.add_css_class("heading")
+        qa_hdr.set_xalign(0)
+        qa_card.append(qa_hdr)
+
+        qa_list = Gtk.ListBox()
+        qa_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        qa_list.add_css_class("boxed-list")
+
         self.row_qa_sec = Adw.ActionRow(title="Update Security Only", subtitle="Apply APT security fixes first")
         self.row_qa_sec.set_activatable(True)
         self.row_qa_sec.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
         self.row_qa_sec.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
         self.row_qa_sec.connect("activated", lambda _r: self.on_update_security_only_clicked())
-        qa_group.add(self.row_qa_sec)
+        qa_list.append(self.row_qa_sec)
 
-        row_qa_repos = Adw.ActionRow(title="Fix 404 Repos", subtitle="Comment out broken PPAs with automatic backup")
+        row_qa_repos = Adw.ActionRow(title="Fix 404 Repos", subtitle="Comment out broken PPAs with backup")
         row_qa_repos.set_activatable(True)
         row_qa_repos.add_prefix(Gtk.Image.new_from_icon_name("tools-check-symbolic"))
         row_qa_repos.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
         row_qa_repos.connect("activated", lambda _r: self.on_fix_repos_clicked())
-        qa_group.add(row_qa_repos)
+        qa_list.append(row_qa_repos)
 
-        row_qa_left = Adw.ActionRow(title="Review Leftovers", subtitle="Inspect orphaned config and cache directories")
-        row_qa_left.set_activatable(True)
-        row_qa_left.add_prefix(Gtk.Image.new_from_icon_name("user-trash-symbolic"))
-        row_qa_left.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-        row_qa_left.connect("activated", lambda _r: self._select_view("leftovers"))
-        qa_group.add(row_qa_left)
-        grid.append(qa_group)
+        row_qa_orphans = Adw.ActionRow(title="Clean Orphans & Cache", subtitle="Remove unused runtimes and old APT caches")
+        row_qa_orphans.set_activatable(True)
+        row_qa_orphans.add_prefix(Gtk.Image.new_from_icon_name("edit-clear-all-symbolic"))
+        row_qa_orphans.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        row_qa_orphans.connect("activated", lambda _r: self.on_clean_system_clicked())
+        qa_list.append(row_qa_orphans)
+
+        qa_card.append(qa_list)
+        grid.append(qa_card)
 
         # Card: Repository Health
         repo_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -887,9 +1165,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.lbl_leftover_status.set_wrap(True)
         left_card.append(self.lbl_leftover_status)
 
+        left_btns = _make_action_bar()
         btn_rev_left = _make_button("Open Leftovers", "go-next-symbolic")
         btn_rev_left.connect("clicked", lambda _b: self._select_view("leftovers"))
-        left_card.append(btn_rev_left)
+        left_btns.append(btn_rev_left)
+        btn_scan_left = _make_button("Scan Now", "system-search-symbolic")
+        btn_scan_left.connect("clicked", lambda _b: self.on_scan_leftovers_clicked())
+        left_btns.append(btn_scan_left)
+        left_card.append(left_btns)
         grid.append(left_card)
 
         root.append(grid)
@@ -935,10 +1218,56 @@ class MainWindow(Adw.ApplicationWindow):
                 "No deductions active. System is operating at peak health."
             )
 
+        # Clear and rebuild clickable deduction shortcut chips
+        if hasattr(self, "deductions_box"):
+            while True:
+                child = self.deductions_box.get_first_child()
+                if child is None:
+                    break
+                self.deductions_box.remove(child)
+            if health["deductions"]:
+                for d in health["deductions"]:
+                    factor = str(d.get("factor", ""))
+                    low = factor.lower()
+                    if "security" in low or "update" in low:
+                        target_view = "updates"
+                    elif "leftover" in low or "gb" in low or "kernel" in low or "boot" in low:
+                        target_view = "leftovers"
+                    else:
+                        target_view = "doctor"
+                    chip = Gtk.Button(label=f"Fix: {factor[:36]}")
+                    chip.add_css_class("deduction-chip")
+                    chip.add_css_class("flat")
+                    chip.connect("clicked", lambda _b, tv=target_view: self._select_view(tv))
+                    self.deductions_box.append(chip)
+                self.deductions_box.set_visible(True)
+            else:
+                self.deductions_box.set_visible(False)
+
+        # Freshness & snapshot readiness badges
+        last_check = self.repo.get_setting("last_check_at")
+        last_scan = self.repo.get_setting("last_scan_at")
+        self.lbl_home_freshness.set_text(
+            f"Checked {format_relative_time(last_check)} · Scanned {format_relative_time(last_scan)}"
+        )
+        snap_tool = self._snapshot_preflight_tool()
+        if snap_tool:
+            self.lbl_snapshot_badge.set_text(f"Snapshots: {snap_tool.capitalize()}")
+            self.lbl_snapshot_badge.set_visible(True)
+        else:
+            self.lbl_snapshot_badge.set_visible(False)
+
         updates = [
             u for u in self.repo.get_updates()
             if f"{u['source']}:{u['package_id']}" not in excluded
         ]
+        if hasattr(self, "btn_home_update"):
+            upd_lbl_box = self.btn_home_update.get_child()
+            if isinstance(upd_lbl_box, Gtk.Box) and isinstance(upd_lbl_box.get_last_child(), Gtk.Label):
+                upd_lbl_box.get_last_child().set_text(
+                    f"Update All ({len(updates)})" if updates else "Up to Date"
+                )
+            self.btn_home_update.set_sensitive(len(updates) > 0)
         sec = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Security")
         crit = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Critical")
         feat = sum(1 for u in updates if str(u.get("urgency", "")).strip().capitalize() == "Feature")
@@ -1009,16 +1338,26 @@ class MainWindow(Adw.ApplicationWindow):
             self.recent_ops_group.remove(old_row)
         self._recent_ops_rows.clear()
 
-        ops = self.repo.get_operation_history(limit=3)
+        ops = self.repo.get_operation_history(limit=5)
         if ops:
             for op in ops:
-                ts = str(op.get("started_at", ""))[:19]
-                st = str(op.get("status", "unknown"))
+                rel_ts = format_relative_time(op.get("started_at"))
+                st = str(op.get("status", "unknown")).lower()
                 target = str(op.get("target_id") or "all")
                 op_type = str(op.get("operation_type", "op")).upper()
                 row = Adw.ActionRow(
-                    use_markup=False, title=f"{op_type}: {target}", subtitle=f"{st} · {ts}"
+                    use_markup=False, title=f"{op_type}: {target}", subtitle=f"{st} · {rel_ts}"
                 )
+                if st == "success":
+                    icon = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+                    icon.add_css_class("cell-success")
+                elif st in ("failed", "error"):
+                    icon = Gtk.Image.new_from_icon_name("dialog-error-symbolic")
+                    icon.add_css_class("cell-danger")
+                else:
+                    icon = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+                    icon.add_css_class("cell-warning")
+                row.add_prefix(icon)
                 self.recent_ops_group.add(row)
                 self._recent_ops_rows.append(row)
         else:
@@ -1057,6 +1396,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.btn_hold_selected.connect("clicked", lambda _b: self.on_hold_selected_clicked())
         tbar.append(self.btn_hold_selected)
 
+        self.btn_changelog = _make_button("Inspect Changelog", "text-x-generic-symbolic")
+        self.btn_changelog.connect("clicked", lambda _b: self.on_inspect_changelog_clicked())
+        tbar.append(self.btn_changelog)
+
         self.btn_update_all = _make_button(
             "Update All", "software-update-available-symbolic", suggested=True
         )
@@ -1065,6 +1408,10 @@ class MainWindow(Adw.ApplicationWindow):
         box.append(tbar)
 
         upd_filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.chk_upd_select_all = Gtk.CheckButton(label="Select all")
+        self.chk_upd_select_all.connect("toggled", self._on_upd_select_all_toggled)
+        upd_filter_bar.append(self.chk_upd_select_all)
+
         self.upd_source_dropdown = Gtk.DropDown.new(Gtk.StringList.new(SOURCE_OPTIONS), None)
         self.upd_source_dropdown.connect(
             "notify::selected", lambda *_a: self.upd_filter.changed(Gtk.FilterChange.DIFFERENT)
@@ -1086,12 +1433,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.upd_view = Gtk.ColumnView.new(self.upd_selection)
         self.upd_view.set_show_column_separators(False)
         self.upd_view.set_show_row_separators(True)
+        self.upd_view.append_column(_make_check_column(self._update_selected_count_label))
         self.upd_view.append_column(_make_text_column("Source", "source"))
         self.upd_view.append_column(_make_text_column("Scope", "source_scope"))
         self.upd_view.append_column(
             _make_text_column("Package ID", "qualified_id", expand=True)
         )
-        self.upd_view.append_column(_make_text_column("Urgency", "urgency"))
+        self.upd_view.append_column(_make_urgency_column("Urgency"))
         self.upd_view.append_column(
             _make_text_column("Current", "current_version", monospace=True)
         )
@@ -1099,12 +1447,32 @@ class MainWindow(Adw.ApplicationWindow):
             _make_text_column("Available", "available_version", monospace=True)
         )
         self.upd_view.append_column(_make_text_column("Size", "download_size_label"))
+        self.upd_view.append_column(_make_status_column("Status"))
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
         scroller.add_css_class("card")
         scroller.set_child(self.upd_view)
-        box.append(scroller)
+
+        self.upd_stack = Gtk.Stack()
+        self.upd_stack.set_vexpand(True)
+        self.upd_stack.add_named(scroller, "list")
+        upd_empty = Adw.StatusPage(
+            icon_name="emblem-ok-symbolic",
+            title="All Caught Up",
+            description="No pending updates match your current filters.",
+        )
+        btn_empty_check = _make_button("Check Updates", "view-refresh-symbolic", suggested=True)
+        btn_empty_check.set_halign(Gtk.Align.CENTER)
+        btn_empty_check.connect("clicked", lambda _b: self.on_check_updates_clicked())
+        upd_empty.set_child(btn_empty_check)
+        self.upd_stack.add_named(upd_empty, "empty")
+        self.upd_filter_model.connect(
+            "items-changed",
+            lambda m, *_: self.upd_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        )
+        self.upd_stack.set_visible_child_name("empty")
+        box.append(self.upd_stack)
 
         self.lbl_upd_summary = Gtk.Label(label="0 pending updates")
         self.lbl_upd_summary.add_css_class("caption")
@@ -1151,6 +1519,10 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             )
         self.upd_store.splice(0, self.upd_store.get_n_items(), items)
+        if hasattr(self, "_update_selected_count_label"):
+            self._update_selected_count_label()
+        if hasattr(self, "chk_upd_select_all") and self.chk_upd_select_all.get_active():
+            self.chk_upd_select_all.set_active(False)
         self._update_badge("updates", len(updates))
         summary = f"{len(updates)} pending update(s)"
         if held_count > 0:
@@ -1212,19 +1584,90 @@ class MainWindow(Adw.ApplicationWindow):
         )
         return total_bytes, is_large, includes_kernel
 
+    def _get_checked_update_items(self) -> List[UpdateItem]:
+        checked = [
+            self.upd_filter_model.get_item(i)
+            for i in range(self.upd_filter_model.get_n_items())
+            if getattr(self.upd_filter_model.get_item(i), "selected", False)
+        ]
+        return checked
+
+    def _get_target_update_items(self) -> List[UpdateItem]:
+        checked = self._get_checked_update_items()
+        if checked:
+            return checked
+        sel = self.upd_selection.get_selected_item()
+        return [sel] if sel is not None else []
+
+    def _on_upd_select_all_toggled(self, btn: Gtk.CheckButton) -> None:
+        state = bool(btn.get_active())
+        for i in range(self.upd_filter_model.get_n_items()):
+            it = self.upd_filter_model.get_item(i)
+            if it is not None:
+                it.selected = state
+        self._update_selected_count_label()
+
+    def _update_selected_count_label(self) -> None:
+        checked = self._get_checked_update_items()
+        if checked:
+            self.btn_update_selected.set_sensitive(True)
+            label_widget = self.btn_update_selected.get_child()
+            if isinstance(label_widget, Gtk.Box):
+                child = label_widget.get_last_child()
+                if isinstance(child, Gtk.Label):
+                    child.set_text(f"Update Selected ({len(checked)})")
+        else:
+            label_widget = self.btn_update_selected.get_child()
+            if isinstance(label_widget, Gtk.Box):
+                child = label_widget.get_last_child()
+                if isinstance(child, Gtk.Label):
+                    child.set_text("Update Selected")
+
+    def _set_update_row_status(self, qualified_ids: List[str], status: str) -> bool:
+        wanted = set(qualified_ids)
+        for i in range(self.upd_store.get_n_items()):
+            it = self.upd_store.get_item(i)
+            if it is not None and it.qualified_id in wanted:
+                it.status_label = status
+        return False
+
+    def _snapshot_preflight_tool(self) -> Optional[str]:
+        tool = KernelCleaner.detect_snapshot_tool()
+        return tool if tool in ("timeshift", "snapper") else None
+
+    def on_inspect_changelog_clicked(self) -> None:
+        items = self._get_target_update_items()
+        if not items:
+            self.toast("Select an update to inspect its changelog.")
+            return
+        item = items[0]
+        qid = item.qualified_id
+        scope = item.source_scope
+
+        def task():
+            return self.orchestrator.get_changelog(qid, scope=scope)
+
+        def done(text, error):
+            if error:
+                show_error_dialog(self, "Changelog Error", str(error))
+            else:
+                show_changelog_dialog(self, qid, str(text or "No changelog available."))
+
+        self.run_in_background(task, done)
+
     def on_hold_selected_clicked(self) -> None:
-        item = self.upd_selection.get_selected_item()
-        if item is None:
+        items = self._get_target_update_items()
+        if not items:
             self.toast("Select an update from the list first.")
             return
         try:
-            qid = self.orchestrator.add_exclusion(item.qualified_id)
+            qids = [self.orchestrator.add_exclusion(it.qualified_id) for it in items]
         except Exception as e:
             show_error_dialog(self, "Hold Failed", str(e))
             return
         self.reload_updates_data(run_home_diagnostics=True)
         self._reload_holds_group()
-        self.toast(f"Excluded {qid} from updates.")
+        self.toast(f"Excluded {len(qids)} package(s) from updates.")
 
     def on_update_security_only_clicked(self) -> None:
         excluded = set(self.config.excluded_packages)
@@ -1312,60 +1755,95 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_update_selected_clicked(self) -> None:
-        item = self.upd_selection.get_selected_item()
-        if item is None:
-            self.toast("Select an update from the list first.")
+        items = self._get_target_update_items()
+        if not items:
+            self.toast("Select one or more updates from the list first.")
             return
-        qualified_id = item.qualified_id
-        target_scope = item.source_scope
-        dl_bytes = int(item.download_size_bytes or 0)
-        includes_kernel = any(
-            tok in qualified_id.lower() for tok in ("linux-image-", "linux-headers-", "linux-generic", "linux-hwe")
+        target_ids = [it.qualified_id for it in items]
+        target_scopes = {it.qualified_id: it.source_scope for it in items}
+        row_sizes = [int(it.download_size_bytes or 0) for it in items]
+        total_bytes, is_large, includes_kernel = self._preflight_info(
+            target_ids, row_sizes=row_sizes, use_cached_summary=False
         )
+        snap_tool = self._snapshot_preflight_tool()
 
-        def proceed() -> None:
+        def proceed(take_snapshot: bool = False) -> None:
             def task(on_line, cancel_event):
-                return self._sync_after_update(
-                    self.orchestrator.execute_updates(
-                        targets=[qualified_id],
+                if take_snapshot and snap_tool:
+                    snap_res = KernelCleaner.create_snapshot(
+                        tool=snap_tool,
+                        comment=f"ULUM pre-update ({len(target_ids)} pkgs)",
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                    )
+                    if not snap_res.success:
+                        return [("snapshot", snap_res)]
+
+                all_results = []
+                for it in items:
+                    if cancel_event.is_set():
+                        break
+                    qid = it.qualified_id
+                    GLib.idle_add(self._set_update_row_status, [qid], "Updating...")
+                    res_list = self.orchestrator.execute_updates(
+                        targets=[qid],
                         dry_run=False,
                         on_line=on_line,
                         cancel_event=cancel_event,
-                        target_scopes={qualified_id: target_scope},
+                        target_scopes={qid: it.source_scope},
                     )
-                )
+                    ok = bool(res_list) and all(r[1].success for r in res_list)
+                    GLib.idle_add(
+                        self._set_update_row_status,
+                        [qid],
+                        "Done" if ok else "Failed",
+                    )
+                    all_results.extend(res_list)
+                return self._sync_after_update(all_results)
 
             def done(results, error):
                 self.reload_updates_data()
                 self.reload_installed_data()
                 self.reload_history_data()
                 if self._is_cancelled_result(results):
-                    self.toast(f"Update cancelled for {qualified_id}.")
+                    self.toast("Update cancelled.")
                 elif error:
                     show_error_dialog(self, "Update Failed", str(error))
                 elif not results or not all(r[1].success for r in results):
                     failed = [r for r in (results or []) if not r[1].success]
                     err_msg = "\n".join(
-                        r[1].error_summary or r[1].stderr or "Update command failed"
+                        f"[{r[0].upper()}] {r[1].error_summary or r[1].stderr or 'Update command failed'}"
                         for r in failed
                     )
                     show_error_dialog(self, "Update Failed", err_msg or "No updates were applied.")
                 else:
-                    msg = f"Successfully updated {qualified_id}."
+                    msg = f"Successfully updated {len(target_ids)} package(s)."
                     if get_reboot_status()["required"]:
                         msg += "\n\nReboot required to finish applying system updates."
                     show_info_dialog(self, "Update Complete", msg)
 
-            self.run_operation_stream(f"Updating {qualified_id}", task, done)
+            label = (
+                f"Updating {target_ids[0]}"
+                if len(target_ids) == 1
+                else f"Updating {len(target_ids)} Selected Packages"
+            )
+            self.run_operation_stream(label, task, done)
 
+        heading = (
+            f"Update {target_ids[0]}?"
+            if len(target_ids) == 1
+            else f"Install {len(target_ids)} Selected Updates?"
+        )
         show_update_confirm_dialog(
             self,
-            heading=f"Update {qualified_id}?",
-            target_count=1,
-            download_size_bytes=dl_bytes,
-            is_large_download=dl_bytes > 1024 * 1024 * 1024,
+            heading=heading,
+            target_count=len(target_ids),
+            download_size_bytes=total_bytes,
+            is_large_download=is_large,
             includes_kernel=includes_kernel,
-            on_confirm=proceed,
+            sample_packages=target_ids,
+            snapshot_tool=snap_tool,
+            on_confirm_options=proceed,
         )
 
     def on_update_all_clicked(self) -> None:
@@ -1379,14 +1857,26 @@ class MainWindow(Adw.ApplicationWindow):
         total_bytes, is_large, includes_kernel = self._preflight_info(
             all_ids, row_sizes=row_sizes, use_cached_summary=True
         )
+        snap_tool = self._snapshot_preflight_tool()
 
-        def proceed() -> None:
+        def proceed(take_snapshot: bool = False) -> None:
             def task(on_line, cancel_event):
-                return self._sync_after_update(
+                if take_snapshot and snap_tool:
+                    snap_res = KernelCleaner.create_snapshot(
+                        tool=snap_tool,
+                        comment=f"ULUM pre-bulk-update ({count} pkgs)",
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                    )
+                    if not snap_res.success:
+                        return [("snapshot", snap_res)]
+                GLib.idle_add(self._set_update_row_status, all_ids, "Updating...")
+                results = self._sync_after_update(
                     self.orchestrator.execute_updates(
                         dry_run=False, on_line=on_line, cancel_event=cancel_event
                     )
                 )
+                return results
 
             def done(results, error):
                 self.reload_updates_data()
@@ -1421,7 +1911,8 @@ class MainWindow(Adw.ApplicationWindow):
             is_large_download=is_large,
             includes_kernel=includes_kernel,
             sample_packages=all_ids,
-            on_confirm=proceed,
+            snapshot_tool=snap_tool,
+            on_confirm_options=proceed,
         )
 
     # ─────────────────────────────────────────────────────────────
@@ -1448,6 +1939,12 @@ class MainWindow(Adw.ApplicationWindow):
             "notify::selected", lambda *_a: self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
         )
         filter_bar.append(self.source_dropdown)
+
+        self.kind_dropdown = Gtk.DropDown.new(Gtk.StringList.new(KIND_OPTIONS), None)
+        self.kind_dropdown.connect(
+            "notify::selected", lambda *_a: self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
+        )
+        filter_bar.append(self.kind_dropdown)
         box.append(filter_bar)
 
         self.inst_store = Gio.ListStore.new(InstalledAppItem)
@@ -1462,6 +1959,7 @@ class MainWindow(Adw.ApplicationWindow):
             _make_text_column("Qualified ID", "qualified_id", expand=True, monospace=True)
         )
         self.inst_view.append_column(_make_text_column("Name", "display_name", expand=True))
+        self.inst_view.append_column(_make_text_column("Type", "kind_label"))
         self.inst_view.append_column(_make_text_column("Source", "source"))
         self.inst_view.append_column(_make_text_column("Scope", "source_scope"))
         self.inst_view.append_column(
@@ -1472,7 +1970,22 @@ class MainWindow(Adw.ApplicationWindow):
         scroller.set_vexpand(True)
         scroller.add_css_class("card")
         scroller.set_child(self.inst_view)
-        box.append(scroller)
+
+        self.inst_stack = Gtk.Stack()
+        self.inst_stack.set_vexpand(True)
+        self.inst_stack.add_named(scroller, "list")
+        inst_empty = Adw.StatusPage(
+            icon_name="system-search-symbolic",
+            title="No Matching Software",
+            description="Try clearing the search query or changing the source/type filters.",
+        )
+        self.inst_stack.add_named(inst_empty, "empty")
+        self.inst_filter_model.connect(
+            "items-changed",
+            lambda m, *_: self.inst_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        )
+        self.inst_stack.set_visible_child_name("empty")
+        box.append(self.inst_stack)
 
         act_bar = _make_action_bar()
         btn_uninstall = _make_button("Standard Uninstall", "user-trash-symbolic")
@@ -1505,21 +2018,37 @@ class MainWindow(Adw.ApplicationWindow):
             and item.source.lower() != selected_source.lower()
         ):
             return False
+        selected_kind = self._dropdown_text(self.kind_dropdown) if hasattr(self, "kind_dropdown") else ""
+        if selected_kind == "Apps Only" and item.is_runtime:
+            return False
+        if selected_kind == "Runtimes & Bases" and not item.is_runtime:
+            return False
         if not query:
             return True
         return query in item.qualified_id.lower() or query in item.display_name.lower()
 
     def reload_installed_data(self) -> None:
-        items = [
-            InstalledAppItem(
-                qualified_id=app.qualified_id,
-                display_name=app.display_name,
-                source=app.source.value,
-                source_scope=app.source_scope.value,
-                installed_version=app.installed_version,
+        items: List[InstalledAppItem] = []
+        for app in self.repo.get_applications():
+            is_rt = False
+            kind_lbl = "App"
+            if app.source.value == "flatpak" and is_flatpak_runtime(app):
+                is_rt = True
+                kind_lbl = "Runtime"
+            elif app.source.value == "snap" and is_snap_base(app.package_id):
+                is_rt = True
+                kind_lbl = "Base"
+            items.append(
+                InstalledAppItem(
+                    qualified_id=app.qualified_id,
+                    display_name=app.display_name,
+                    source=app.source.value,
+                    source_scope=app.source_scope.value,
+                    installed_version=app.installed_version,
+                    is_runtime=is_rt,
+                    kind_label=kind_lbl,
+                )
             )
-            for app in self.repo.get_applications()
-        ]
         self.inst_store.splice(0, self.inst_store.get_n_items(), items)
 
     def on_scan_clicked(self) -> None:
@@ -1564,10 +2093,12 @@ class MainWindow(Adw.ApplicationWindow):
                 )
                 return
 
-            def execute_removal() -> None:
+            def execute_removal(confirmed_plan=None) -> None:
+                active_plan = confirmed_plan if confirmed_plan is not None else plan
+
                 def task(on_line, _cancel_event):
-                    on_line(f"Executing: {' '.join(plan.native_command)}")
-                    res = self.orchestrator.execute_removal(plan, dry_run=False)
+                    on_line(f"Executing: {' '.join(active_plan.native_command)}")
+                    res = self.orchestrator.execute_removal(active_plan, dry_run=False)
                     if res.stdout:
                         for line in res.stdout.splitlines():
                             on_line(line)
@@ -1595,7 +2126,11 @@ class MainWindow(Adw.ApplicationWindow):
                 mode_label = "Complete Removal" if complete else "Uninstall"
                 self.run_operation_stream(f"{mode_label}: {qualified_id}", task, done)
 
-            show_removal_confirm_dialog(self, plan, on_confirm=execute_removal)
+            show_removal_confirm_dialog(
+                self,
+                plan,
+                on_confirm_plan=execute_removal,
+            )
 
         self.run_in_background(plan_task, on_plan_ready)
 
@@ -1687,6 +2222,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.leftover_view = Gtk.ColumnView.new(self.leftover_selection)
         self.leftover_view.set_show_column_separators(False)
         self.leftover_view.set_show_row_separators(True)
+        self.leftover_view.append_column(_make_check_column())
         self.leftover_view.append_column(
             _make_text_column("Residual Path", "path", expand=True, monospace=True)
         )
@@ -1695,11 +2231,34 @@ class MainWindow(Adw.ApplicationWindow):
         self.leftover_view.append_column(_make_text_column("Est. Size", "size_label"))
         self.leftover_view.append_column(_make_text_column("Evidence", "evidence", expand=True))
 
+        self.chk_leftover_select_all = Gtk.CheckButton(label="Select all leftovers")
+        self.chk_leftover_select_all.connect("toggled", self._on_leftover_select_all_toggled)
+        box.append(self.chk_leftover_select_all)
+
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
         scroller.add_css_class("card")
         scroller.set_child(self.leftover_view)
-        box.append(scroller)
+
+        self.leftover_stack = Gtk.Stack()
+        self.leftover_stack.set_vexpand(True)
+        self.leftover_stack.add_named(scroller, "list")
+        left_empty = Adw.StatusPage(
+            icon_name="user-trash-symbolic",
+            title="No Leftovers Found",
+            description="Scan your system to discover orphaned config, cache, and data folders.",
+        )
+        btn_empty_scan = _make_button("Find Residual Files", "system-search-symbolic", suggested=True)
+        btn_empty_scan.set_halign(Gtk.Align.CENTER)
+        btn_empty_scan.connect("clicked", lambda _b: self.on_scan_leftovers_clicked())
+        left_empty.set_child(btn_empty_scan)
+        self.leftover_stack.add_named(left_empty, "empty")
+        self.leftover_store.connect(
+            "items-changed",
+            lambda m, *_: self.leftover_stack.set_visible_child_name("list" if m.get_n_items() > 0 else "empty"),
+        )
+        self.leftover_stack.set_visible_child_name("empty")
+        box.append(self.leftover_stack)
 
         self.view_stack.add_named(box, "leftovers")
 
@@ -1723,6 +2282,8 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             )
         self.leftover_store.splice(0, self.leftover_store.get_n_items(), items)
+        if hasattr(self, "chk_leftover_select_all") and self.chk_leftover_select_all.get_active():
+            self.chk_leftover_select_all.set_active(False)
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:
@@ -1747,36 +2308,61 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.run_in_background(task, done)
 
+    def _get_target_leftover_items(self) -> List[LeftoverItem]:
+        checked = [
+            self.leftover_store.get_item(i)
+            for i in range(self.leftover_store.get_n_items())
+            if getattr(self.leftover_store.get_item(i), "selected", False)
+        ]
+        if checked:
+            return checked
+        sel = self.leftover_selection.get_selected_item()
+        return [sel] if sel is not None else []
+
+    def _on_leftover_select_all_toggled(self, btn: Gtk.CheckButton) -> None:
+        state = bool(btn.get_active())
+        for i in range(self.leftover_store.get_n_items()):
+            it = self.leftover_store.get_item(i)
+            if it is not None:
+                it.selected = state
+
     def on_ignore_selected_leftover_clicked(self) -> None:
-        item = self.leftover_selection.get_selected_item()
-        if item is None:
-            self.toast("Select a leftover candidate first.")
+        items = self._get_target_leftover_items()
+        if not items:
+            self.toast("Select one or more leftover candidates first.")
             return
+        saved_paths: List[str] = []
         try:
-            saved = self.orchestrator.ignore_leftover(item.path)
-            self.repo.mark_candidate_removed(saved)
+            for item in items:
+                saved = self.orchestrator.ignore_leftover(item.path)
+                self.repo.mark_candidate_removed(saved)
+                saved_paths.append(saved)
         except Exception as e:
             show_error_dialog(self, "Ignore Failed", str(e))
             return
         self.reload_leftovers_from_db()
         self._refresh_home_async()
-        self.toast(f"Ignored {saved}.")
+        self.toast(f"Ignored {len(saved_paths)} leftover path(s).")
 
     def on_clean_selected_leftover_clicked(self) -> None:
-        item = self.leftover_selection.get_selected_item()
-        if item is None:
-            self.toast("Select a leftover candidate first.")
+        items = self._get_target_leftover_items()
+        if not items:
+            self.toast("Select one or more leftover candidates first.")
             return
-        target = {
-            "path": item.path,
-            "candidate_type": item.candidate_type,
-            "confidence": item.confidence,
-            "estimated_size": item.estimated_size_bytes,
-        }
+        targets = [
+            {
+                "path": item.path,
+                "candidate_type": item.candidate_type,
+                "confidence": item.confidence,
+                "estimated_size": item.estimated_size_bytes,
+            }
+            for item in items
+        ]
+        total_bytes = sum(int(t["estimated_size"] or 0) for t in targets)
 
-        def execute_single() -> None:
+        def execute_selected() -> None:
             def task():
-                return remove_cleanup_candidates([target], self.repo)
+                return remove_cleanup_candidates(targets, self.repo)
 
             def done(result, error):
                 if error:
@@ -1788,19 +2374,22 @@ class MainWindow(Adw.ApplicationWindow):
                 if errors:
                     show_error_dialog(self, "Cleanup Error", "\n".join(errors))
                 elif deleted:
-                    self.toast(f"Deleted {item.path}.")
+                    self.toast(f"Deleted {len(deleted)} leftover path(s).")
                 else:
-                    self.toast("Path was skipped by safety checks or already removed.")
+                    self.toast("Selected path(s) skipped by safety checks or already removed.")
 
             self.run_in_background(task, done)
 
+        preview = "\n".join(t["path"] for t in targets[:8])
+        if len(targets) > 8:
+            preview += f"\n... (+{len(targets) - 8} more)"
         show_confirm_dialog(
             self,
-            title="Delete Selected Leftover?",
-            message=f"Permanently delete ({item.confidence.upper()}, {item.size_label}):\n{item.path}",
-            confirm_label="Delete Path",
+            title=f"Delete {len(targets)} Selected Leftover(s)?",
+            message=f"Permanently delete {len(targets)} path(s) (~{format_bytes(total_bytes)}):\n{preview}",
+            confirm_label="Delete Path" if len(targets) == 1 else "Delete Selected",
             destructive=True,
-            on_confirm=execute_single,
+            on_confirm=execute_selected,
         )
 
     def on_clean_system_clicked(self) -> None:
@@ -1956,8 +2545,21 @@ class MainWindow(Adw.ApplicationWindow):
             f"{dkms_notes}"
         )
 
-        def execute_purge() -> None:
+        snap_tool = plan.get("snapshot_tool")
+        if snap_tool not in ("timeshift", "snapper"):
+            snap_tool = None
+
+        def execute_purge(take_snapshot: bool = False) -> None:
             def task(on_line, cancel_event):
+                if take_snapshot and snap_tool:
+                    snap_res = KernelCleaner.create_snapshot(
+                        tool=snap_tool,
+                        comment=f"ULUM pre-kernel-purge ({len(pkgs)} pkgs)",
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                    )
+                    if not snap_res.success:
+                        return snap_res
                 return KernelCleaner.execute_cleanup(
                     plan, dry_run=False, on_line=on_line, cancel_event=cancel_event
                 )
@@ -1987,13 +2589,19 @@ class MainWindow(Adw.ApplicationWindow):
                 f"Purging {len(pkgs)} Obsolete Kernel Packages", task, done
             )
 
+        checkbox_label = (
+            f"Create {snap_tool.capitalize()} snapshot before purging"
+            if snap_tool
+            else None
+        )
         show_confirm_dialog(
             self,
             "Confirm Kernel Cleanup",
             msg,
             confirm_label="Purge Kernels",
             destructive=True,
-            on_confirm=execute_purge,
+            checkbox_label=checkbox_label,
+            on_confirm_checked=execute_purge,
         )
 
     # ─────────────────────────────────────────────────────────────
@@ -2299,6 +2907,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.self_status_row.add_suffix(btn_box)
         self_group.add(self.self_status_row)
 
+        self.channel_row = Adw.ComboRow(
+            title="Update Channel",
+            subtitle="Stable uses tagged releases; Nightly tracks rolling builds from main",
+            model=Gtk.StringList.new(["Stable Releases", "Nightly Builds"]),
+        )
+        self._suppress_channel_save = True
+        self.channel_row.set_selected(1 if getattr(self.config, "update_channel", "stable") == "nightly" else 0)
+        self.channel_row.connect("notify::selected", self._on_update_channel_changed)
+        self._suppress_channel_save = False
+        self_group.add(self.channel_row)
+
         rollback_row = Adw.ActionRow(
             title="Rollback Archive",
             subtitle="Restore a previous ULUM .deb created automatically before upgrades.",
@@ -2464,9 +3083,24 @@ class MainWindow(Adw.ApplicationWindow):
         except Exception as e:
             show_error_dialog(self, "Config Save Error", str(e))
 
+    def _on_update_channel_changed(self, combo_row: Adw.ComboRow, _param: Any) -> None:
+        if getattr(self, "_suppress_channel_save", False):
+            return
+        channel = "nightly" if combo_row.get_selected() == 1 else "stable"
+        self.config.update_channel = channel
+        try:
+            save_config(self.config)
+            self.toast(f"Update channel set to {channel}.")
+        except Exception as e:
+            show_error_dialog(self, "Config Save Error", str(e))
+
     def on_check_self_clicked(self) -> None:
+        channel = getattr(self.config, "update_channel", "stable")
+
         def task():
-            return SelfUpdater.check_latest_release(current_version=__version__, timeout=5)
+            return SelfUpdater.check_latest_release(
+                current_version=__version__, timeout=5, channel=channel
+            )
 
         def done(rel, error):
             if error:

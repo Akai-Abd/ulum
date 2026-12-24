@@ -676,6 +676,16 @@ WantedBy=timers.target
     console.print("[bold green]✓ Background update notification timer installed and activated.[/bold green]")
     console.print("ULUM will silently check daily and display a desktop notification when updates arrive.")
 
+@app.command("changelog")
+def changelog_cmd(
+    package: str = typer.Argument(..., help="Qualified package ID (e.g. apt:firefox, flatpak:org.mozilla.firefox, snap:vlc)"),
+    scope: Optional[str] = typer.Option(None, "--scope", help="Package scope for Flatpak (system or user)"),
+):
+    """Display changelog or release notes for a package."""
+    orc = get_orchestrator()
+    text = orc.get_changelog(package, scope=scope)
+    console.print(text)
+
 @app.command("hold")
 def hold_cmd(
     add: Optional[str] = typer.Option(None, "--add", "-a", help="Add a package ID to ULUM exclusions (e.g. apt:firefox)"),
@@ -775,6 +785,7 @@ def integrate_cmd(
 def self_update_cmd(
     check: bool = typer.Option(False, "--check", "-c", help="Only check for updates without installing"),
     rollback: bool = typer.Option(False, "--rollback", help="Roll back to the most recent archived .deb package"),
+    channel: Optional[str] = typer.Option(None, "--channel", help="Release channel to check: stable or nightly"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation when installing update"),
 ):
     """Check for new ULUM releases on GitHub, apply updates, or roll back."""
@@ -793,8 +804,12 @@ def self_update_cmd(
             return
         console.print(f"[bold red]✗ Rollback failed:[/bold red] {res_rb.error_summary or res_rb.stderr}")
         raise typer.Exit(code=res_rb.exit_code or 1)
-    with console.status("[bold cyan]Checking GitHub for ULUM updates...[/bold cyan]"):
-        res = SelfUpdater.check_latest_release()
+    selected_channel = (channel or load_config().update_channel or "stable").strip().lower()
+    if selected_channel not in ("stable", "nightly"):
+        console.print(f"[bold red]Invalid channel:[/bold red] {selected_channel}. Expected 'stable' or 'nightly'.")
+        raise typer.Exit(code=1)
+    with console.status(f"[bold cyan]Checking GitHub ({selected_channel}) for ULUM updates...[/bold cyan]"):
+        res = SelfUpdater.check_latest_release(channel=selected_channel)
 
     if not res.get("success"):
         console.print(f"[bold red]Could not check for updates:[/bold red] {res.get('error')}")

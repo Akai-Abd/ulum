@@ -10,6 +10,9 @@ class UpdateItem(GObject.Object):
 
     __gtype_name__ = "UlumUpdateItem"
 
+    selected = GObject.Property(type=bool, default=False)
+    status_label = GObject.Property(type=str, default="Pending")
+
     def __init__(
         self,
         source: str,
@@ -21,6 +24,8 @@ class UpdateItem(GObject.Object):
         available_version: str,
         download_size_bytes: int = 0,
         download_size_label: str = "-",
+        selected: bool = False,
+        status_label: str = "Pending",
     ) -> None:
         super().__init__()
         self.source = source
@@ -32,6 +37,8 @@ class UpdateItem(GObject.Object):
         self.available_version = available_version
         self.download_size_bytes = download_size_bytes
         self.download_size_label = download_size_label
+        self.selected = selected
+        self.status_label = status_label
 
 
 class InstalledAppItem(GObject.Object):
@@ -46,6 +53,8 @@ class InstalledAppItem(GObject.Object):
         source: str,
         source_scope: str,
         installed_version: str,
+        is_runtime: bool = False,
+        kind_label: str = "App",
     ) -> None:
         super().__init__()
         self.qualified_id = qualified_id
@@ -53,12 +62,16 @@ class InstalledAppItem(GObject.Object):
         self.source = source
         self.source_scope = source_scope
         self.installed_version = installed_version
+        self.is_runtime = is_runtime
+        self.kind_label = kind_label
 
 
 class LeftoverItem(GObject.Object):
     """Row model for residual cleanup candidates."""
 
     __gtype_name__ = "UlumLeftoverItem"
+
+    selected = GObject.Property(type=bool, default=False)
 
     def __init__(
         self,
@@ -68,6 +81,7 @@ class LeftoverItem(GObject.Object):
         estimated_size_bytes: int,
         size_label: str,
         evidence: str,
+        selected: bool = False,
     ) -> None:
         super().__init__()
         self.path = path
@@ -76,6 +90,7 @@ class LeftoverItem(GObject.Object):
         self.estimated_size_bytes = estimated_size_bytes
         self.size_label = size_label
         self.evidence = evidence
+        self.selected = selected
 
 
 class HistoryItem(GObject.Object):
