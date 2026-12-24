@@ -298,6 +298,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._nav_rows: Dict[str, Gtk.ListBoxRow] = {}
         self._nav_badges: Dict[str, Gtk.Label] = {}
         self._doctor_rows: List[Adw.ActionRow] = []
+        self._doctor_has_online_report = False
+        self._doctor_generation = 0
+        self._syncing_upd_select_all = False
         self._ignored_leftover_rows: List[Gtk.Widget] = []
         self._active_fetches: set[str] = set()
         self._syncing_nav = False
@@ -568,6 +571,11 @@ class MainWindow(Adw.ApplicationWindow):
                 changed = True
             if changed:
                 self._update_selected_count_label()
+                return True
+        if self._current_view_id == "installed" and hasattr(self, "inst_selection"):
+            if self.inst_selection.get_selected_item() is not None:
+                self.inst_selection.unselect_all()
+                self._update_installed_selected_state()
                 return True
         if self._current_view_id == "leftovers" and hasattr(self, "leftover_store"):
             changed = False
@@ -908,20 +916,26 @@ class MainWindow(Adw.ApplicationWindow):
             self._active_cancel_event.set()
 
     def _refresh_home_async(self) -> None:
+        generation = self._doctor_generation
+
         def worker() -> None:
             try:
                 rep = SystemDoctor.run_all_checks(check_online=False)
             except Exception:
                 rep = None
-            GLib.idle_add(self._apply_home_report, rep)
+            GLib.idle_add(self._apply_home_report, rep, generation)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_home_report(self, rep: Optional[DoctorReport]) -> bool:
+    def _apply_home_report(
+        self, rep: Optional[DoctorReport], generation: Optional[int] = None
+    ) -> bool:
         if self._is_destroyed:
             return False
         if rep is not None:
-            self._apply_doctor_report(rep)
+            is_stale = generation is not None and generation != self._doctor_generation
+            if not self._doctor_has_online_report and not is_stale:
+                self._apply_doctor_report(rep)
             self.reload_home_data(doctor_rep=rep)
         return False
 
@@ -1222,13 +1236,19 @@ class MainWindow(Adw.ApplicationWindow):
         self._update_selected_count_label()
         self._sync_updates_stack_state()
 
+    def _truncate_banner_text(self, text: str, max_len: int = 180) -> str:
+        collapsed = " ".join(str(text).split())
+        if len(collapsed) > max_len:
+            return collapsed[: max_len - 1].rstrip() + "…"
+        return collapsed
+
     def _apply_update_source_banner(self, source_status: Optional[Dict[str, Any]]) -> List[str]:
         failed: List[str] = []
         parts: List[str] = []
         for name, st in (source_status or {}).items():
             if isinstance(st, dict) and st.get("status") == "failed":
                 failed.append(str(name))
-                err = str(st.get("error") or "check failed").strip()
+                err = self._truncate_banner_text(st.get("error") or "check failed")
                 parts.append(f"{str(name).upper()} ({err})")
         if hasattr(self, "upd_failure_banner"):
             if failed:
@@ -1290,14 +1310,23 @@ class MainWindow(Adw.ApplicationWindow):
             return self.orchestrator.check_updates_detailed(refresh=True)
 
         def done(detailed, error):
-            self._set_fetch_busy("updates", False)
             if error:
-                self._sync_updates_stack_state()
+                try:
+                    if hasattr(self, "upd_failure_banner"):
+                        err_text = self._truncate_banner_text(str(error))
+                        self.upd_failure_banner.set_title(f"Update check failed: {err_text}")
+                        self.upd_failure_banner.set_revealed(True)
+                finally:
+                    self._set_fetch_busy("updates", False)
                 show_error_dialog(self, "Update Check Error", str(error))
                 return
             updates = (detailed or {}).get("updates") or []
-            failed = self._apply_update_source_banner((detailed or {}).get("source_status"))
-            self.reload_updates_data()
+            failed: List[str] = []
+            try:
+                failed = self._apply_update_source_banner((detailed or {}).get("source_status"))
+                self.reload_updates_data()
+            finally:
+                self._set_fetch_busy("updates", False)
             count = len(updates)
             if failed:
                 msg = f"{count} update(s) found; {len(failed)} source(s) failed ({', '.join(failed)})."
@@ -1355,6 +1384,8 @@ class MainWindow(Adw.ApplicationWindow):
         return [sel] if sel is not None else []
 
     def _on_upd_select_all_toggled(self, btn: Gtk.CheckButton) -> None:
+        if self._syncing_upd_select_all:
+            return
         state = bool(btn.get_active())
         for i in range(self.upd_filter_model.get_n_items()):
             it = self.upd_filter_model.get_item(i)
@@ -1362,9 +1393,25 @@ class MainWindow(Adw.ApplicationWindow):
                 it.selected = state
         self._update_selected_count_label()
 
+    def _sync_upd_select_all_state(self) -> None:
+        if not hasattr(self, "chk_upd_select_all") or not hasattr(self, "upd_filter_model"):
+            return
+        n = self.upd_filter_model.get_n_items()
+        all_selected = n > 0 and all(
+            bool(getattr(self.upd_filter_model.get_item(i), "selected", False))
+            for i in range(n)
+        )
+        if self.chk_upd_select_all.get_active() != all_selected:
+            self._syncing_upd_select_all = True
+            try:
+                self.chk_upd_select_all.set_active(all_selected)
+            finally:
+                self._syncing_upd_select_all = False
+
     def _update_selected_count_label(self) -> None:
         checked = self._get_checked_update_items()
         count = len(checked)
+        self._sync_upd_select_all_state()
         if hasattr(self, "upd_selection_bar"):
             self.upd_selection_bar.set_count(count)
         self.btn_update_selected.set_sensitive(count > 0)
@@ -1759,12 +1806,14 @@ class MainWindow(Adw.ApplicationWindow):
             return self.orchestrator.scan_all()
 
         def done(counts, error):
-            self._set_fetch_busy("installed", False)
+            try:
+                if not error:
+                    self.reload_installed_data()
+            finally:
+                self._set_fetch_busy("installed", False)
             if error:
-                self._sync_installed_stack_state()
                 show_error_dialog(self, "Scan Error", str(error))
             else:
-                self.reload_installed_data()
                 self._refresh_home_async()
                 total = sum(counts.values()) if counts else 0
                 self.toast(f"Indexed {total} installed applications.")
@@ -1929,6 +1978,10 @@ class MainWindow(Adw.ApplicationWindow):
             )
             btn_restore = _make_button("Restore", "edit-undo-symbolic")
             btn_restore.set_valign(Gtk.Align.CENTER)
+            btn_restore.set_tooltip_text(f"Restore {path_str}")
+            btn_restore.update_property(
+                [Gtk.AccessibleProperty.LABEL], [f"Restore {path_str}"]
+            )
             btn_restore.connect(
                 "clicked", lambda _b, p=path_str: self._on_restore_leftover_clicked(p)
             )
@@ -1938,11 +1991,13 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_restore_leftover_clicked(self, path_str: str) -> None:
         try:
-            self.orchestrator.unignore_leftover(path_str)
+            restored = bool(self.orchestrator.unignore_leftover(path_str))
         except Exception as e:
             show_error_dialog(self, "Restore Failed", str(e))
             return
-        self.reload_ignored_leftovers()
+        if not restored:
+            self.toast(f"Could not restore leftover path: {path_str}")
+            return
         self.reload_leftovers_from_db()
         self._refresh_home_async()
         self.toast(f"Restored leftover path: {path_str}")
@@ -1991,12 +2046,14 @@ class MainWindow(Adw.ApplicationWindow):
             return cands
 
         def done(cands, error):
-            self._set_fetch_busy("leftovers", False)
+            try:
+                if not error:
+                    self.reload_leftovers_from_db()
+            finally:
+                self._set_fetch_busy("leftovers", False)
             if error:
-                self._sync_leftovers_stack_state()
                 show_error_dialog(self, "Leftover Scan Error", str(error))
             else:
-                self.reload_leftovers_from_db()
                 self._refresh_home_async()
                 self.toast(f"Discovered {len(cands or [])} residual candidate(s).")
 
@@ -2345,6 +2402,8 @@ class MainWindow(Adw.ApplicationWindow):
             if error:
                 show_error_dialog(self, "Diagnostics Failed", str(error))
                 return
+            self._doctor_has_online_report = True
+            self._doctor_generation += 1
             self._apply_doctor_report(report)
             self.reload_home_data(doctor_rep=report)
             self.toast("System diagnostics completed.")
@@ -2467,7 +2526,7 @@ class MainWindow(Adw.ApplicationWindow):
         if item is None:
             return
         status = str(getattr(item, "status", "") or "").strip().lower()
-        if status not in ("failed", "error", "partial"):
+        if status not in ("failed", "failure", "error", "partial"):
             return
         error_text = str(getattr(item, "error_summary", "") or "").strip()
         exit_code = int(getattr(item, "exit_code", 0) or 0)

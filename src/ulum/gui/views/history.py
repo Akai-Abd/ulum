@@ -137,7 +137,14 @@ def build_history_view(win: "MainWindow") -> None:
     )
     win.btn_hist_clear_search = _make_button("Clear Search", "edit-clear-symbolic", suggested=True)
     win.btn_hist_clear_search.set_halign(Gtk.Align.CENTER)
-    win.btn_hist_clear_search.connect("clicked", lambda _b: win.hist_search.set_text(""))
+    win.btn_hist_clear_search.connect(
+        "clicked",
+        lambda _b: (
+            win.hist_search.set_text(""),
+            win.hist_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_history_stack_state(),
+        ),
+    )
     hist_filtered_empty.set_child(win.btn_hist_clear_search)
     win.hist_stack.add_named(hist_filtered_empty, "filtered_empty")
 

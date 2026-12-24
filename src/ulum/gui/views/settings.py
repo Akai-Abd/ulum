@@ -106,18 +106,29 @@ def build_settings_view(win: "MainWindow") -> None:
     self_group.add(win.channel_row)
 
     win.rollback_row = Adw.ActionRow(
+        use_markup=False,
         title="Rollback Archive",
         subtitle="No rollback archive available yet. Created automatically before upgrades.",
     )
+    self_group.add(win.rollback_row)
+
+    rollback_actions_row = Adw.PreferencesRow()
+    rollback_actions_row.set_activatable(False)
+    rollback_flow = _make_action_bar()
+    rollback_flow.set_margin_top(10)
+    rollback_flow.set_margin_bottom(10)
+    rollback_flow.set_margin_start(12)
+    rollback_flow.set_margin_end(12)
+
     win.btn_rollback = _make_button("Restore Previous Rollback", "edit-undo-symbolic")
-    win.btn_rollback.set_valign(Gtk.Align.CENTER)
     win.btn_rollback.set_sensitive(False)
     win.btn_rollback.set_tooltip_text(
         "No rollback archive available yet. Archives are created automatically before upgrades."
     )
     win.btn_rollback.connect("clicked", lambda _b: win.on_rollback_clicked())
-    win.rollback_row.add_suffix(win.btn_rollback)
-    self_group.add(win.rollback_row)
+    rollback_flow.append(win.btn_rollback)
+    rollback_actions_row.set_child(rollback_flow)
+    self_group.add(rollback_actions_row)
     page.add(self_group)
 
     # Held & Excluded Packages Group

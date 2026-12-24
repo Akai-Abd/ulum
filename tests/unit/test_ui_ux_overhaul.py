@@ -1448,13 +1448,26 @@ def test_ignored_leftovers_group_lists_paths_and_restore_calls_unignore(temp_db,
             or setattr(win.config, "ignored_leftovers", [x for x in win.config.ignored_leftovers if x != p])
             or True,
         )
-        monkeypatch.setattr(win, "reload_leftovers_from_db", lambda: reloaded.append("leftovers"))
+        orig_reload_leftovers = win.reload_leftovers_from_db
+        orig_reload_ignored = win.reload_ignored_leftovers
+        ignored_reload_calls = []
+        monkeypatch.setattr(
+            win,
+            "reload_ignored_leftovers",
+            lambda: ignored_reload_calls.append(True) or orig_reload_ignored(),
+        )
+        monkeypatch.setattr(
+            win,
+            "reload_leftovers_from_db",
+            lambda: reloaded.append("leftovers") or orig_reload_leftovers(),
+        )
         monkeypatch.setattr(win, "_refresh_home_async", lambda: reloaded.append("home"))
         monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
 
         restore_buttons[0].emit("clicked")
         assert unignored == [ignored_path]
         assert "leftovers" in reloaded
+        assert len(ignored_reload_calls) == 1
         assert win.config.ignored_leftovers == []
         empty_rows = [
             w for w in _walk_widgets(win.ignored_leftovers_group) if isinstance(w, Adw.ActionRow)
@@ -2163,5 +2176,396 @@ def test_history_search_refresh_and_failed_row_error_dialog(temp_db, monkeypatch
         )
         win.hist_view.emit("activate", ok_pos)
         assert presented == []
+    finally:
+        win.destroy()
+
+
+def test_offline_home_refresh_does_not_overwrite_online_doctor_report(monkeypatch):
+    _Gtk, Adw, win = _create_window()
+    from ulum.doctor.health import DoctorReport, HealthCheckResult
+
+    try:
+        offline_rep = DoctorReport(
+            timestamp="2026-12-25T10:00:00Z",
+            overall_status="healthy",
+            exit_code=0,
+            failing_checks=[],
+            checks=[
+                HealthCheckResult(
+                    name="version",
+                    title="ULUM Version",
+                    status="ok",
+                    message="v0.8.0 (Up to date)",
+                )
+            ],
+        )
+        online_rep = DoctorReport(
+            timestamp="2026-12-25T10:01:00Z",
+            overall_status="degraded",
+            exit_code=0,
+            failing_checks=[],
+            checks=[
+                HealthCheckResult(
+                    name="version",
+                    title="ULUM Version",
+                    status="warn",
+                    message="v0.9.0 available online",
+                )
+            ],
+        )
+        monkeypatch.setattr(win, "reload_home_data", lambda **_kw: None)
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+
+        # Startup offline report populates Diagnostics immediately when no online report ran yet.
+        win._apply_home_report(offline_rep, generation=0)
+        subtitles = [
+            r.get_subtitle() or ""
+            for r in _walk_widgets(win.doctor_group)
+            if isinstance(r, Adw.ActionRow)
+        ]
+        assert any("Up to date" in s for s in subtitles)
+
+        # Run online diagnostics synchronously via stubbed run_in_background.
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done(online_rep, None),
+        )
+        win.reload_doctor_data()
+        subtitles = [
+            r.get_subtitle() or ""
+            for r in _walk_widgets(win.doctor_group)
+            if isinstance(r, Adw.ActionRow)
+        ]
+        assert any("v0.9.0 available online" in s for s in subtitles)
+
+        # Subsequent offline Home refresh (even with matching or None generation) must NOT overwrite it.
+        win._apply_home_report(offline_rep, generation=0)
+        win._apply_home_report(offline_rep)
+        subtitles = [
+            r.get_subtitle() or ""
+            for r in _walk_widgets(win.doctor_group)
+            if isinstance(r, Adw.ActionRow)
+        ]
+        assert any("v0.9.0 available online" in s for s in subtitles)
+        assert not any("Up to date" in s for s in subtitles)
+    finally:
+        win.destroy()
+
+
+def test_rollback_row_disables_markup_and_uses_wrapping_action_bar():
+    Gtk, Adw, win = _create_window()
+    try:
+        assert win.rollback_row.get_use_markup() is False
+        # Verify markup-like characters are safe and literal in subtitle.
+        win.rollback_row.set_subtitle("archive_<beta>&1.deb")
+        assert win.rollback_row.get_subtitle() == "archive_<beta>&1.deb"
+
+        # btn_rollback must live in a wrapping Gtk.FlowBox PreferencesRow, NOT inside rollback_row.
+        assert win.btn_rollback.get_ancestor(Adw.ActionRow) is not win.rollback_row
+        flow = win.btn_rollback.get_ancestor(Gtk.FlowBox)
+        assert flow is not None
+        assert flow.has_css_class("action-flowbox")
+        pref_row = flow.get_ancestor(Adw.PreferencesRow)
+        assert pref_row is not None
+        assert pref_row.get_activatable() is False
+    finally:
+        win.destroy()
+
+
+def test_upd_select_all_syncs_with_filter_and_single_row_toggle():
+    _Gtk, _Adw, win = _create_window()
+    from ulum.gui.models import UpdateItem
+
+    try:
+        items = [
+            UpdateItem(
+                source="apt",
+                source_scope="system",
+                package_id="curl",
+                qualified_id="apt:curl",
+                urgency="Security",
+                current_version="1.0",
+                available_version="1.1",
+            ),
+            UpdateItem(
+                source="flatpak",
+                source_scope="user",
+                package_id="org.example.App",
+                qualified_id="flatpak:org.example.App",
+                urgency="Feature",
+                current_version="2.0",
+                available_version="2.1",
+            ),
+        ]
+        win.upd_store.splice(0, win.upd_store.get_n_items(), items)
+
+        # Toggle Select all ON -> both items selected.
+        win.chk_upd_select_all.set_active(True)
+        assert items[0].selected is True
+        assert items[1].selected is True
+
+        # Uncheck single row -> Select all must uncheck WITHOUT wiping the other row!
+        items[0].selected = False
+        win._update_selected_count_label()
+        assert win.chk_upd_select_all.get_active() is False
+        assert items[1].selected is True
+
+        # Filter down to flatpak (only selected item visible) -> Select all syncs ON.
+        win.upd_source_dropdown.set_selected(2)  # "flatpak"
+        assert win.upd_filter_model.get_n_items() == 1
+        assert win.chk_upd_select_all.get_active() is True
+        assert items[1].selected is True
+
+        # Filter to empty source (snap) -> Select all unchecks.
+        win.upd_source_dropdown.set_selected(3)  # "snap"
+        assert win.upd_filter_model.get_n_items() == 0
+        assert win.chk_upd_select_all.get_active() is False
+    finally:
+        win.destroy()
+
+
+def test_restore_leftover_false_return_toasts_failure_and_skips_reload(monkeypatch):
+    _Gtk, _Adw, win = _create_window()
+    try:
+        toasts = []
+        reloads = []
+        monkeypatch.setattr(win.orchestrator, "unignore_leftover", lambda _p: False)
+        monkeypatch.setattr(win, "reload_leftovers_from_db", lambda: reloads.append("leftovers"))
+        monkeypatch.setattr(win, "reload_ignored_leftovers", lambda: reloads.append("ignored"))
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: reloads.append("home"))
+        monkeypatch.setattr(win, "toast", lambda msg: toasts.append(msg))
+
+        win._on_restore_leftover_clicked("/tmp/missing-leftover")
+        assert reloads == []
+        assert len(toasts) == 1
+        assert "could not restore" in toasts[0].lower()
+    finally:
+        win.destroy()
+
+
+def test_restore_leftover_button_has_per_row_accessible_label_and_tooltip(monkeypatch):
+    Gtk, Adw, win = _create_window()
+    try:
+        recorded = []
+        orig_update = Gtk.Widget.update_property
+
+        def _spy(self_w, props, values):
+            recorded.append((props, values))
+            return orig_update(self_w, props, values)
+
+        monkeypatch.setattr(Gtk.Widget, "update_property", _spy)
+        path = "/home/test/.config/stale-app"
+        win.config.ignored_leftovers = [path]
+        win.reload_ignored_leftovers()
+
+        rows = [
+            w for w in _walk_widgets(win.ignored_leftovers_group) if isinstance(w, Adw.ActionRow)
+        ]
+        target = next(r for r in rows if (r.get_title() or "") == path)
+        buttons = [w for w in _walk_widgets(target) if isinstance(w, Gtk.Button)]
+        assert len(buttons) == 1
+        assert buttons[0].get_tooltip_text() == f"Restore {path}"
+        assert any(
+            Gtk.AccessibleProperty.LABEL in props and f"Restore {path}" in values
+            for props, values in recorded
+        )
+    finally:
+        win.destroy()
+
+
+def test_update_banner_collapses_truncates_and_exception_marks_incomplete(monkeypatch):
+    _Gtk, _Adw, win = _create_window()
+    try:
+        # Multi-line huge error should collapse whitespace and truncate with ellipsis.
+        huge_err = "line1\n   line2\t" + ("x" * 300)
+        failed = win._apply_update_source_banner(
+            {"apt": {"status": "failed", "error": huge_err}}
+        )
+        assert failed == ["apt"]
+        title = win.upd_failure_banner.get_title()
+        assert "\n" not in title
+        assert "\t" not in title
+        assert "…" in title
+        assert len(title) < 230
+        assert win.upd_failure_banner.get_revealed() is True
+
+        # With prior last_check_at and empty store, exception path must show Check Incomplete.
+        win.repo.set_setting("last_check_at", "2026-12-25T10:00:00Z")
+        win.upd_store.remove_all()
+        win.upd_failure_banner.set_revealed(False)
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done(None, RuntimeError("apt stderr\n" + "z" * 250)),
+        )
+        monkeypatch.setattr("ulum.gui.window.show_error_dialog", lambda *_a, **_kw: None)
+
+        win.on_check_updates_clicked()
+        assert win.upd_failure_banner.get_revealed() is True
+        banner_title = win.upd_failure_banner.get_title()
+        assert "\n" not in banner_title
+        assert "…" in banner_title
+        assert win.upd_empty_page.get_title() == "Check Incomplete"
+        assert "updates" not in win._active_fetches
+    finally:
+        win.destroy()
+
+
+def test_fetch_done_reloads_before_clearing_busy_flag_in_finally(monkeypatch):
+    _Gtk, _Adw, win = _create_window()
+    try:
+        monkeypatch.setattr(win, "toast", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win, "_refresh_home_async", lambda: None)
+
+        # 1. Updates: reload happens BEFORE _set_fetch_busy("updates", False), and clears on error.
+        order = []
+        monkeypatch.setattr(win, "reload_updates_data", lambda: order.append("reload"))
+        orig_set_busy = win._set_fetch_busy
+
+        def _spy_busy(kind, busy):
+            if not busy:
+                order.append(f"clear:{kind}")
+            return orig_set_busy(kind, busy)
+
+        monkeypatch.setattr(win, "_set_fetch_busy", _spy_busy)
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done({"updates": [], "source_status": {}}, None),
+        )
+        win.on_check_updates_clicked()
+        assert order == ["reload", "clear:updates"]
+
+        # Error inside reload_updates_data still clears busy flag.
+        def _boom():
+            raise RuntimeError("reload boom")
+
+        monkeypatch.setattr(win, "reload_updates_data", _boom)
+        with pytest.raises(RuntimeError, match="reload boom"):
+            win.on_check_updates_clicked()
+        assert "updates" not in win._active_fetches
+
+        # 2. Installed: reload happens before clear.
+        order.clear()
+        monkeypatch.setattr(win, "reload_installed_data", lambda: order.append("reload_inst"))
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done({"apt": 3}, None),
+        )
+        win.on_scan_clicked()
+        assert order == ["reload_inst", "clear:installed"]
+
+        # 3. Leftovers: reload happens before clear.
+        order.clear()
+        monkeypatch.setattr(win, "reload_leftovers_from_db", lambda: order.append("reload_left"))
+        monkeypatch.setattr(
+            win,
+            "run_in_background",
+            lambda task, done: done([], None),
+        )
+        win.on_scan_leftovers_clicked()
+        assert order == ["reload_left", "clear:leftovers"]
+    finally:
+        win.destroy()
+
+
+def test_escape_clears_installed_row_selection():
+    _Gtk, _Adw, win = _create_window()
+    from ulum.gui.models import InstalledAppItem
+
+    try:
+        win._select_view("installed", show_content=True)
+        win.inst_store.splice(
+            0,
+            win.inst_store.get_n_items(),
+            [
+                InstalledAppItem(
+                    qualified_id="apt:vim",
+                    source="apt",
+                    source_scope="system",
+                    display_name="vim",
+                    installed_version="9.1",
+                    kind_label="App",
+                )
+            ],
+        )
+        win.inst_selection.set_selected(0)
+        win._update_installed_selected_state()
+        assert win.inst_selection.get_selected_item() is not None
+        assert win.inst_selection_bar.get_reveal_child() is True
+
+        handled = win._handle_escape()
+        assert handled is True
+        assert win.inst_selection.get_selected_item() is None
+        assert win.inst_selection_bar.get_reveal_child() is False
+    finally:
+        win.destroy()
+
+
+def test_history_clear_search_refreshes_immediately():
+    _Gtk, _Adw, win = _create_window()
+    from ulum.gui.models import HistoryItem
+
+    try:
+        win.hist_store.splice(
+            0,
+            win.hist_store.get_n_items(),
+            [
+                HistoryItem(
+                    row_id="1",
+                    kind="UPDATE",
+                    target="apt:curl",
+                    status="success",
+                    date="2026-12-25 10:00:00",
+                )
+            ],
+        )
+        win.hist_search.set_text("no-match-xyz")
+        win.hist_search.emit("search-changed")
+        assert win.hist_sort_model.get_n_items() == 0
+        assert win.hist_stack.get_visible_child_name() == "filtered_empty"
+
+        # Click Clear Search WITHOUT manually emitting search-changed afterwards.
+        win.btn_hist_clear_search.emit("clicked")
+        assert win.hist_search.get_text() == ""
+        assert win.hist_sort_model.get_n_items() == 1
+        assert win.hist_stack.get_visible_child_name() == "list"
+    finally:
+        win.destroy()
+
+
+def test_history_row_activated_opens_dialog_for_failure_status(monkeypatch):
+    Gtk, Adw, win = _create_window()
+    from ulum.gui.models import HistoryItem
+
+    try:
+        win.hist_store.splice(
+            0,
+            win.hist_store.get_n_items(),
+            [
+                HistoryItem(
+                    row_id="99",
+                    kind="UPDATE",
+                    target="apt:badpkg",
+                    status="failure",
+                    date="2026-12-25 10:00:00",
+                    error_summary="dpkg exited with error",
+                    exit_code=1,
+                )
+            ],
+        )
+        win.hist_filter.changed(Gtk.FilterChange.DIFFERENT)
+        win._sync_history_stack_state()
+
+        presented = []
+        monkeypatch.setattr(
+            Adw.Dialog,
+            "present",
+            lambda self_dlg, parent=None: presented.append((self_dlg, parent)),
+        )
+        win.hist_view.emit("activate", 0)
+        assert len(presented) == 1
     finally:
         win.destroy()
