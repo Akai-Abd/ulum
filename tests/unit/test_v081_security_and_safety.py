@@ -243,3 +243,163 @@ def test_process_fails_closed_when_helper_exists_and_command_unmapped(tmp_path: 
          patch.dict(os.environ, {**env_clean, "ULUM_ALLOW_DIRECT_PKEXEC": "1"}, clear=True):
         cmd, _ = process._prepare_cmd_and_env(["bash", "-c", "id"], require_root=True)
         assert cmd[0] == "pkexec" and cmd[1] == "bash"
+
+
+def test_repo_copy_main_writes_validated_bytes_without_toctou_reread(tmp_path: Path):
+    src = tmp_path / "good.list"
+    valid_text = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+    src.write_text(valid_text, encoding="utf-8")
+    dst = tmp_path / "dst.list"
+    secret = tmp_path / "secret.txt"
+    secret.write_text("root:!:20000:0:99999:7:::\n", encoding="utf-8")
+
+    orig_validate = helper._validate_apt_source_content
+
+    def swap_after_validate(content: str, dst_name: str):
+        ok, err = orig_validate(content, dst_name)
+        # Simulate attacker swapping src for a symlink to a secret right after validation
+        src.unlink()
+        os.symlink(secret, src)
+        return ok, err
+
+    with patch("ulum.utils.helper._is_allowed_apt_source_target", return_value=True), \
+         patch("ulum.utils.helper._validate_apt_source_content", side_effect=swap_after_validate), \
+         patch("ulum.utils.helper.subprocess.run", side_effect=AssertionError("cp must not re-read src")):
+        rc = helper.main(["repo-copy", str(src), str(dst)])
+
+    assert rc == 0
+    assert dst.read_text(encoding="utf-8") == valid_text
+
+
+def test_deb_install_main_uses_private_staged_copy_against_toctou(tmp_path: Path):
+    safe_dir = tmp_path / "safe"
+    safe_dir.mkdir(mode=0o700)
+    ulum_deb = _build_minimal_deb(safe_dir, "ulum", "ulum_0.8.1_all.deb")
+    evil_deb = _build_minimal_deb(safe_dir, "evil", "evil_0.8.1_all.deb")
+    seen_install_cmds = []
+    seen_dpkg_paths = []
+    real_run = subprocess.run
+
+    def intercept_run(cmd, *args, **kwargs):
+        if cmd[0] == "dpkg-deb":
+            seen_dpkg_paths.append(cmd[2])
+            res = real_run(cmd, *args, **kwargs)
+            # Simulate attacker swapping the original path with evil.deb after metadata check
+            ulum_deb.unlink()
+            os.symlink(evil_deb, ulum_deb)
+            return res
+        if cmd[0] == "apt-get":
+            seen_install_cmds.append(list(cmd))
+            staged_path = Path(cmd[-1])
+            assert staged_path.exists()
+            assert (staged_path.parent.stat().st_mode & 0o777) == 0o700
+            assert (staged_path.stat().st_mode & 0o777) == 0o600
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("ulum.utils.helper.subprocess.run", side_effect=intercept_run), \
+         patch("ulum.utils.helper.shutil.which", return_value="/usr/bin/apt-get"):
+        rc = helper.main(["deb-install", str(ulum_deb)])
+
+    assert rc == 0
+    assert len(seen_dpkg_paths) == 1
+    assert len(seen_install_cmds) == 1
+    staged_arg = seen_install_cmds[0][-1]
+    assert staged_arg != str(ulum_deb)
+    assert staged_arg == seen_dpkg_paths[0]
+    assert not Path(staged_arg).parent.exists()
+
+
+def test_rm_stale_lock_fails_closed_when_fuser_exits_zero_with_empty_stdout():
+    lock = "/var/lib/dpkg/lock-frontend"
+
+    def fake_fuser_empty_zero(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, "   \n", "")
+
+    with patch("ulum.utils.helper.os.path.islink", return_value=False), \
+         patch("ulum.utils.helper.os.path.exists", return_value=True), \
+         patch("ulum.utils.helper.shutil.which", return_value="/usr/bin/fuser"), \
+         patch("ulum.utils.helper.subprocess.run", side_effect=fake_fuser_empty_zero):
+        cmd, _, err = helper.resolve_helper_command(["rm-stale-lock", lock])
+        assert cmd is None and err
+
+
+def test_repo_copy_rejects_tmpdir_root_bypass(tmp_path: Path):
+    outside_dir = Path.home() / ".ulum_test_tmpdir_root"
+    outside_dir.mkdir(exist_ok=True)
+    outside_file = outside_dir / "valid.list"
+    try:
+        outside_file.write_text("deb http://archive.ubuntu.com/ubuntu noble main\n", encoding="utf-8")
+        with patch("ulum.utils.helper.tempfile.gettempdir", return_value="/"):
+            cmd, _, err = helper.resolve_helper_command(
+                ["repo-copy", str(outside_file), "/etc/apt/sources.list.d/test.list"]
+            )
+            assert cmd is None and err
+    finally:
+        outside_file.unlink(missing_ok=True)
+        if outside_dir.exists():
+            outside_dir.rmdir()
+
+
+def test_repo_copy_allows_real_world_deb822_fields_and_mirror_schemes_and_rejects_bad_types_continuation(tmp_path: Path):
+    src_sources = tmp_path / "distro.sources"
+    src_sources.write_text(
+        "X-Repolib-Name: Ubuntu Archive\n"
+        "Types: deb deb-src\n"
+        "URIs: mirror+https://mirrors.ubuntu.com/mirrors.txt mirror+file:/etc/apt/mirrors\n"
+        "Suites: noble\n"
+        "Components: main\n"
+        "Snapshot: 20261201T000000Z\n"
+        "PDiffs: yes\n"
+        "Check-Valid-Until: yes\n"
+        "Check-Date: yes\n"
+        "Allow-Insecure: no\n"
+        "Allow-Weak: no\n"
+        "Allow-Downgrade-To-Insecure: no\n"
+        "Date-Max-Future: 10\n"
+        "InRelease-Path: InRelease\n",
+        encoding="utf-8",
+    )
+    cmd, _, err = helper.resolve_helper_command(
+        ["repo-copy", str(src_sources), "/etc/apt/sources.list.d/distro.sources"]
+    )
+    assert cmd == ["cp", str(src_sources), "/etc/apt/sources.list.d/distro.sources"] and err == ""
+
+    src_list = tmp_path / "mirror.list"
+    src_list.write_text("deb mirror+https://mirrors.ubuntu.com/mirrors.txt noble main\n", encoding="utf-8")
+    cmd, _, err = helper.resolve_helper_command(
+        ["repo-copy", str(src_list), "/etc/apt/sources.list.d/mirror.list"]
+    )
+    assert cmd == ["cp", str(src_list), "/etc/apt/sources.list.d/mirror.list"] and err == ""
+
+    bad_types = tmp_path / "bad_types.sources"
+    bad_types.write_text(
+        "Types: deb\n"
+        " arbitrary-garbage\n"
+        "URIs: https://archive.ubuntu.com/ubuntu\n"
+        "Suites: noble\n"
+        "Components: main\n",
+        encoding="utf-8",
+    )
+    cmd, _, err = helper.resolve_helper_command(
+        ["repo-copy", str(bad_types), "/etc/apt/sources.list.d/bad_types.sources"]
+    )
+    assert cmd is None and err
+
+
+def test_deb_install_rejects_ancestor_symlink_and_world_writable_ancestor(tmp_path: Path):
+    real_world = tmp_path / "real_world"
+    real_world.mkdir()
+    os.chmod(real_world, 0o777)
+    sub = real_world / "subdir"
+    sub.mkdir(mode=0o755)
+    os.chmod(sub, 0o755)
+    deb_in_world_ancestor = _build_minimal_deb(sub, "ulum", "ulum_wa_0.8.1_all.deb")
+    cmd, _, err = helper.resolve_helper_command(["deb-install", str(deb_in_world_ancestor)])
+    assert cmd is None and err
+
+    link_parent = tmp_path / "sym_ancestor"
+    os.symlink(real_world, link_parent)
+    deb_via_sym_ancestor = link_parent / "subdir" / "ulum_wa_0.8.1_all.deb"
+    cmd, _, err = helper.resolve_helper_command(["deb-install", str(deb_via_sym_ancestor)])
+    assert cmd is None and err
