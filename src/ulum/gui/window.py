@@ -307,6 +307,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._ignored_leftover_rows: List[Gtk.Widget] = []
         self._active_fetches: set[str] = set()
         self._syncing_nav = False
+        self._revert_in_progress = False
         self._current_view_id = "home"
         self._home_grid_cols = 0
         self._shortcuts_window: Optional[Gtk.ShortcutsWindow] = None
@@ -1716,6 +1717,8 @@ class MainWindow(Adw.ApplicationWindow):
                 health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Security update cancelled.")
+                    if health_warning:
+                        show_info_dialog(self, "Update Cancelled", f"Update cancelled.\n\n{health_warning}")
                     return
                 if health_warning:
                     self.toast("New failed systemd unit(s) detected after update.")
@@ -1836,6 +1839,8 @@ class MainWindow(Adw.ApplicationWindow):
                 health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Update cancelled.")
+                    if health_warning:
+                        show_info_dialog(self, "Update Cancelled", f"Update cancelled.\n\n{health_warning}")
                     return
                 if health_warning:
                     self.toast("New failed systemd unit(s) detected after update.")
@@ -1935,6 +1940,8 @@ class MainWindow(Adw.ApplicationWindow):
                 health_warning = self._format_health_diff_warning(health_diff)
                 if self._is_cancelled_result(results):
                     self.toast("Update cancelled.")
+                    if health_warning:
+                        show_info_dialog(self, "Update Cancelled", f"Update cancelled.\n\n{health_warning}")
                     return
                 if health_warning:
                     self.toast("New failed systemd unit(s) detected after update.")
@@ -2814,6 +2821,9 @@ class MainWindow(Adw.ApplicationWindow):
     def _sync_history_revert_button(self) -> None:
         if not hasattr(self, "btn_hist_revert"):
             return
+        if getattr(self, "_revert_in_progress", False):
+            self.btn_hist_revert.set_sensitive(False)
+            return
         if not (hasattr(self, "btn_hist_upd") and self.btn_hist_upd.get_active()):
             self.btn_hist_revert.set_sensitive(False)
             return
@@ -2823,6 +2833,8 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _on_history_revert_clicked(self, _btn: Any = None) -> None:
+        if getattr(self, "_revert_in_progress", False):
+            return
         if not (hasattr(self, "btn_hist_upd") and self.btn_hist_upd.get_active()):
             return
         item = self.hist_selection.get_selected_item() if hasattr(self, "hist_selection") else None
@@ -2833,25 +2845,34 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         def on_confirm() -> None:
+            if getattr(self, "_revert_in_progress", False):
+                return
+
             def task():
                 return self.orchestrator.revert_update(history_id, dry_run=False)
 
             def done(res, error):
-                self.reload_history_data()
-                if error:
-                    show_error_dialog(self, "Revert Failed", str(error))
-                elif res is None:
-                    show_error_dialog(
-                        self, "Revert Failed", "No result returned from revert operation."
-                    )
-                elif res.success:
-                    self.toast(f"Reverted {item.kind}:{item.target} (history #{history_id}).")
-                elif res.exit_code == 0 and res.stdout:
-                    show_info_dialog(self, "Manual Downgrade Required", res.stdout)
-                else:
-                    err_msg = res.error_summary or res.stderr or "Revert failed."
-                    show_error_dialog(self, "Revert Failed", err_msg)
+                try:
+                    self.reload_history_data()
+                    if error:
+                        show_error_dialog(self, "Revert Failed", str(error))
+                    elif res is None:
+                        show_error_dialog(
+                            self, "Revert Failed", "No result returned from revert operation."
+                        )
+                    elif res.success:
+                        self.toast(f"Reverted {item.kind}:{item.target} (history #{history_id}).")
+                    elif res.exit_code == 0 and res.stdout:
+                        show_info_dialog(self, "Manual Downgrade Required", res.stdout)
+                    else:
+                        err_msg = res.error_summary or res.stderr or "Revert failed."
+                        show_error_dialog(self, "Revert Failed", err_msg)
+                finally:
+                    self._revert_in_progress = False
+                    self._sync_history_revert_button()
 
+            self._revert_in_progress = True
+            self._sync_history_revert_button()
             self.run_in_background(task, done)
 
         show_confirm_dialog(

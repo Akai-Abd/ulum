@@ -181,7 +181,13 @@ class SnapAdapter(BaseAdapter):
 
     def get_active_revision(self, package_id: str) -> Optional[str]:
         """Return the currently active numeric revision for a Snap package, or None."""
-        if not self.is_available() or not package_id:
+        if (
+            not self.is_available()
+            or not package_id
+            or package_id.startswith("-")
+            or "\n" in package_id
+            or "\r" in package_id
+        ):
             return None
         try:
             res = run_cmd(["snap", "list", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=15)
@@ -192,17 +198,12 @@ class SnapAdapter(BaseAdapter):
         lines = (getattr(res, "stdout", "") or "").splitlines()
         if len(lines) <= 1:
             return None
-        first_data: Optional[List[str]] = None
         for line in lines[1:]:
             parts = line.split()
             if len(parts) < 3:
                 continue
-            if first_data is None:
-                first_data = parts
             if parts[0] == package_id:
                 return parts[2] if parts[2].isdigit() else None
-        if first_data is not None:
-            return first_data[2] if first_data[2].isdigit() else None
         return None
 
     def revert_package(self, package_id: str) -> ExecutionResult:

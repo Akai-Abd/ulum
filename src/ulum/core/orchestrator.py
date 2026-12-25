@@ -3,6 +3,7 @@ import datetime
 import inspect
 import json
 import os
+import shlex
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -612,224 +613,225 @@ class Orchestrator:
             else:
                 targets = sec_targets
 
-        if targets:
-            # Group target package IDs by source
-            grouped: Dict[str, List[str]] = {}
-            for t in targets:
-                if ":" in t:
-                    src, pkg = t.split(":", 1)
-                else:
-                    app = self.repo.get_application_by_id(t)
-                    src, pkg = (app.source.value, app.package_id) if app else ("apt", t)
-                grouped.setdefault(src, []).append(pkg)
-
-            for src, pkgs in grouped.items():
-                adapter = self.adapters.get(src)
-                if not adapter or not adapter.is_available():
-                    reason = (
-                        f"Unknown package source '{src}'"
-                        if not adapter
-                        else f"Adapter '{src}' is not available on this system"
-                    )
-                    res = ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)
-                    results.append((src, res))
-                    continue
-                if adapter and adapter.is_available():
-                    pending_snap = _snapshot_pending(src)
-                    resolved_pkg_scopes = {pkg: _resolve_scope(src, pkg) for pkg in pkgs}
-                    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    rollback_by_pkg: Dict[str, Dict[str, Any]] = {}
-                    if dry_run:
-                        cmd = adapter.build_update_command(pkgs)
-                        res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+        try:
+            if targets:
+                # Group target package IDs by source
+                grouped: Dict[str, List[str]] = {}
+                for t in targets:
+                    if ":" in t:
+                        src, pkg = t.split(":", 1)
                     else:
-                        if baseline is None:
-                            baseline = capture_system_baseline()
-                        for pkg in pkgs:
-                            pkg_scope = resolved_pkg_scopes.get(pkg)
-                            pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
-                            if not pkg_scope and pending_row:
-                                pkg_scope = pending_row.get("source_scope")
-                            rollback_by_pkg[pkg] = _capture_rollback_meta(adapter, src, pkg, pkg_scope)
-                        if on_line:
-                            on_line(f"[{src.upper()}] Updating {', '.join(pkgs)}...")
-                        ran_any_live = True
-                        res = _invoke_execute(adapter, pkgs)
-                    finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    if not dry_run:
-                        if res.success:
-                            for pkg in pkgs:
-                                self.repo.delete_update(src, pkg, scope=resolved_pkg_scopes.get(pkg))
-                        for pkg in pkgs:
-                            pkg_scope = resolved_pkg_scopes.get(pkg)
-                            pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
-                            if not pkg_scope and pending_row:
-                                pkg_scope = pending_row.get("source_scope")
-                            prev_ver = pending_row.get("current_version") if pending_row else None
-                            new_ver = pending_row.get("available_version") if pending_row else None
-                            if prev_ver is None:
-                                try:
-                                    app_rec = self.repo.get_application_by_id(f"{src}:{pkg}", scope=pkg_scope)
-                                    if app_rec:
-                                        prev_ver = app_rec.installed_version
-                                        if not pkg_scope:
-                                            pkg_scope = app_rec.source_scope.value
-                                except Exception:
-                                    pass
-                            self.repo.record_update_history(
-                                source=src,
-                                package_id=pkg,
-                                previous_version=prev_ver,
-                                new_version=new_ver,
-                                status="success" if res.success else "failed",
-                                exit_code=res.exit_code,
-                                started_at=started,
-                                finished_at=finished,
-                                error_summary=res.error_summary,
-                                metadata_json=_build_update_metadata(
-                                    pkg_scope,
-                                    pending_row,
-                                    rollback_meta=rollback_by_pkg.get(pkg),
-                                ),
-                            )
-                            self.repo.record_operation_history(
-                                operation_type="update",
-                                target_id=f"{src}:{pkg}",
-                                source=src,
-                                status="success" if res.success else "failed",
-                                exit_code=res.exit_code,
-                                approved_plan_summary=f"Update {src}:{pkg}",
-                                started_at=started,
-                                finished_at=finished,
-                                error_summary=res.error_summary,
-                            )
-                    results.append((src, res))
-        else:
-            sources_to_run = [source] if source else list(active_adapters.keys())
-            cache_stale = self._is_update_cache_stale()
-            for src in sources_to_run:
-                adapter = self.adapters.get(src)
-                if not adapter or not adapter.is_available():
-                    if source is not None:
+                        app = self.repo.get_application_by_id(t)
+                        src, pkg = (app.source.value, app.package_id) if app else ("apt", t)
+                    grouped.setdefault(src, []).append(pkg)
+
+                for src, pkgs in grouped.items():
+                    adapter = self.adapters.get(src)
+                    if not adapter or not adapter.is_available():
                         reason = (
                             f"Unknown package source '{src}'"
                             if not adapter
                             else f"Adapter '{src}' is not available on this system"
                         )
-                        results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
-                    continue
-                if adapter and adapter.is_available():
-                    src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
-                    pkg_scopes: Dict[str, Optional[str]] = {}
-                    bulk_rows: List[dict] = []
-                    if src_excluded:
-                        cached_src = [] if cache_stale else self.repo.get_updates(source=src)
-                        if cached_src:
-                            pkgs = []
-                            cached_snap: Dict[Tuple[str, str], dict] = {}
-                            for u in cached_src:
-                                if f"{src}:{u['package_id']}" not in src_excluded:
-                                    scope_val = u.get("source_scope") or "system"
-                                    pkgs.append(u["package_id"])
-                                    pkg_scopes[u["package_id"]] = u.get("source_scope")
-                                    cached_snap[(scope_val, u["package_id"])] = u
-                            bulk_rows = list(cached_snap.values())
+                        res = ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)
+                        results.append((src, res))
+                        continue
+                    if adapter and adapter.is_available():
+                        pending_snap = _snapshot_pending(src)
+                        resolved_pkg_scopes = {pkg: _resolve_scope(src, pkg) for pkg in pkgs}
+                        started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        rollback_by_pkg: Dict[str, Dict[str, Any]] = {}
+                        if dry_run:
+                            cmd = adapter.build_update_command(pkgs)
+                            res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
                         else:
-                            live_upds = adapter.check_updates(refresh=False)
-                            pkgs = []
-                            fresh_snap: Dict[Tuple[str, str], dict] = {}
-                            for u in live_upds:
-                                if (getattr(u, "update_status", "available") or "available") != "available":
-                                    continue
-                                if u.application.qualified_id not in src_excluded:
-                                    scope_val = u.application.source_scope.value
-                                    pkgs.append(u.application.package_id)
-                                    pkg_scopes[u.application.package_id] = scope_val
-                                    fresh_snap[(scope_val, u.application.package_id)] = {
-                                        "source": src,
-                                        "source_scope": scope_val,
-                                        "package_id": u.application.package_id,
-                                        "current_version": u.application.installed_version,
-                                        "available_version": u.available_version,
-                                        "urgency": getattr(u, "urgency", "Unknown"),
-                                    }
-                            bulk_rows = list(fresh_snap.values())
-                        if not pkgs:
-                            continue
-                    else:
-                        pkgs = None
-                        bulk_rows = [] if cache_stale else list(_snapshot_pending(src).values())
-                    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    bulk_rollback: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
-                    if dry_run:
-                        cmd = adapter.build_update_command(pkgs)
-                        res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
-                    else:
-                        if baseline is None:
-                            baseline = capture_system_baseline()
-                        for row in bulk_rows:
-                            r_scope = row.get("source_scope")
-                            r_pkg = row["package_id"]
-                            bulk_rollback[(r_scope, r_pkg)] = _capture_rollback_meta(adapter, src, r_pkg, r_scope)
-                        if on_line:
-                            on_line(f"[{src.upper()}] Running bulk update...")
-                        ran_any_live = True
-                        res = _invoke_execute(adapter, pkgs)
-                    finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    if not dry_run:
-                        if res.success:
-                            if pkgs is not None:
+                            if baseline is None:
+                                baseline = capture_system_baseline()
+                            for pkg in pkgs:
+                                pkg_scope = resolved_pkg_scopes.get(pkg)
+                                pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
+                                if not pkg_scope and pending_row:
+                                    pkg_scope = pending_row.get("source_scope")
+                                rollback_by_pkg[pkg] = _capture_rollback_meta(adapter, src, pkg, pkg_scope)
+                            if on_line:
+                                on_line(f"[{src.upper()}] Updating {', '.join(pkgs)}...")
+                            ran_any_live = True
+                            res = _invoke_execute(adapter, pkgs)
+                        finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        if not dry_run:
+                            if res.success:
                                 for pkg in pkgs:
-                                    self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
-                            else:
-                                self.repo.delete_updates_by_source(src, update_status="available")
-                        if bulk_rows:
-                            for row in bulk_rows:
-                                r_scope = row.get("source_scope")
-                                r_pkg = row["package_id"]
+                                    self.repo.delete_update(src, pkg, scope=resolved_pkg_scopes.get(pkg))
+                            for pkg in pkgs:
+                                pkg_scope = resolved_pkg_scopes.get(pkg)
+                                pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
+                                if not pkg_scope and pending_row:
+                                    pkg_scope = pending_row.get("source_scope")
+                                prev_ver = pending_row.get("current_version") if pending_row else None
+                                new_ver = pending_row.get("available_version") if pending_row else None
+                                if prev_ver is None:
+                                    try:
+                                        app_rec = self.repo.get_application_by_id(f"{src}:{pkg}", scope=pkg_scope)
+                                        if app_rec:
+                                            prev_ver = app_rec.installed_version
+                                            if not pkg_scope:
+                                                pkg_scope = app_rec.source_scope.value
+                                    except Exception:
+                                        pass
                                 self.repo.record_update_history(
                                     source=src,
-                                    package_id=r_pkg,
-                                    previous_version=row.get("current_version"),
-                                    new_version=row.get("available_version"),
+                                    package_id=pkg,
+                                    previous_version=prev_ver,
+                                    new_version=new_ver,
                                     status="success" if res.success else "failed",
                                     exit_code=res.exit_code,
                                     started_at=started,
                                     finished_at=finished,
                                     error_summary=res.error_summary,
                                     metadata_json=_build_update_metadata(
-                                        r_scope,
-                                        row,
-                                        rollback_meta=bulk_rollback.get((r_scope, r_pkg)),
+                                        pkg_scope,
+                                        pending_row,
+                                        rollback_meta=rollback_by_pkg.get(pkg),
                                     ),
                                 )
+                                self.repo.record_operation_history(
+                                    operation_type="update",
+                                    target_id=f"{src}:{pkg}",
+                                    source=src,
+                                    status="success" if res.success else "failed",
+                                    exit_code=res.exit_code,
+                                    approved_plan_summary=f"Update {src}:{pkg}",
+                                    started_at=started,
+                                    finished_at=finished,
+                                    error_summary=res.error_summary,
+                                )
+                        results.append((src, res))
+            else:
+                sources_to_run = [source] if source else list(active_adapters.keys())
+                cache_stale = self._is_update_cache_stale()
+                for src in sources_to_run:
+                    adapter = self.adapters.get(src)
+                    if not adapter or not adapter.is_available():
+                        if source is not None:
+                            reason = (
+                                f"Unknown package source '{src}'"
+                                if not adapter
+                                else f"Adapter '{src}' is not available on this system"
+                            )
+                            results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
+                        continue
+                    if adapter and adapter.is_available():
+                        src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
+                        pkg_scopes: Dict[str, Optional[str]] = {}
+                        bulk_rows: List[dict] = []
+                        if src_excluded:
+                            cached_src = [] if cache_stale else self.repo.get_updates(source=src)
+                            if cached_src:
+                                pkgs = []
+                                cached_snap: Dict[Tuple[str, str], dict] = {}
+                                for u in cached_src:
+                                    if f"{src}:{u['package_id']}" not in src_excluded:
+                                        scope_val = u.get("source_scope") or "system"
+                                        pkgs.append(u["package_id"])
+                                        pkg_scopes[u["package_id"]] = u.get("source_scope")
+                                        cached_snap[(scope_val, u["package_id"])] = u
+                                bulk_rows = list(cached_snap.values())
+                            else:
+                                live_upds = adapter.check_updates(refresh=False)
+                                pkgs = []
+                                fresh_snap: Dict[Tuple[str, str], dict] = {}
+                                for u in live_upds:
+                                    if (getattr(u, "update_status", "available") or "available") != "available":
+                                        continue
+                                    if u.application.qualified_id not in src_excluded:
+                                        scope_val = u.application.source_scope.value
+                                        pkgs.append(u.application.package_id)
+                                        pkg_scopes[u.application.package_id] = scope_val
+                                        fresh_snap[(scope_val, u.application.package_id)] = {
+                                            "source": src,
+                                            "source_scope": scope_val,
+                                            "package_id": u.application.package_id,
+                                            "current_version": u.application.installed_version,
+                                            "available_version": u.available_version,
+                                            "urgency": getattr(u, "urgency", "Unknown"),
+                                        }
+                                bulk_rows = list(fresh_snap.values())
+                            if not pkgs:
+                                continue
                         else:
-                            self.repo.record_update_history(
+                            pkgs = None
+                            bulk_rows = [] if cache_stale else list(_snapshot_pending(src).values())
+                        started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        bulk_rollback: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+                        if dry_run:
+                            cmd = adapter.build_update_command(pkgs)
+                            res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                        else:
+                            if baseline is None:
+                                baseline = capture_system_baseline()
+                            for row in bulk_rows:
+                                r_scope = row.get("source_scope")
+                                r_pkg = row["package_id"]
+                                bulk_rollback[(r_scope, r_pkg)] = _capture_rollback_meta(adapter, src, r_pkg, r_scope)
+                            if on_line:
+                                on_line(f"[{src.upper()}] Running bulk update...")
+                            ran_any_live = True
+                            res = _invoke_execute(adapter, pkgs)
+                        finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        if not dry_run:
+                            if res.success:
+                                if pkgs is not None:
+                                    for pkg in pkgs:
+                                        self.repo.delete_update(src, pkg, scope=pkg_scopes.get(pkg) or _resolve_scope(src, pkg))
+                                else:
+                                    self.repo.delete_updates_by_source(src, update_status="available")
+                            if bulk_rows:
+                                for row in bulk_rows:
+                                    r_scope = row.get("source_scope")
+                                    r_pkg = row["package_id"]
+                                    self.repo.record_update_history(
+                                        source=src,
+                                        package_id=r_pkg,
+                                        previous_version=row.get("current_version"),
+                                        new_version=row.get("available_version"),
+                                        status="success" if res.success else "failed",
+                                        exit_code=res.exit_code,
+                                        started_at=started,
+                                        finished_at=finished,
+                                        error_summary=res.error_summary,
+                                        metadata_json=_build_update_metadata(
+                                            r_scope,
+                                            row,
+                                            rollback_meta=bulk_rollback.get((r_scope, r_pkg)),
+                                        ),
+                                    )
+                            else:
+                                self.repo.record_update_history(
+                                    source=src,
+                                    package_id="<bulk>",
+                                    previous_version=None,
+                                    new_version=None,
+                                    status="success" if res.success else "failed",
+                                    exit_code=res.exit_code,
+                                    started_at=started,
+                                    finished_at=finished,
+                                    error_summary=res.error_summary,
+                                )
+                            self.repo.record_operation_history(
+                                operation_type="update",
+                                target_id=f"{src}:<bulk>",
                                 source=src,
-                                package_id="<bulk>",
-                                previous_version=None,
-                                new_version=None,
                                 status="success" if res.success else "failed",
                                 exit_code=res.exit_code,
+                                approved_plan_summary=f"Bulk update {src}",
                                 started_at=started,
                                 finished_at=finished,
                                 error_summary=res.error_summary,
                             )
-                        self.repo.record_operation_history(
-                            operation_type="update",
-                            target_id=f"{src}:<bulk>",
-                            source=src,
-                            status="success" if res.success else "failed",
-                            exit_code=res.exit_code,
-                            approved_plan_summary=f"Bulk update {src}",
-                            started_at=started,
-                            finished_at=finished,
-                            error_summary=res.error_summary,
-                        )
-                    results.append((src, res))
-
-        if ran_any_live and baseline is not None:
-            self._last_health_diff = compute_health_diff(baseline, capture_system_baseline())
+                        results.append((src, res))
+        finally:
+            if ran_any_live and baseline is not None:
+                self._last_health_diff = compute_health_diff(baseline, capture_system_baseline())
 
         return results
 
@@ -897,7 +899,8 @@ class Orchestrator:
                 else:
                     res = adapter.revert_to_commit(pkg, str(prev_commit), scope=scope)
         elif source == "apt":
-            pkg_base = pkg.split(":", 1)[0]
+            pkg_base, _, pkg_arch = pkg.partition(":")
+            allowed_suffixes = (f"_{pkg_arch}.deb", "_all.deb") if pkg_arch else (".deb",)
             cached_debs: List[Path] = []
             if prev_ver:
                 prefix = f"{pkg_base}_{prev_ver.replace(':', '%3a')}_"
@@ -907,7 +910,7 @@ class Orchestrator:
                         for entry in _APT_CACHE_DIR.iterdir()
                         if (
                             entry.name.startswith(prefix)
-                            and entry.name.endswith(".deb")
+                            and entry.name.endswith(allowed_suffixes)
                             and not entry.is_symlink()
                             and entry.is_file()
                         )
@@ -920,9 +923,9 @@ class Orchestrator:
             ]
             if cached_debs:
                 lines.append(f"Cached package found: {cached_debs[0]}")
-                lines.append(f"Manual command: sudo apt-get install --allow-downgrades {cached_debs[0]}")
+                lines.append(f"Manual command: sudo apt-get install --allow-downgrades {shlex.quote(str(cached_debs[0]))}")
             elif prev_ver:
-                lines.append(f"Manual command: sudo apt-get install {pkg}={prev_ver}")
+                lines.append(f"Manual command: sudo apt-get install {shlex.quote(f'{pkg}={prev_ver}')}")
             else:
                 lines.append(f"No previous version recorded for '{pkg}'.")
 

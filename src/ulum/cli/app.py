@@ -7,6 +7,7 @@ import shutil
 import sys
 from typing import Optional
 import typer
+from rich.markup import escape as rich_escape
 from rich.prompt import Confirm
 from ulum import __version__
 from ulum.cli.display import (
@@ -498,9 +499,10 @@ def update_cmd(
     if not dry_run:
         diff = getattr(orc, "_last_health_diff", None)
         if isinstance(diff, dict) and diff.get("has_regression"):
-            units = ", ".join(str(u) for u in (diff.get("new_failed_units") or []))
+            units = ", ".join(rich_escape(str(u)) for u in (diff.get("new_failed_units") or []))
+            detail = f": {units}" if units else "."
             console.print(
-                f"[bold yellow]⚠ Health Check Warning:[/bold yellow] New failed systemd unit(s) detected after update: {units}"
+                f"[bold yellow]⚠ Health Check Warning:[/bold yellow] New failed systemd unit(s) detected after update{detail}"
             )
     if not dry_run and had_success:
         try:
@@ -799,9 +801,9 @@ def revert_cmd(
     orc = get_orchestrator()
     res = orc.revert_update(history_id, dry_run=dry_run)
     if res.stdout:
-        console.print(res.stdout)
+        console.print(res.stdout, markup=False)
     if not res.success:
-        msg = res.error_summary or res.stderr or "Revert failed."
+        msg = rich_escape(str(res.error_summary or res.stderr or "Revert failed."))
         if res.exit_code == 0:
             console.print(f"[bold yellow]{msg}[/bold yellow]")
             raise typer.Exit(code=0)

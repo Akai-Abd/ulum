@@ -1124,3 +1124,426 @@ def test_gui_update_selected_aggregates_health_diff_single_dialog_and_clears_sta
         if "display" in str(e).lower():
             pytest.skip(f"GTK4 display not available: {e}")
         raise
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 final-review hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def test_snap_adapter_rejects_bad_ids_and_non_matching_list_rows():
+    from ulum.adapters.snap import SnapAdapter
+
+    adapter = SnapAdapter()
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch("ulum.adapters.snap.run_cmd") as mock_run,
+    ):
+        for bad_id in ("", "-bad", "foo\nbar", "foo\rbar"):
+            assert adapter.get_active_revision(bad_id) is None
+        mock_run.assert_not_called()
+
+    # Non-matching snap list row must NOT fall back to first_data
+    mismatched_out = (
+        "Name     Version  Rev   Tracking       Publisher  Notes\n"
+        "other    1.0      9999  latest/stable  other      -\n"
+    )
+    with (
+        patch.object(adapter, "is_available", return_value=True),
+        patch(
+            "ulum.adapters.snap.run_cmd",
+            return_value=subprocess.CompletedProcess(["snap"], 0, mismatched_out, ""),
+        ),
+    ):
+        assert adapter.get_active_revision("firefox") is None
+
+    # revert_package("-bad") returns failure without invoking run_cmd
+    with patch("ulum.adapters.snap.run_cmd") as mock_revert_run:
+        res_bad = adapter.revert_package("-bad")
+    assert res_bad.success is False and res_bad.exit_code == 2
+    mock_revert_run.assert_not_called()
+
+
+def test_orchestrator_execute_updates_computes_health_diff_on_mid_run_exception(tmp_path):
+    from unittest.mock import MagicMock
+    import pytest
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "mid_exc.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    orc.adapters["snap"].is_available = MagicMock(return_value=True)
+    orc.adapters["snap"].get_active_revision = MagicMock(return_value="100")
+    orc.adapters["snap"].execute_update = MagicMock(return_value=ExecutionResult(True, 0, "ok"))
+
+    orc.adapters["flatpak"].is_available = MagicMock(return_value=True)
+    orc.adapters["flatpak"].get_active_commit = MagicMock(return_value="a" * 64)
+    orc.adapters["flatpak"].execute_update = MagicMock(side_effect=RuntimeError("boom on source 2"))
+
+    baselines = [
+        {"failed_units": ["old.service"], "running_kernel": "6.8.0-49-generic"},
+        {"failed_units": ["old.service", "new-crash.service"], "running_kernel": "6.8.0-49-generic"},
+    ]
+    with (
+        patch("ulum.core.orchestrator.capture_system_baseline", side_effect=baselines),
+        pytest.raises(RuntimeError, match="boom on source 2"),
+    ):
+        orc.execute_updates(
+            targets=["snap:firefox", "flatpak:org.test.App"],
+            dry_run=False,
+        )
+
+    assert orc._last_health_diff == {
+        "new_failed_units": ["new-crash.service"],
+        "resolved_units": [],
+        "kernel_changed": False,
+        "has_regression": True,
+    }
+
+
+def test_orchestrator_apt_multiarch_cache_and_shlex_quote(tmp_path):
+    import shlex
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "multiarch.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    cache_dir = tmp_path / "apt cache dir"
+    cache_dir.mkdir()
+    amd64_deb = cache_dir / "curl_8.5.0-1_amd64.deb"
+    amd64_deb.write_bytes(b"amd64")
+
+    i386_id = repo.record_update_history(
+        "apt", "curl:i386", "8.5.0-1", "8.6.0-1", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+    special_id = repo.record_update_history(
+        "apt", "badpkg;echo", "1.0$(id)", "2.0", "success", 0,
+        "2026-12-25T00:00:00Z", "2026-12-25T00:01:00Z",
+    )
+
+    with (
+        patch("ulum.core.orchestrator._APT_CACHE_DIR", cache_dir),
+        patch("ulum.core.orchestrator.KernelCleaner.detect_snapshot_tool", return_value=None),
+    ):
+        # curl:i386 must NOT match curl_8.5.0-1_amd64.deb
+        res_no_match = orc.revert_update(i386_id, dry_run=True)
+        assert str(amd64_deb) not in res_no_match.stdout
+        assert "Cached package found" not in res_no_match.stdout
+        assert f"sudo apt-get install {shlex.quote('curl:i386=8.5.0-1')}" in res_no_match.stdout
+
+        # Now add _all.deb and verify it matches
+        all_deb = cache_dir / "curl_8.5.0-1_all.deb"
+        all_deb.write_bytes(b"all")
+        res_all = orc.revert_update(i386_id, dry_run=True)
+        assert str(all_deb) in res_all.stdout
+        assert f"sudo apt-get install --allow-downgrades {shlex.quote(str(all_deb))}" in res_all.stdout
+
+        # Add exact _i386.deb (sorts after _all.deb, just confirm amd64 never appears and command quotes spaces)
+        cmd_line = next(line for line in res_all.stdout.splitlines() if line.startswith("Manual command: "))
+        parsed = shlex.split(cmd_line.removeprefix("Manual command: "))
+        assert parsed == ["sudo", "apt-get", "install", "--allow-downgrades", str(all_deb)]
+
+        # Verify _i386.deb matches when _all.deb is removed
+        all_deb.unlink()
+        i386_deb = cache_dir / "curl_8.5.0-1_i386.deb"
+        i386_deb.write_bytes(b"i386")
+        res_i386 = orc.revert_update(i386_id, dry_run=True)
+        assert str(i386_deb) in res_i386.stdout
+        assert str(amd64_deb) not in res_i386.stdout
+
+        # Verify shlex.quote protects pkg=prev_ver fallback
+        res_special = orc.revert_update(special_id, dry_run=True)
+        spec_line = next(line for line in res_special.stdout.splitlines() if line.startswith("Manual command: "))
+        assert shlex.split(spec_line.removeprefix("Manual command: ")) == [
+            "sudo",
+            "apt-get",
+            "install",
+            "badpkg;echo=1.0$(id)",
+        ]
+
+
+def test_orchestrator_bulk_execute_updates_captures_dual_scope_rollback_meta(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType, UpdateRecord
+    from ulum.core.orchestrator import Orchestrator
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "bulk_rollback.db")
+    repo = Repository(conn)
+    orc = Orchestrator(repo, UlumConfig())
+
+    sys_sha = "1" * 64
+    usr_sha = "2" * 64
+    repo.save_updates(
+        [
+            UpdateRecord(
+                application=ApplicationRecord(SourceType.FLATPAK, ScopeType.SYSTEM, "org.dup.App", "Dup", "1.0"),
+                available_version="1.1",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(SourceType.FLATPAK, ScopeType.USER, "org.dup.App", "Dup", "1.0"),
+                available_version="1.2",
+            ),
+        ]
+    )
+    repo.set_setting("last_check_at", "2099-01-01T00:00:00+00:00")
+
+    fp = orc.adapters["flatpak"]
+    fp.is_available = MagicMock(return_value=True)
+    fp.execute_update = MagicMock(return_value=ExecutionResult(True, 0, "ok"))
+    fp.get_active_commit = MagicMock(side_effect=lambda _pkg, scope="system": usr_sha if scope == "user" else sys_sha)
+
+    with (
+        patch.object(orc, "_is_update_cache_stale", return_value=False),
+        patch("ulum.core.orchestrator.capture_system_baseline", return_value={"failed_units": [], "running_kernel": "6.8"}),
+    ):
+        orc.execute_updates(targets=None, source="flatpak", dry_run=False)
+
+    hist = repo.get_update_history(limit=10)
+    by_scope = {}
+    for row in hist:
+        meta = json.loads(row["metadata_json"])
+        by_scope[meta["source_scope"]] = meta
+    assert by_scope["system"]["prev_commit"] == sys_sha
+    assert by_scope["user"]["prev_commit"] == usr_sha
+
+
+def test_cli_rich_markup_escaping_and_empty_regression_units(capsys):
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.cli.display import print_history_table
+    from ulum.core.config import UlumConfig
+    from ulum.core.models import ExecutionResult
+
+    # print_history_table escapes markup tokens in every field
+    print_history_table(
+        [
+            {
+                "id": 1,
+                "source": "[red]apt[/]",
+                "package_id": "pkg[/][bold]",
+                "previous_version": "1.0[red]",
+                "new_version": "2.0[/]",
+                "status": "failed[/red]",
+                "started_at": "2026-12-25[red]T01:00",
+            }
+        ],
+        kind="update",
+    )
+    out = capsys.readouterr().out
+    assert "[red]apt[/]" in out
+    assert "pkg[/][bold]" in out
+
+    runner = CliRunner()
+    # revert_cmd prints raw stdout with markup=False and escapes error_summary
+    with patch("ulum.cli.app.get_orchestrator") as mock_orc:
+        mock_orc.return_value.revert_update.return_value = ExecutionResult(
+            False, 1, stdout="out [red]raw[/]", stderr="[bold]err[/]", error_summary="[red]bad[/]"
+        )
+        res_rev = runner.invoke(app, ["revert", "42", "--yes"])
+    assert res_rev.exit_code == 1
+    assert "out [red]raw[/]" in res_rev.stdout
+    assert "[red]bad[/]" in res_rev.stdout
+
+    # update_cmd escapes unit names AND avoids trailing colon when new_failed_units is empty
+    with (
+        patch("ulum.cli.app.get_orchestrator") as mock_orc,
+        patch("ulum.cli.app._evaluate_preflight_safe", return_value={"warnings": [], "has_critical_warning": False}),
+        patch("ulum.cli.app.get_reboot_status", return_value={"required": False, "packages": []}),
+    ):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 0,
+            "formatted_size": "0.0 B",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.execute_updates.return_value = [("snap", ExecutionResult(True, 0, "ok"))]
+        orc._last_health_diff = {
+            "new_failed_units": ["[red]evil.service[/]"],
+            "resolved_units": [],
+            "kernel_changed": False,
+            "has_regression": True,
+        }
+        res_upd = runner.invoke(app, ["update", "snap:firefox", "--yes"])
+    assert res_upd.exit_code == 0
+    assert "[red]evil.service[/]" in res_upd.stdout
+
+    with (
+        patch("ulum.cli.app.get_orchestrator") as mock_orc,
+        patch("ulum.cli.app._evaluate_preflight_safe", return_value={"warnings": [], "has_critical_warning": False}),
+        patch("ulum.cli.app.get_reboot_status", return_value={"required": False, "packages": []}),
+    ):
+        orc = mock_orc.return_value
+        orc.config = UlumConfig(require_confirmation=False)
+        orc.get_update_download_summary.return_value = {
+            "total_bytes": 0,
+            "formatted_size": "0.0 B",
+            "is_large_download": False,
+            "warning": None,
+        }
+        orc.execute_updates.return_value = [("snap", ExecutionResult(True, 0, "ok"))]
+        orc._last_health_diff = {
+            "new_failed_units": [],
+            "resolved_units": [],
+            "kernel_changed": False,
+            "has_regression": True,
+        }
+        res_empty = runner.invoke(app, ["update", "snap:firefox", "--yes"])
+    assert res_empty.exit_code == 0
+    assert "after update." in res_empty.stdout
+    assert "after update:" not in res_empty.stdout
+
+
+def test_gui_revert_double_click_guard_and_cancel_health_warning(tmp_path):
+    import threading
+    import pytest
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.core.models import ExecutionResult
+        from ulum.gui.models import UpdateItem
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    conn = init_db(tmp_path / "revert_race.db")
+    repo = Repository(conn)
+    snap_id = repo.record_update_history(
+        "snap", "firefox", "132", "133", "success", 0, "2026-12-25T01:00:00Z", "2026-12-25T01:01:00Z"
+    )
+
+    try:
+        with (
+            patch.object(MainWindow, "_refresh_home_async"),
+            patch.object(MainWindow, "_auto_check_updates_async"),
+        ):
+            win = MainWindow()
+        try:
+            win.repo = repo
+            win.orchestrator.repo = repo
+            win.btn_hist_upd.set_active(True)
+            win.reload_history_data()
+            win.hist_selection.set_selected(0)
+            win._sync_history_revert_button()
+            assert win.btn_hist_revert.get_sensitive() is True
+
+            captured_done = []
+
+            def capture_bg(_task, done):
+                captured_done.append(done)
+
+            with (
+                patch("ulum.gui.window.show_confirm_dialog") as mock_confirm,
+                patch.object(win, "run_in_background", side_effect=capture_bg) as mock_bg,
+            ):
+                win._on_history_revert_clicked()
+                mock_confirm.assert_called_once()
+                on_confirm = mock_confirm.call_args.kwargs["on_confirm"]
+                on_confirm()
+
+                # While in flight, button is disabled and second click is ignored
+                assert win._revert_in_progress is True
+                assert win.btn_hist_revert.get_sensitive() is False
+                win._on_history_revert_clicked()
+                assert mock_confirm.call_count == 1
+                assert mock_bg.call_count == 1
+
+            # Even if reload_history_data raises inside done(), flag resets and button re-syncs
+            with (
+                patch.object(win, "reload_history_data", side_effect=RuntimeError("db boom")),
+                pytest.raises(RuntimeError, match="db boom"),
+            ):
+                captured_done[0](ExecutionResult(True, 0, "ok"), None)
+            assert win._revert_in_progress is False
+            assert win.btn_hist_revert.get_sensitive() is True
+
+            # Verify cancelled update branch still surfaces health_warning dialog for all 3 handlers
+            from ulum.core.models import ApplicationRecord, ScopeType, SourceType, UpdateRecord
+
+            repo.save_updates(
+                [
+                    UpdateRecord(
+                        application=ApplicationRecord(SourceType.SNAP, ScopeType.SYSTEM, "pkg1", "Pkg1", "1.0"),
+                        available_version="1.1",
+                        urgency="Security",
+                    )
+                ]
+            )
+            item = UpdateItem("snap", "system", "pkg1", "snap:pkg1", "Security", "1.0", "1.1", selected=True)
+            win.upd_store.remove_all()
+            win.upd_store.append(item)
+
+            def run_stream_cancelled(_label, task, done):
+                res = task(lambda _l: None, threading.Event())
+                done(res, None)
+
+            def fake_cancel_exec(**_kwargs):
+                win.orchestrator._last_health_diff = {
+                    "has_regression": True,
+                    "new_failed_units": ["sshd.service"],
+                }
+                return [("snap", ExecutionResult(False, 130, stderr="cancelled", error_summary="Cancelled by user"))]
+
+            for handler_name in (
+                "on_update_security_only_clicked",
+                "on_update_selected_clicked",
+                "on_update_all_clicked",
+            ):
+                with (
+                    patch.object(win, "_get_target_update_items", return_value=[item]),
+                    patch.object(win, "_preflight_info", return_value=(0, False, False)),
+                    patch.object(win, "_snapshot_preflight_tool", return_value=None),
+                    patch.object(
+                        win,
+                        "_confirm_or_proceed_update",
+                        side_effect=lambda **kw: kw["on_confirm_options"](False)
+                        if kw.get("on_confirm_options")
+                        else kw["on_proceed"](),
+                    ),
+                    patch.object(win, "_sync_after_update", side_effect=lambda r: r),
+                    patch.object(win, "_is_cancelled_result", return_value=True),
+                    patch.object(win, "reload_updates_data"),
+                    patch.object(win, "reload_installed_data"),
+                    patch.object(win, "reload_history_data"),
+                    patch.object(win, "toast") as mock_toast,
+                    patch.object(win, "run_operation_stream", side_effect=run_stream_cancelled),
+                    patch.object(win.orchestrator, "execute_updates", side_effect=fake_cancel_exec),
+                    patch("ulum.gui.window.show_info_dialog") as mock_info,
+                ):
+                    getattr(win, handler_name)()
+
+                mock_toast.assert_called()
+                mock_info.assert_called_once()
+                _, heading, body = mock_info.call_args.args
+                assert heading == "Update Cancelled"
+                assert "Update cancelled." in body
+                assert "sshd.service" in body
+        finally:
+            win.destroy()
+    except Exception as e:
+        if "display" in str(e).lower():
+            pytest.skip(f"GTK4 display not available: {e}")
+        raise

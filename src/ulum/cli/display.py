@@ -1,5 +1,6 @@
 from typing import Dict, List
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from ulum.core.models import (
@@ -175,16 +176,18 @@ def print_history_table(history: List[dict], kind: str = "update") -> None:
 
     for row in history:
         status_color = "green" if row.get("status") == "success" else "red"
-        status_str = f"[{status_color}]{row.get('status')}[/{status_color}]"
+        status_str = f"[{status_color}]{rich_escape(str(row.get('status') or ''))}[/{status_color}]"
         cells = [
             str(row.get("id")),
-            row.get("source", ""),
-            row.get("package_id", ""),
+            rich_escape(str(row.get("source", "") or "")),
+            rich_escape(str(row.get("package_id", "") or "")),
         ]
         if include_versions:
             cells.append(
-                format_version_transition(row.get("previous_version"), row.get("new_version"))
+                rich_escape(
+                    format_version_transition(row.get("previous_version"), row.get("new_version"))
+                )
             )
-        cells.extend([status_str, str(row.get("started_at", ""))[:19]])
+        cells.extend([status_str, rich_escape(str(row.get("started_at", "") or "")[:19])])
         table.add_row(*cells)
     console.print(table)
