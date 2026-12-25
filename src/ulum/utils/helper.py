@@ -74,6 +74,7 @@ _MAX_BATCH_MANIFEST_BYTES = 65536
 _MAX_BATCH_STEPS = 32
 _BATCH_DISALLOWED_ACTIONS = frozenset({
     "batch-update",
+    "apt-prestage",
     "repo-copy",
     "deb-install",
     "rm-stale-lock",
@@ -557,6 +558,11 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, "apt-update accepts no extra arguments."
         return ["apt-get", "update"], dict(_ENV_SAFE), ""
 
+    if action == "apt-prestage":
+        if rest:
+            return None, {}, "apt-prestage accepts no extra arguments."
+        return ["apt-get", "dist-upgrade", "-d", "-y"], dict(_ENV_SAFE), ""
+
     if action == "apt-upgrade":
         ok, err = _validate_apt_upgrade_tokens(rest)
         if not ok:
@@ -808,6 +814,11 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
         if args == ["autoclean"]:
             return ["apt-autoclean"]
         if args and args[0] == "dist-upgrade":
+            if "-d" in args[1:] or "--download-only" in args[1:]:
+                extra = [a for a in args[1:] if a not in ("-d", "--download-only", "-y")]
+                if not extra:
+                    return ["apt-prestage"]
+                return None
             pkgs = [a for a in args[1:] if a != "-y" and not a.startswith("-o") and not a.startswith("Dpkg::")]
             if not pkgs:
                 return ["apt-upgrade"]

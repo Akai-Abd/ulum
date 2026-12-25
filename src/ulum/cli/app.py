@@ -1493,14 +1493,45 @@ def repos_cmd(
         ):
             console.print("  [green]✓ All inspected GPG keyrings are valid.[/green]")
 
+@app.command("background-run")
+def background_run_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Output background run summary as structured JSON"),
+):
+    """Run one background update check cycle with pre-staging, quiet hours, and notifications."""
+    from ulum.core.automation import run_background_cycle
+
+    orc = get_orchestrator()
+    summary = run_background_cycle(orc)
+    if json_output:
+        sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
+    status = summary.get("status", "unknown")
+    total = int(summary.get("total_updates") or 0)
+    sec = int(summary.get("security_updates") or 0)
+    if status == "error":
+        console.print(f"[bold red]✗ Background check reported errors:[/bold red] {'; '.join(summary.get('errors') or [])}")
+    elif total > 0:
+        sec_txt = f" ({sec} security)" if sec > 0 else ""
+        console.print(f"[bold cyan]• {total} update(s) available{sec_txt}.[/bold cyan]")
+    else:
+        console.print("[bold green]✓ System is up to date.[/bold green]")
+    if summary.get("prestaged"):
+        console.print(f"  [dim]Pre-staged: {', '.join(summary['prestaged'])}[/dim]")
+    if summary.get("reboot_required"):
+        console.print("  [bold yellow]↻ Reboot required to apply pending system updates.[/bold yellow]")
+
 @app.command("schedule")
 def schedule_cmd(
-    install: bool = typer.Option(False, "--install", "-i", help="Install daily background update notification timer via systemd"),
+    install: bool = typer.Option(False, "--install", "-i", help="Install background update notification timer via systemd"),
     uninstall: bool = typer.Option(False, "--uninstall", "-u", help="Remove background update notification timer"),
     status: bool = typer.Option(False, "--status", "-s", help="Check status of background update timer"),
 ):
     """Manage automated background update checks and desktop notifications."""
     import subprocess
+    from ulum.core.automation import render_systemd_units
+
     systemd_user = get_user_home() / ".config" / "systemd" / "user"
     service_file = systemd_user / "ulum-check.service"
     timer_file = systemd_user / "ulum-check.timer"
@@ -1521,31 +1552,13 @@ def schedule_cmd(
         is_active = res.stdout.strip() == "active"
         console.print(f"Background Update Timer: {'[green]Active (Running)[/green]' if is_active else '[yellow]Inactive[/yellow]'}")
         if not is_active:
-            console.print("[dim]Run 'ulum schedule --install' to enable daily background update checks.[/dim]")
+            console.print("[dim]Run 'ulum schedule --install' to enable background update checks.[/dim]")
         return
 
     systemd_user.mkdir(parents=True, exist_ok=True)
     ulum_bin = shutil.which("ulum") or f"{get_user_home()}/.local/bin/ulum"
-    # Escape '%' for systemd unit specifiers and pass binary path via $1 to avoid nested quote injection
-    systemd_bin = ulum_bin.replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
-    service_content = f"""[Unit]
-Description=ULUM Daily Background Update Checker
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/bash -c 'OUT=$("$1" check --json) || exit 0; read -r COUNT SEC <<< "$(python3 -c "import json,sys; d=json.load(sys.stdin); u=d.get(\\"updates\\",[]); sec=sum(1 for x in u if str(x.get(\\"urgency\\",\\"\\")).strip().capitalize() in (\\"Security\\",\\"Critical\\")); print(d.get(\\"count\\",0), sec)" <<< "$OUT")"; COUNT=${{COUNT:-0}}; SEC=${{SEC:-0}}; if [ "$COUNT" -gt 0 ] 2>/dev/null && command -v notify-send >/dev/null 2>&1; then if [ "$SEC" -gt 0 ] 2>/dev/null; then MSG="$COUNT update(s) ready ($SEC security)."; else MSG="$COUNT update(s) ready for installation."; fi; notify-send "ULUM Updates Available" "$MSG" --icon=software-update-available; fi' _ "{systemd_bin}"
-"""
-    timer_content = """[Unit]
-Description=Run ULUM background check daily
-
-[Timer]
-OnCalendar=daily
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-"""
+    cadence = load_config().automation.cadence
+    service_content, timer_content = render_systemd_units(ulum_bin, cadence)
     service_file.write_text(service_content, encoding="utf-8")
     timer_file.write_text(timer_content, encoding="utf-8")
     reload_res = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
@@ -1555,7 +1568,7 @@ WantedBy=timers.target
         console.print(f"[bold yellow]! Timer unit files written, but activation failed:[/bold yellow] {err or 'systemctl --user unavailable'}")
         raise typer.Exit(code=1)
     console.print("[bold green]✓ Background update notification timer installed and activated.[/bold green]")
-    console.print("ULUM will silently check daily and display a desktop notification when updates arrive.")
+    console.print(f"ULUM will silently check ({cadence}) and display a desktop notification when updates arrive.")
 
 @app.command("changelog")
 def changelog_cmd(

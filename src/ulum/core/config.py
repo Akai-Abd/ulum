@@ -6,7 +6,7 @@ import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 logger = logging.getLogger("ulum")
 _CORRUPT_CONFIG_PATHS: Set[Path] = set()
@@ -67,6 +67,17 @@ def _default_enabled_adapters() -> List[str]:
     return adapters
 
 
+VALID_AUTOMATION_CADENCES = ("hourly", "daily", "weekly")
+
+
+@dataclass
+class AutomationConfig:
+    cadence: str = "daily"
+    quiet_hours: Optional[str] = None
+    prestage_downloads: bool = False
+    webhook_url: Optional[str] = None
+
+
 @dataclass
 class UlumConfig:
     enabled_adapters: List[str] = field(default_factory=_default_enabled_adapters)
@@ -76,6 +87,7 @@ class UlumConfig:
     log_level: str = "INFO"
     update_channel: str = "stable"
     appimage_sources: Dict[str, str] = field(default_factory=dict)
+    automation: AutomationConfig = field(default_factory=AutomationConfig)
 
 
 def normalize_qualified_id(identifier: str) -> str:
@@ -113,6 +125,23 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             for k, v in raw_sources.items()
             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
         }
+        raw_auto = data.get("automation", {})
+        if not isinstance(raw_auto, dict):
+            raise ValueError("automation must be a TOML table.")
+        raw_cadence = str(raw_auto.get("cadence", "daily")).strip().lower()
+        cadence = raw_cadence if raw_cadence in VALID_AUTOMATION_CADENCES else "daily"
+        raw_quiet = raw_auto.get("quiet_hours")
+        quiet_hours = raw_quiet.strip() if isinstance(raw_quiet, str) and raw_quiet.strip() else None
+        raw_prestage = raw_auto.get("prestage_downloads", False)
+        prestage_downloads = raw_prestage if isinstance(raw_prestage, bool) else False
+        raw_webhook = raw_auto.get("webhook_url")
+        webhook_url = raw_webhook.strip() if isinstance(raw_webhook, str) and raw_webhook.strip() else None
+        automation = AutomationConfig(
+            cadence=cadence,
+            quiet_hours=quiet_hours,
+            prestage_downloads=prestage_downloads,
+            webhook_url=webhook_url,
+        )
         cfg = UlumConfig(
             enabled_adapters=data.get("enabled_adapters", _default_enabled_adapters()),
             excluded_packages=data.get("excluded_packages", []),
@@ -121,6 +150,7 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             log_level=str(data.get("log_level", "INFO")).upper(),
             update_channel=channel,
             appimage_sources=appimage_sources,
+            automation=automation,
         )
         with _CORRUPT_PATHS_LOCK:
             _CORRUPT_CONFIG_PATHS.discard(key)
@@ -190,6 +220,23 @@ update_channel = {json.dumps(safe_channel)}
     if clean_sources:
         source_lines = "\n".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in clean_sources)
         content += f"\n[appimage_sources]\n{source_lines}\n"
+    auto = config.automation if isinstance(config.automation, AutomationConfig) else AutomationConfig()
+    safe_cadence = auto.cadence.strip().lower() if isinstance(auto.cadence, str) else "daily"
+    if safe_cadence not in VALID_AUTOMATION_CADENCES:
+        safe_cadence = "daily"
+    clean_quiet = auto.quiet_hours.strip() if isinstance(auto.quiet_hours, str) and auto.quiet_hours.strip() else None
+    clean_webhook = auto.webhook_url.strip() if isinstance(auto.webhook_url, str) and auto.webhook_url.strip() else None
+    safe_prestage = bool(auto.prestage_downloads)
+    if safe_cadence != "daily" or safe_prestage or clean_quiet is not None or clean_webhook is not None:
+        auto_lines = [
+            f"cadence = {json.dumps(safe_cadence)}",
+            f"prestage_downloads = {str(safe_prestage).lower()}",
+        ]
+        if clean_quiet is not None:
+            auto_lines.append(f"quiet_hours = {json.dumps(clean_quiet)}")
+        if clean_webhook is not None:
+            auto_lines.append(f"webhook_url = {json.dumps(clean_webhook)}")
+        content += "\n[automation]\n" + "\n".join(auto_lines) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
