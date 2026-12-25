@@ -54,6 +54,7 @@ def detect_package_managers() -> Dict[str, bool]:
         "flatpak": command_exists("flatpak"),
         "snap": command_exists("snap"),
         "appimage": True,
+        "fwupd": command_exists("fwupdmgr"),
     }
 
 

@@ -239,6 +239,18 @@ class Orchestrator:
         return None
 
     @staticmethod
+    def _parse_failures(entry: Any, default: int = 0) -> int:
+        if not isinstance(entry, dict):
+            return default
+        raw = entry.get("failures", default)
+        if isinstance(raw, bool):
+            return default
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
     def _record_source_offline_failure(
         state: Dict[str, Dict[str, Any]],
         source: str,
@@ -246,8 +258,8 @@ class Orchestrator:
         now: datetime.datetime,
     ) -> Dict[str, Any]:
         prev = state.get(source)
-        prev_failures = int(prev.get("failures", 0)) if isinstance(prev, dict) else 0
-        failures = max(0, prev_failures) + 1
+        prev_failures = Orchestrator._parse_failures(prev, default=0)
+        failures = prev_failures + 1
         cooldown = min(_BACKOFF_BASE_SECONDS * (2 ** min(failures - 1, 10)), _BACKOFF_MAX_SECONDS)
         next_retry_dt = now + datetime.timedelta(seconds=cooldown)
         entry = {
@@ -382,7 +394,7 @@ class Orchestrator:
             active_backoff = self._active_backoff_entry(backoff_state, name, now_dt)
             if active_backoff is not None:
                 entry, remaining_s = active_backoff
-                failures = int(entry.get("failures", 1))
+                failures = max(1, self._parse_failures(entry, default=1))
                 logger.info(
                     "Skipping '%s' update check during offline backoff (%ds remaining, %d failure(s)).",
                     name,

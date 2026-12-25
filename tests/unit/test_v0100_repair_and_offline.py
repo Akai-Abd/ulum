@@ -356,3 +356,40 @@ def test_repair_handles_run_cmd_exceptions_with_valid_json_and_failed_history(tm
     assert hist[0]["status"] == "failed"
     assert hist[0]["exit_code"] == 1
     assert hist[0]["error_summary"]
+
+
+def test_offline_backoff_handles_corrupt_non_numeric_failures(isolated_repo, monkeypatch):
+    repo, _ = isolated_repo
+    config = UlumConfig(enabled_adapters=["apt", "flatpak"])
+    orc = Orchestrator(repo, config)
+
+    t0 = datetime.datetime(2026, 12, 25, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    corrupt_state = {
+        "apt": {
+            "failures": "not-a-number",
+            "next_retry_at": (t0 + datetime.timedelta(seconds=60)).isoformat(),
+        },
+        "flatpak": {
+            "failures": ["bad"],
+            "next_retry_at": (t0 - datetime.timedelta(seconds=10)).isoformat(),
+        },
+    }
+    repo.set_setting("source_backoff_state", json.dumps(corrupt_state))
+
+    monkeypatch.setattr(orc.adapters["apt"], "is_available", lambda: True)
+    monkeypatch.setattr(orc.adapters["apt"], "check_updates", MagicMock(return_value=[]))
+    monkeypatch.setattr(orc.adapters["flatpak"], "is_available", lambda: True)
+    monkeypatch.setattr(
+        orc.adapters["flatpak"],
+        "check_updates",
+        MagicMock(side_effect=ConnectionError("network is unreachable")),
+    )
+
+    res = orc.check_updates_detailed(refresh=True, now=t0)
+    assert res["source_status"]["apt"]["status"] == "skipped"
+    assert res["source_status"]["apt"]["consecutive_failures"] == 1
+    assert res["source_status"]["flatpak"]["status"] == "failed"
+    assert res["source_status"]["flatpak"]["consecutive_failures"] == 1
+
+    saved = json.loads(repo.get_setting("source_backoff_state") or "{}")
+    assert saved["flatpak"]["failures"] == 1

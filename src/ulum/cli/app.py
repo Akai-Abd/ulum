@@ -185,7 +185,7 @@ def scan_cmd():
 @app.command("check")
 def check_cmd(
     refresh: bool = typer.Option(False, "--refresh", "-r", help="Refresh repository metadata before checking"),
-    source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter check to a specific source (apt, flatpak, snap)"),
+    source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter check to a specific source (apt, flatpak, snap, appimage, fwupd)"),
     security_only: bool = typer.Option(False, "--security-only", help="Filter check to only Security and Critical updates"),
     json_output: bool = typer.Option(False, "--json", help="Output update check results as structured JSON"),
 ):
@@ -298,7 +298,7 @@ def check_cmd(
 @app.command("list")
 def list_cmd(
     updates_only: bool = typer.Option(False, "--updates", "-u", help="Show only applications with available updates"),
-    source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter by source (apt, flatpak, snap)"),
+    source: Optional[str] = typer.Option(None, "--source", "-s", help="Filter by source (apt, flatpak, snap, appimage, fwupd)"),
     security_only: bool = typer.Option(False, "--security-only", help="Filter to only Security and Critical updates"),
     json_output: bool = typer.Option(False, "--json", help="Output results as structured JSON"),
 ):
@@ -414,10 +414,10 @@ def duplicates_cmd(
     for group in groups:
         for idx, rec in enumerate(group["records"]):
             table.add_row(
-                group["canonical_name"] if idx == 0 else "",
-                rec.qualified_id,
-                rec.source_scope.value,
-                rec.installed_version,
+                rich_escape(str(group["canonical_name"])) if idx == 0 else "",
+                rich_escape(str(rec.qualified_id)),
+                rich_escape(str(rec.source_scope.value)),
+                rich_escape(str(rec.installed_version)),
             )
 
     console.print(table)
@@ -821,8 +821,15 @@ def cleanup_cmd(
             raise typer.Exit(code=exit_code or 1)
         return
     if kernels:
-        console.print("[bold cyan]Scanning for obsolete Linux kernels...[/bold cyan]")
+        if not json_output:
+            console.print("[bold cyan]Scanning for obsolete Linux kernels...[/bold cyan]")
         plan = KernelCleaner.plan_cleanup()
+        if json_output:
+            sys.stdout.write(json.dumps(plan, indent=2) + "\n")
+            sys.stdout.flush()
+            if not plan.get("is_safe", True) or plan.get("safety_error"):
+                raise typer.Exit(code=1)
+            return
         console.print(f"  • Running Kernel: [bold green]{plan['running_kernel']}[/bold green] (Protected)")
         console.print(f"  • Kept Kernels: [green]{', '.join(plan['kept_kernels'])}[/green]")
 
@@ -878,6 +885,15 @@ def cleanup_cmd(
         return
 
     candidates = orc.repo.get_cleanup_candidates(confidence="verified")
+    if json_output:
+        payload = {
+            "candidates": candidates,
+            "count": len(candidates),
+            "total_estimated_bytes": sum(int(c.get("estimated_size") or 0) for c in candidates),
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
     if not candidates:
         console.print("[green]✓ No verified leftovers pending cleanup.[/green]")
         return

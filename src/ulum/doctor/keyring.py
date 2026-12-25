@@ -29,7 +29,10 @@ def _parse_gpg_timestamp(raw: str) -> Optional[float]:
     m = _COMPACT_DATE_RE.match(value)
     if m:
         year, month, day, hour, minute, second = (int(g) for g in m.groups())
-        dt = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+        try:
+            dt = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+        except ValueError:
+            return None
         return dt.timestamp()
     return None
 

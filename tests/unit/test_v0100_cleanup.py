@@ -744,3 +744,89 @@ def test_gui_leftovers_action_toasts_and_refresh_boundaries(monkeypatch):
         ]
     finally:
         win.destroy()
+
+
+def test_cli_cleanup_bare_and_kernels_json_output(tmp_path: Path, monkeypatch):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+    from ulum.core.models import CleanupCandidate
+    from ulum.db.database import init_db
+    from ulum.db.repository import Repository
+
+    db_path = tmp_path / "cleanup_json.db"
+    monkeypatch.setenv("ULUM_DB_PATH", str(db_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    conn = init_db(db_path)
+    repo = Repository(conn)
+    repo.save_cleanup_candidates(
+        [
+            CleanupCandidate(
+                path=tmp_path / "leftover-dir",
+                candidate_type="config",
+                evidence="Verified test leftover",
+                confidence=ConfidenceLevel.VERIFIED,
+                estimated_size_bytes=4096,
+            )
+        ],
+        source="system",
+        package_id="<residual>",
+    )
+    conn.close()
+
+    runner = CliRunner()
+    res_bare = runner.invoke(app, ["cleanup", "--json"])
+    assert res_bare.exit_code == 0, res_bare.stdout
+    bare_data = json.loads(res_bare.stdout)
+    assert bare_data["count"] == 1
+    assert bare_data["total_estimated_bytes"] == 4096
+    assert bare_data["candidates"][0]["path"] == str(tmp_path / "leftover-dir")
+
+    monkeypatch.setattr(
+        "ulum.removal.kernels.KernelCleaner.plan_cleanup",
+        classmethod(
+            lambda cls: {
+                "running_kernel": "6.8.0-50-generic",
+                "kept_kernels": ["6.8.0-50-generic", "6.8.0-49-generic"],
+                "removable_kernels": ["6.8.0-45-generic"],
+                "packages_to_remove": ["linux-image-6.8.0-45-generic"],
+                "residual_packages": [],
+                "estimated_freed_bytes": 102400,
+                "formatted_freed": "100.0 KB",
+                "snapshot_tool": None,
+                "snapshot_recommended": False,
+                "dkms_warnings": [],
+                "is_safe": True,
+            }
+        ),
+    )
+    res_kernels = runner.invoke(app, ["cleanup", "--kernels", "--dry-run", "--json"])
+    assert res_kernels.exit_code == 0, res_kernels.stdout
+    kernels_data = json.loads(res_kernels.stdout)
+    assert kernels_data["running_kernel"] == "6.8.0-50-generic"
+    assert kernels_data["packages_to_remove"] == ["linux-image-6.8.0-45-generic"]
+    assert kernels_data["is_safe"] is True
+    assert "Scanning for obsolete" not in res_kernels.stdout
+
+    monkeypatch.setattr(
+        "ulum.removal.kernels.KernelCleaner.plan_cleanup",
+        classmethod(
+            lambda cls: {
+                "running_kernel": "unknown",
+                "kept_kernels": [],
+                "removable_kernels": [],
+                "packages_to_remove": [],
+                "residual_packages": [],
+                "estimated_freed_bytes": 0,
+                "formatted_freed": "0 B",
+                "is_safe": False,
+                "safety_error": "Cannot detect running kernel release.",
+            }
+        ),
+    )
+    res_unsafe = runner.invoke(app, ["cleanup", "--kernels", "--json"])
+    assert res_unsafe.exit_code == 1, res_unsafe.stdout
+    unsafe_data = json.loads(res_unsafe.stdout)
+    assert unsafe_data["is_safe"] is False
+    assert "Cannot detect" in unsafe_data["safety_error"]

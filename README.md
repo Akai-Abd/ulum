@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-0.10.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.10.0)
-[![Tests](https://img.shields.io/badge/tests-460%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Tests](https://img.shields.io/badge/tests-463%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage%20%7C%20fwupd-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -41,7 +41,7 @@ Seamlessly orchestrate software updates, firmware checks, and clean removals acr
 - **Update Insights (CVE/USN Links, Change Badges & Flatpak Permissions)**: Extracts deduplicated `CVE-*` and `USN-*` security advisory links (`extract_security_refs()`) as clickable `Gtk.LinkButton` pills and classifies **What changed** badges (`Kernel`, `Mesa/GPU`, `Browser`, `ABI/Runtime` via `classify_change_badges()`) inside the GUI **Inspect Changelog** dialog, and adds a **Permissions** tab inside the GUI **Dependencies & Permissions** dialog (`FlatpakAdapter.get_permissions()`) flagging broad host/network/device access.
 - **Emergency TTY Recovery (`ulum repair`)**: Summarizes recent `operation_history` entries, snapshot rollback guidance, and allow-listed recovery commands (`dpkg --configure -a`, `apt-get install -f -y`, `snap revert`) for broken systems or TTY recovery sessions (`ulum repair [--dry-run] [--json] [--yes] [--limit <n>]`).
 - **Selective Leftover Management**: Delete or permanently ignore (`ignored_leftovers` in `config.toml`) individual residual candidates in addition to bulk verified cleanup (`ulum leftovers --ignore/--unignore`).
-- **Structured `--json` Output**: Machine-readable JSON output across `check` (including additive `deferred_updates` and `preflight` fields), `list`, `leftovers`, `hold`, `cleanup --orphans/--cache`, and `doctor` (also used by the systemd background timer).
+- **Structured `--json` Output**: Machine-readable JSON output across `check` (including additive `deferred_updates` and `preflight` fields), `list`, `duplicates`, `leftovers`, `hold`, `cleanup` (including `--kernels` and `--orphans/--cache/--rc/--journal-max/--crash-reports`), `repos`, `repair`, and `doctor` (also used by the systemd background timer).
 - **In-App Self-Updater, Update Channels & Real Rollback Archive**: Check GitHub releases on **Stable** (tagged releases) or opt-in **Nightly** (rolling `main` pre-releases), preview release notes, archive the installed `.deb` via `dpkg-repack`, upgrade ULUM directly from the GUI Settings dashboard or CLI (`ulum self-update [--channel stable|nightly]`), and roll back to previous archived versions (`ulum self-update --rollback` or GUI **Restore Previous Rollback**).
 - **Unprivileged GUI + Narrow PolicyKit Helper (`ulum-helper`)**: Runs the desktop GUI directly as the normal user (native Wayland/theme compatibility, user-owned DB/config) and elevates **only** allow-listed package operations — including APT repo backups/updates (`repo-copy`) and the four exact APT/dpkg lock files (`rm-stale-lock`) — through `pkexec /usr/bin/ulum-helper` with `auth_admin_keep` session caching (one password prompt per maintenance session instead of prompting for every package source).
 - **Live Streaming Operation Drawer**: Real-time `run_cmd_stream()` output streaming with a pulsing progress bar (`.error` styling on failure), expandable monospace console, **Copy Log** button, smart scroll lock, preserved last log (**View Last Log**), and **Cancel** button without freezing tabs.
@@ -144,7 +144,7 @@ All **24** registered `ulum` commands:
 | :--- | :--- |
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (also available via `ulum-gui`). |
 | `ulum version` | Display the installed ULUM version (`0.10.0`). |
-| `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage) and availability. |
+| `ulum sources` | List detected package managers (APT, Flatpak, Snap, AppImage, fwupd) and availability. |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose system health across the 8-point checklist (includes reboot-required status, GPG keyring expiry, and repo duplicates/codename mismatches). |
 | `ulum repos [--json] [--disable <id>] [--enable <id>]` | Inspect configured APT repositories (`.list` / DEB822 `.sources`) and GPG keyrings, or enable/disable entries by ID. |
 | `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` | Emergency TTY recovery summarizing recent operations, snapshot guidance, and interactive `dpkg`/`apt`/`snap` repair actions. |
@@ -217,9 +217,9 @@ xvfb-run -a pytest -v
 ```
 
 ```text
-460 passed, 4 warnings across 32 test modules (including 25 in test_v0100_cleanup.py,
+463 passed, 4 warnings across 32 test modules (including 26 in test_v0100_cleanup.py,
 18 in test_v0100_duplicates.py, 9 in test_v0100_fwupd.py, 35 in test_v0100_insights.py,
-12 in test_v0100_keyring.py, 12 in test_v0100_repair_and_offline.py, plus all v0.9.0,
+13 in test_v0100_keyring.py, 13 in test_v0100_repair_and_offline.py, plus all v0.9.0,
 UI/UX overhaul, security/safety, and core/CLI/integration suites)
 ```
 

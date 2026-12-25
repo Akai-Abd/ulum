@@ -503,4 +503,35 @@ def test_repos_cli_handles_malformed_or_unreadable_keyring_gracefully(tmp_path: 
     assert "error" in payload["keyrings"]
 
 
+def test_inspect_keyrings_ignores_malformed_compact_timestamp(tmp_path: Path):
+    from ulum.doctor.keyring import _parse_gpg_timestamp
+
+    assert _parse_gpg_timestamp("20261399T259999") is None
+    assert _parse_gpg_timestamp("00000101T000000") is None
+
+    kr = tmp_path / "bad_date.gpg"
+    kr.write_bytes(b"fake-keyring")
+    colons = _make_gpg_colons(
+        validity="",
+        key_id="5555555555555555",
+        expires_ts="20261399T259999",
+        uid="Malformed Date Key",
+    )
+
+    with patch("ulum.doctor.keyring.command_exists", return_value=True), \
+         patch(
+             "ulum.doctor.keyring.run_cmd",
+             return_value=subprocess.CompletedProcess(["gpg"], 0, stdout=colons, stderr=""),
+         ):
+        res = inspect_keyrings(
+            trusted_dir=tmp_path / "empty_dir",
+            legacy_keyring=tmp_path / "missing.gpg",
+            extra_keyrings=[kr],
+            now=FIXED_NOW,
+        )
+
+    assert res["expired_keys"] == []
+    assert res["expiring_soon_keys"] == []
+
+
 
