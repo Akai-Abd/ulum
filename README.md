@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-0.10.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v0.10.0)
-[![Tests](https://img.shields.io/badge/tests-463%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Tests](https://img.shields.io/badge/tests-464%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage%20%7C%20fwupd-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -217,7 +217,7 @@ xvfb-run -a pytest -v
 ```
 
 ```text
-463 passed, 4 warnings across 32 test modules (including 26 in test_v0100_cleanup.py,
+464 passed, 4 warnings across 32 test modules (including 26 in test_v0100_cleanup.py,
 18 in test_v0100_duplicates.py, 9 in test_v0100_fwupd.py, 35 in test_v0100_insights.py,
 13 in test_v0100_keyring.py, 13 in test_v0100_repair_and_offline.py, plus all v0.9.0,
 UI/UX overhaul, security/safety, and core/CLI/integration suites)

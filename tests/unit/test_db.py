@@ -335,3 +335,93 @@ def test_updates_persist_download_size_bytes_and_cached_orchestrator(temp_db):
     assert detailed["updates"][0].download_size_bytes == size_bytes
 
 
+def test_run_migrations_is_safe_under_concurrent_init_db(tmp_path):
+    import sqlite3
+    import threading
+    from ulum.db.database import init_db
+    from ulum.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
+
+    # 1. Fresh DB initialized concurrently by 8 threads
+    fresh_db = tmp_path / "concurrent_fresh.db"
+    errors = []
+    barrier = threading.Barrier(8)
+
+    def open_fresh():
+        barrier.wait()
+        try:
+            conn = init_db(fresh_db)
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+            conn.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=open_fresh) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, f"Concurrent fresh init_db raised: {errors}"
+
+    # 2. Existing v2 DB migrated concurrently by 6 separate connections (simulates CLI + GUI race)
+    v2_db = tmp_path / "concurrent_v2.db"
+    seed = sqlite3.connect(str(v2_db))
+    seed.executescript("""
+        CREATE TABLE updates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            current_version TEXT NOT NULL,
+            available_version TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            details TEXT,
+            urgency TEXT NOT NULL DEFAULT 'Unknown',
+            UNIQUE(source, package_id)
+        );
+        CREATE TABLE update_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            previous_version TEXT,
+            new_version TEXT,
+            status TEXT NOT NULL,
+            exit_code INTEGER,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            error_summary TEXT
+        );
+        INSERT INTO updates (source, package_id, current_version, available_version, detected_at, urgency)
+        VALUES ('apt', 'curl', '7.88.1', '7.88.2', '2026-12-01T00:00:00+00:00', 'Security');
+        PRAGMA user_version = 2;
+    """)
+    seed.commit()
+    seed.close()
+
+    errors_v2 = []
+    barrier_v2 = threading.Barrier(6)
+
+    def migrate_v2():
+        conn = sqlite3.connect(str(v2_db))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        barrier_v2.wait()
+        try:
+            run_migrations(conn)
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        except Exception as exc:
+            errors_v2.append(exc)
+        finally:
+            conn.close()
+
+    threads_v2 = [threading.Thread(target=migrate_v2) for _ in range(6)]
+    for t in threads_v2:
+        t.start()
+    for t in threads_v2:
+        t.join(timeout=15)
+    assert not errors_v2, f"Concurrent v2 migration raised: {errors_v2}"
+
+    check = sqlite3.connect(str(v2_db))
+    rows = check.execute("SELECT package_id, source_scope, update_status FROM updates").fetchall()
+    check.close()
+    assert rows == [("curl", "system", "available")]
+
+

@@ -392,7 +392,10 @@ def test_gui_on_remove_clicked_blocks_unsafe_and_wires_scope_and_updates_reload(
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 

@@ -1,5 +1,6 @@
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from ulum.core.config import UlumConfig
 from ulum.core.models import (
@@ -114,7 +115,10 @@ def test_preflight_info_never_runs_live_scan_when_uncached(temp_db, monkeypatch)
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 

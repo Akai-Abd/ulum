@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 0.10.0  
-**Status:** Release v0.10.0 (Complete Desktop Maintenance: `fwupd` firmware adapter with AC/battery guard, expanded system cleanup & Flatpak runtime attribution, cross-source duplicate detection, GPG keyring & APT repo manager, CVE/USN links & Flatpak permissions tab, offline source backoff & emergency TTY `ulum repair` — **463/463 tests passing, 4 warnings**)  
+**Status:** Release v0.10.0 (Complete Desktop Maintenance: `fwupd` firmware adapter with AC/battery guard, expanded system cleanup & Flatpak runtime attribution, cross-source duplicate detection, GPG keyring & APT repo manager, CVE/USN links & Flatpak permissions tab, offline source backoff & emergency TTY `ulum repair` — **464/464 tests passing, 4 warnings**)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -780,7 +780,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (463 tests across 32 modules) |
+| Testing | Pytest (464 tests across 32 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -1036,7 +1036,7 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, widgets.py, window.py, views/
 │   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py, system_cleanup.py
 │   └── utils/                     # fs.py, helper.py, logging.py, oplock.py, process.py, self_update.py
-├── tests/                         # Automated test suite (463 tests)
+├── tests/                         # Automated test suite (464 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests

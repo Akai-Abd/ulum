@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### 🔧 Fixed
+
+- **Concurrent SQLite Init/Migration Race & Lingering GUI Test Threads (`src/ulum/db/database.py`, `src/ulum/db/migrations.py`, `src/ulum/gui/window.py`, `tests/unit/test_db.py`, `tests/unit/test_audit_fixes_9_to_18.py`, `tests/unit/test_review_regressions.py`, `tests/unit/test_v090_foundations.py`, `tests/unit/test_ux_polkit_and_notifications.py`, `tests/unit/test_uninstall_and_db_fixes.py`)**: Serialized `run_migrations()` with `_MIGRATION_LOCK` + `BEGIN IMMEDIATE` (re-checking `PRAGMA user_version` after locking), replaced `conn.executescript()` with transactional `conn.execute()` calls, backed up via a separate read-only connection when inside `BEGIN IMMEDIATE` to prevent self-deadlock, retried transient `PRAGMA journal_mode=WAL` lock races in `init_db()` (closing `conn` on failure), guarded `MainWindow._refresh_home_async()` with `self._is_destroyed`, and isolated 5 GUI tests that previously left background `MainWindow` threads running.
+- **Test Suite**: Expanded from **463** to **464 passed, 4 warnings** (added `test_run_migrations_is_safe_under_concurrent_init_db` in `tests/unit/test_db.py`).
+
+---
+
 ## [0.10.0] - 2026-12-25
 
 ### ✨ Added

@@ -931,6 +931,8 @@ class MainWindow(Adw.ApplicationWindow):
         generation = self._doctor_generation
 
         def worker() -> None:
+            if self._is_destroyed:
+                return
             try:
                 rep = SystemDoctor.run_all_checks(check_online=False)
             except Exception:

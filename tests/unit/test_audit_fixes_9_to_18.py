@@ -169,7 +169,10 @@ def test_item15_gui_home_pills_case_insensitive_and_item11_async_stream_removal(
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 

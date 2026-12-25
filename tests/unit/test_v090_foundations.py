@@ -718,7 +718,10 @@ def test_gui_update_handlers_honor_require_confirmation_and_safety_override(tmp_
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 

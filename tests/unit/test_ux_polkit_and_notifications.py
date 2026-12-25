@@ -1,6 +1,7 @@
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -49,7 +50,10 @@ def test_gui_drawer_error_state_auto_close_completion_popup_and_auto_notify(temp
         pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
 
     try:
-        win = MainWindow()
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
     except Exception as e:
         pytest.skip(f"GTK4 display not available: {e}")
 
