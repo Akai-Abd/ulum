@@ -320,3 +320,49 @@ def test_gui_duplicates_filter_and_summaries(tmp_path: Path, monkeypatch):
         assert "1" in win.btn_leftover_duplicates.get_label()
     finally:
         win.destroy()
+
+
+def test_multi_arch_flatpak_refs_grouped_by_base_id():
+    from ulum.core.duplicates import _base_package_id
+
+    assert _base_package_id("org.example.Widget/x86_64/stable") == "org.example.widget"
+    assert _base_package_id("org.example.Widget/aarch64/beta") == "org.example.widget"
+    apps = [
+        _make_app(SourceType.APT, "firefox", "firefox"),
+        _make_app(
+            SourceType.FLATPAK,
+            "org.mozilla.firefox/x86_64/stable",
+            "Firefox",
+            scope=ScopeType.SYSTEM,
+        ),
+        _make_app(
+            SourceType.FLATPAK,
+            "org.mozilla.firefox/aarch64/stable",
+            "Firefox",
+            scope=ScopeType.SYSTEM,
+        ),
+        _make_app(
+            SourceType.FLATPAK,
+            "org.example.Widget/x86_64/stable",
+            "Widget X64",
+            scope=ScopeType.SYSTEM,
+        ),
+        _make_app(
+            SourceType.FLATPAK,
+            "org.example.Widget/aarch64/stable",
+            "Widget ARM",
+            scope=ScopeType.USER,
+        ),
+    ]
+    groups = find_duplicate_apps(apps, desktop_dirs=[])
+    by_name = {g["canonical_name"]: sorted(r.qualified_id for r in g["records"]) for g in groups}
+    assert by_name["firefox"] == [
+        "apt:firefox",
+        "flatpak:org.mozilla.firefox/aarch64/stable",
+        "flatpak:org.mozilla.firefox/x86_64/stable",
+    ]
+    assert by_name["widget"] == [
+        "flatpak:org.example.Widget/aarch64/stable",
+        "flatpak:org.example.Widget/x86_64/stable",
+    ]
+

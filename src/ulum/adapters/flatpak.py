@@ -245,9 +245,15 @@ class FlatpakAdapter(BaseAdapter):
                     continue
                 if not app:
                     target_key = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
-                    app = installed_map.get((scope, target_key))
-                if not app and branch in ("", "stable"):
-                    app = installed_map.get((scope, app_id))
+                    candidate = installed_map.get((scope, target_key))
+                    if candidate is None and branch in ("", "stable"):
+                        candidate = installed_map.get((scope, app_id))
+                    if candidate is not None and arch:
+                        _, cand_parsed_arch, _ = _parse_flatpak_ref(candidate.package_id)
+                        cand_arch = candidate.arch or cand_parsed_arch
+                        if cand_arch and cand_arch != arch:
+                            candidate = None
+                    app = candidate
                 if app:
                     updates.append(
                         UpdateRecord(

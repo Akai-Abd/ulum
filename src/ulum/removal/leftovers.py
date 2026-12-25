@@ -175,7 +175,7 @@ def _collect_removal_history_evidence(repo: Repository) -> Dict[str, str]:
         if not pkg_id:
             continue
         pkg_lower = pkg_id.lower()
-        base = pkg_lower.split("//", 1)[0]
+        base = pkg_lower.split("/", 1)[0]
         source = row.get("source") or "package manager"
         msg = f"Matches previously removed {source} package '{pkg_id}'"
         evidence.setdefault(pkg_lower, msg)
@@ -254,8 +254,8 @@ class LeftoverScanner:
         for app in installed:
             pkg_lower = app.package_id.lower()
             installed_pkg_ids.add(pkg_lower)
-            if "//" in pkg_lower:
-                installed_pkg_ids.add(pkg_lower.split("//", 1)[0])
+            if "/" in pkg_lower:
+                installed_pkg_ids.add(pkg_lower.split("/", 1)[0])
         if not installed_pkg_ids:
             logger.warning("Application inventory is empty. Run 'ulum scan' before scanning for leftovers.")
             return []
@@ -276,8 +276,8 @@ class LeftoverScanner:
                 for app in adp.list_installed():
                     pkg_lower = app.package_id.lower()
                     live_ids.add(pkg_lower)
-                    if "//" in pkg_lower:
-                        live_ids.add(pkg_lower.split("//", 1)[0])
+                    if "/" in pkg_lower:
+                        live_ids.add(pkg_lower.split("/", 1)[0])
                 return live_ids
             except Exception as e:
                 logger.warning("Skipping %s leftover scan because live verification failed: %s", adapter_name, e)

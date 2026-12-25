@@ -17,7 +17,7 @@ from ulum.core.models import (
 )
 
 
-def _make_fake_apt_module(packages=None, cache_error=None):
+def _make_fake_apt_module(packages=None, cache_error=None, upgrade_fn=None):
     """Build a fake 'apt' module providing apt.Cache without touching system APT."""
 
     class FakeCache:
@@ -32,6 +32,9 @@ def _make_fake_apt_module(packages=None, cache_error=None):
 
         def close(self):
             self.closed = True
+
+    if upgrade_fn is not None:
+        FakeCache.upgrade = upgrade_fn
 
     mod = types.ModuleType("apt")
     mod.Cache = FakeCache
@@ -49,11 +52,14 @@ def _make_fake_pkg(
     origins: list[tuple[str, str]] | None = None,
     size: int = 0,
     phasing_applied: bool = True,
+    record: dict | None = None,
+    marked_upgrade: bool = False,
+    marked_install: bool = False,
 ):
     installed = SimpleNamespace(version=installed_ver) if is_installed and installed_ver else None
     origin_objs = [SimpleNamespace(archive=arc, label=lbl) for arc, lbl in (origins or [])]
     candidate = (
-        SimpleNamespace(version=candidate_ver, origins=origin_objs, size=size)
+        SimpleNamespace(version=candidate_ver, origins=origin_objs, size=size, record=record or {})
         if candidate_ver
         else None
     )
@@ -66,6 +72,8 @@ def _make_fake_pkg(
         candidate=candidate,
         architecture=lambda: arch,
         phasing_applied=phasing_applied,
+        marked_upgrade=marked_upgrade,
+        marked_install=marked_install,
     )
 
 
@@ -296,7 +304,104 @@ def test_should_return_parity_records_from_python_apt_cache(monkeypatch):
     assert by_pkg["fwupd"].deferral_note == "Deferred due to Ubuntu phasing"
     assert by_pkg["libc6:amd64"].application is libc_rec
     assert by_pkg["libc6:amd64"].urgency == UrgencyLevel.SECURITY.value
-    assert adapter.get_download_size(use_cached=True) == 2048 + 4096 + 1024 + 512
+    # Phased package size (1024) must be excluded from _last_download_size to match apt-get -s dist-upgrade
+    assert adapter.get_download_size(use_cached=True) == 2048 + 4096 + 512
+
+
+def test_should_not_match_mismatched_arch_to_single_arch_flatpak(monkeypatch):
+    adapter = FlatpakAdapter()
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+    import ulum.adapters.flatpak as flatpak_module
+
+    installed = [
+        ApplicationRecord(
+            SourceType.FLATPAK,
+            ScopeType.SYSTEM,
+            "org.mozilla.firefox",
+            "Firefox",
+            "134.0",
+            arch="x86_64",
+            branch="stable",
+        )
+    ]
+    monkeypatch.setattr(
+        flatpak_module,
+        "run_cmd",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, "org.mozilla.firefox\tstable\t135.0\tdeadbeef\t80 MB\taarch64\n", ""
+        ),
+    )
+    assert adapter.check_updates(refresh=False, installed_apps=installed) == []
+
+
+def test_should_match_kept_back_phasing_pct_and_download_size_in_python_apt(monkeypatch):
+    pkgs = [
+        _make_fake_pkg("curl", "8.5.0-1", "8.5.0-2", True, True, "amd64", origins=[("noble-security", "Ubuntu")], size=2048),
+        _make_fake_pkg(
+            "fwupd",
+            "1.9-1",
+            "1.9-2",
+            True,
+            True,
+            "amd64",
+            origins=[("noble-updates", "Ubuntu")],
+            size=1024,
+            phasing_applied=False,
+            record={"Phased-Update-Percentage": "20"},
+        ),
+        _make_fake_pkg("linux-generic", "6.8-1", "6.8-2", True, True, "amd64", origins=[("noble-updates", "Ubuntu")], size=8192),
+    ]
+
+    def fake_upgrade(self, dist_upgrade=False):
+        assert dist_upgrade is True
+        # curl upgrades cleanly; linux-generic is held back; fwupd is phased
+        for pkg in self._pkgs:
+            if pkg.name == "curl":
+                pkg.marked_upgrade = True
+
+    monkeypatch.setitem(sys.modules, "apt", _make_fake_apt_module(packages=pkgs, upgrade_fn=fake_upgrade))
+    import ulum.adapters.apt as apt_module
+    monkeypatch.setattr(apt_module, "run_cmd", MagicMock(side_effect=AssertionError("subprocess should not run")))
+
+    adapter = AptAdapter(use_python_apt=True)
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+
+    updates = adapter.check_updates(refresh=False)
+    by_pkg = {u.application.package_id: u for u in updates}
+
+    assert set(by_pkg) == {"curl", "fwupd", "linux-generic"}
+    assert by_pkg["curl"].update_status == "available"
+    assert by_pkg["curl"].deferral_note is None
+
+    assert by_pkg["fwupd"].update_status == "phased"
+    assert by_pkg["fwupd"].deferral_note == "phased 20%"
+
+    assert by_pkg["linux-generic"].update_status == "kept_back"
+    assert by_pkg["linux-generic"].deferral_note == "Held back by dependency changes"
+
+    # Both phased (1024) and kept_back (8192) sizes are excluded from _last_download_size
+    assert adapter.get_download_size(use_cached=True) == 2048
+
+
+def test_should_skip_kept_back_classification_when_cache_upgrade_raises(monkeypatch):
+    pkgs = [
+        _make_fake_pkg("curl", "8.5.0-1", "8.5.0-2", True, True, "amd64", size=2048),
+    ]
+
+    def broken_upgrade(self, dist_upgrade=False):
+        raise RuntimeError("dependency resolver unavailable")
+
+    monkeypatch.setitem(sys.modules, "apt", _make_fake_apt_module(packages=pkgs, upgrade_fn=broken_upgrade))
+    import ulum.adapters.apt as apt_module
+    monkeypatch.setattr(apt_module, "run_cmd", MagicMock(side_effect=AssertionError("subprocess should not run")))
+
+    adapter = AptAdapter(use_python_apt=True)
+    monkeypatch.setattr(adapter, "is_available", lambda: True)
+
+    updates = adapter.check_updates(refresh=False)
+    assert len(updates) == 1
+    assert updates[0].update_status == "available"
+    assert adapter.get_download_size(use_cached=True) == 2048
 
 
 def test_should_run_apt_get_update_before_python_apt_when_refresh_true(monkeypatch):

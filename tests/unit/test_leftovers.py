@@ -132,3 +132,75 @@ def test_leftover_scanner_batches_adapter_lookup_and_fails_safe(temp_db, tmp_pat
     mock_fp.list_installed.side_effect = RuntimeError("dbus unavailable")
     assert scanner.scan_leftovers() == []
 
+
+def test_leftover_scanner_respects_multi_arch_flatpak_refs_and_history(temp_db, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from ulum.removal.leftovers import _collect_removal_history_evidence
+
+    repo, _ = temp_db
+    fake_home = tmp_path / "home"
+    var_app = fake_home / ".var" / "app"
+    var_app.mkdir(parents=True)
+    (var_app / "org.example.App").mkdir()
+    (var_app / "org.live.MultiArch").mkdir()
+
+    # Installed inventory holds multi-arch Flatpak refs (app_id/arch/branch)
+    apps = [
+        ApplicationRecord(
+            SourceType.FLATPAK,
+            ScopeType.SYSTEM,
+            "org.example.App/x86_64/stable",
+            "Example App",
+            "1.0",
+            arch="x86_64",
+            branch="stable",
+        ),
+        ApplicationRecord(
+            SourceType.FLATPAK,
+            ScopeType.SYSTEM,
+            "org.example.App/aarch64/stable",
+            "Example App",
+            "1.0",
+            arch="aarch64",
+            branch="stable",
+        ),
+    ]
+    repo.save_applications(apps)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    # Live adapter also returns a multi-arch ref not yet in DB
+    live_multi = ApplicationRecord(
+        SourceType.FLATPAK,
+        ScopeType.USER,
+        "org.live.MultiArch/i386/stable",
+        "Live Multi",
+        "1.0",
+        arch="i386",
+        branch="stable",
+    )
+    mock_fp = MagicMock()
+    mock_fp.is_available.return_value = True
+    mock_fp.list_installed.return_value = [live_multi]
+
+    scanner = LeftoverScanner(repo, adapters={"flatpak": mock_fp})
+    assert scanner.scan_leftovers() == []
+
+    # Removal history evidence normalizes multi-arch Flatpak package IDs to base app ID
+    repo.record_removal_history(
+        source="flatpak",
+        package_id="org.removed.App/x86_64/stable",
+        application_name="Removed App",
+        removal_mode="complete",
+        removed_packages=["org.removed.App/x86_64/stable"],
+        removed_paths=[],
+        preserved_paths=[],
+        status="success",
+        exit_code=0,
+        started_at="2026-12-25T00:00:00Z",
+        finished_at="2026-12-25T00:00:01Z",
+    )
+    evidence = _collect_removal_history_evidence(repo)
+    assert "org.removed.app" in evidence
+    assert "org.removed.App/x86_64/stable" in evidence["org.removed.app"]
+
+

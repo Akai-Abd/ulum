@@ -109,7 +109,7 @@ def _load_desktop_names(
 
 
 def _base_package_id(package_id: str) -> str:
-    return package_id.split("//", 1)[0].strip().lower()
+    return package_id.split("/", 1)[0].strip().lower()
 
 
 def _is_excluded(app: ApplicationRecord, base_id: str) -> bool:

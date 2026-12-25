@@ -130,6 +130,22 @@ def _is_security_version(version) -> bool:
     return False
 
 
+def _extract_phasing_note(candidate) -> str:
+    """Read Phased-Update-Percentage from a python3-apt candidate record when present."""
+    fallback = "Deferred due to Ubuntu phasing"
+    try:
+        record = getattr(candidate, "record", None)
+        if record is not None and hasattr(record, "get"):
+            raw_pct = record.get("Phased-Update-Percentage")
+            if raw_pct is not None:
+                pct_str = str(raw_pct).strip().rstrip("%")
+                if pct_str.isdigit():
+                    return f"phased {pct_str}%"
+    except Exception:
+        pass
+    return fallback
+
+
 class AptAdapter(BaseAdapter):
     def __init__(self, use_python_apt: bool = False):
         self._last_download_size: Optional[int] = None
@@ -192,6 +208,23 @@ class AptAdapter(BaseAdapter):
         if cache is None:
             return None
         try:
+            simulated_upgrade = False
+            upgrade_fn = getattr(cache, "upgrade", None)
+            if callable(upgrade_fn):
+                try:
+                    upgrade_fn(dist_upgrade=True)
+                    simulated_upgrade = True
+                except TypeError:
+                    try:
+                        upgrade_fn(True)
+                        simulated_upgrade = True
+                    except Exception:
+                        simulated_upgrade = False
+                except Exception as exc:
+                    from ulum.utils.logging import logger
+                    logger.debug("python3-apt upgrade(dist_upgrade=True) simulation skipped: %s", exc)
+                    simulated_upgrade = False
+
             updates: List[UpdateRecord] = []
             total_dl_bytes = 0
             installed_map = installed_apps or {}
@@ -208,9 +241,24 @@ class AptAdapter(BaseAdapter):
                 urgency = UrgencyLevel.SECURITY.value if _is_security_version(candidate) else UrgencyLevel.UNKNOWN.value
                 raw_size = getattr(candidate, "size", None)
                 dl_bytes = raw_size if isinstance(raw_size, int) and raw_size >= 0 else 0
-                total_dl_bytes += dl_bytes
                 # apt_pkg.DepCache.phasing_applied() returns False when deferred due to phasing.
                 is_phased = getattr(pkg, "phasing_applied", True) is False
+                is_kept_back = (
+                    not is_phased
+                    and simulated_upgrade
+                    and not (getattr(pkg, "marked_upgrade", False) or getattr(pkg, "marked_install", False))
+                )
+                if is_phased:
+                    update_status = "phased"
+                    deferral_note = _extract_phasing_note(candidate)
+                elif is_kept_back:
+                    update_status = "kept_back"
+                    deferral_note = "Held back by dependency changes"
+                else:
+                    update_status = "available"
+                    deferral_note = None
+                    # Match apt-get -s dist-upgrade 'Need to get', which excludes deferred updates.
+                    total_dl_bytes += dl_bytes
                 fullname = str(getattr(pkg, "fullname", "") or "").strip()
                 arch_attr = getattr(pkg, "architecture", None)
                 try:
@@ -236,8 +284,8 @@ class AptAdapter(BaseAdapter):
                         available_version=avail_ver,
                         urgency=urgency,
                         download_size_bytes=dl_bytes or None,
-                        update_status="phased" if is_phased else "available",
-                        deferral_note="Deferred due to Ubuntu phasing" if is_phased else None,
+                        update_status=update_status,
+                        deferral_note=deferral_note,
                     )
                 )
             self._last_download_size = total_dl_bytes
