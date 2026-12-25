@@ -183,6 +183,20 @@ def test_last_dotted_token_fallback():
     assert groups[0]["canonical_name"] == "notesapp"
 
 
+def test_dotted_apt_packages_not_falsely_grouped():
+    apps = [
+        _make_app(SourceType.APT, "linux-image-6.8.0-45-generic"),
+        _make_app(SourceType.APT, "linux-headers-6.8.0-45-generic"),
+        _make_app(SourceType.APT, "linux-modules-6.8.0-45-generic"),
+        _make_app(SourceType.APT, "linux-tools-6.8.0-45-generic"),
+        _make_app(SourceType.APT, "foo.12"),
+        _make_app(SourceType.APT, "bar.12"),
+        _make_app(SourceType.APT, "alpha.so"),
+        _make_app(SourceType.APT, "beta.so"),
+    ]
+    assert find_duplicate_apps(apps, desktop_dirs=[]) == []
+
+
 def test_cli_duplicates_json_and_text(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "dup.db"
     monkeypatch.setenv("ULUM_DB_PATH", str(db_path))
@@ -297,5 +311,12 @@ def test_gui_duplicates_filter_and_summaries(tmp_path: Path, monkeypatch):
         win._open_duplicates_view()
         assert win.view_stack.get_visible_child_name() == "installed"
         assert win.duplicates_only_btn.get_active() is True
+
+        # reload_leftovers_from_db must not rerun find_duplicate_apps or clear summaries
+        with patch("ulum.gui.window.find_duplicate_apps") as mock_find_dups:
+            win.reload_leftovers_from_db()
+            mock_find_dups.assert_not_called()
+        assert "1" in win.doctor_duplicates_row.get_title()
+        assert "1" in win.btn_leftover_duplicates.get_label()
     finally:
         win.destroy()

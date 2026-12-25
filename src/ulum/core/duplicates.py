@@ -124,6 +124,15 @@ def _is_excluded(app: ApplicationRecord, base_id: str) -> bool:
     return False
 
 
+def _is_reverse_dns_id(app: ApplicationRecord, base_id: str) -> bool:
+    if "." not in base_id:
+        return False
+    if app.source == SourceType.FLATPAK:
+        return True
+    parts = base_id.split(".")
+    return len(parts) >= 3 and all(part and part[0].isalpha() for part in parts)
+
+
 def _canonical_name(
     app: ApplicationRecord, base_id: str, desktop_names: Dict[str, str]
 ) -> str:
@@ -143,7 +152,7 @@ def _canonical_name(
     if norm_display and norm_display in _CURATED_ALIASES:
         return _CURATED_ALIASES[norm_display]
 
-    if "." in base_id:
+    if _is_reverse_dns_id(app, base_id):
         last_tok = base_id.rsplit(".", 1)[-1]
         if last_tok in _CURATED_ALIASES:
             return _CURATED_ALIASES[last_tok]

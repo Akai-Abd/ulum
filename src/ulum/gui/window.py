@@ -2373,7 +2373,6 @@ class MainWindow(Adw.ApplicationWindow):
             self.chk_leftover_select_all.set_active(False)
         self._sync_leftovers_stack_state()
         self.reload_ignored_leftovers()
-        self._refresh_duplicate_summaries(find_duplicate_apps(self.repo.get_applications()))
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:
