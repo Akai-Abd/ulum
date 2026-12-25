@@ -4,7 +4,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 
 def _configure_gsk_renderer(
@@ -317,7 +317,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._revert_in_progress = False
         self._current_view_id = "home"
         self._home_grid_cols = 0
-        self._shortcuts_window: Optional[Gtk.ShortcutsWindow] = None
+        self._shortcuts_window: Optional[Union[Adw.Dialog, Gtk.Window]] = None
         self._register_window_actions()
 
         key_controller = Gtk.EventControllerKey.new()
@@ -613,12 +613,19 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_show_shortcuts_action(self, *_args: Any) -> None:
         existing = self._shortcuts_window
         if existing is not None:
-            existing.present()
+            if isinstance(existing, Adw.Dialog):
+                existing.present(self)
+            else:
+                existing.present()
             return
         dlg = build_shortcuts_window(self)
         self._shortcuts_window = dlg
-        dlg.connect("destroy", lambda *_a: setattr(self, "_shortcuts_window", None))
-        dlg.present()
+        if isinstance(dlg, Adw.Dialog):
+            dlg.connect("closed", lambda *_a: setattr(self, "_shortcuts_window", None))
+            dlg.present(self)
+        else:
+            dlg.connect("destroy", lambda *_a: setattr(self, "_shortcuts_window", None))
+            dlg.present()
 
     def _on_about_action(self, *_args: Any) -> None:
         dlg = Adw.AboutDialog(

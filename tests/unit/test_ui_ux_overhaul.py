@@ -1,5 +1,6 @@
 """Headless GTK4/Libadwaita tests for the ULUM UI/UX Overhaul."""
 import re
+import warnings
 
 import pytest
 
@@ -571,18 +572,44 @@ def test_primary_menu_items_a11y_and_window_actions(monkeypatch):
         assert win.drawer.revealer.get_reveal_child()
         assert win.drawer.log_expander.get_expanded()
 
-        # show-shortcuts presents a Gtk.ShortcutsWindow transient for this window.
-        presented_sw = []
-        monkeypatch.setattr(
-            Gtk.ShortcutsWindow,
-            "present",
-            lambda self_sw: presented_sw.append(self_sw),
-        )
-        win.lookup_action("show-shortcuts").activate(None)
-        assert len(presented_sw) == 1
-        assert isinstance(presented_sw[0], Gtk.ShortcutsWindow)
-        assert presented_sw[0].get_transient_for() is win
-        presented_sw[0].destroy()
+        # show-shortcuts presents Adw.ShortcutsDialog (libadwaita >= 1.8) or
+        # Gtk.ShortcutsWindow fallback (libadwaita < 1.8).
+        if getattr(Adw, "ShortcutsDialog", None) is not None:
+            presented_sw = []
+            monkeypatch.setattr(
+                Adw.ShortcutsDialog,
+                "present",
+                lambda self_dlg, parent=None: presented_sw.append((self_dlg, parent)),
+            )
+            win.lookup_action("show-shortcuts").activate(None)
+            assert len(presented_sw) == 1
+            sw_dlg, sw_parent = presented_sw[0]
+            assert isinstance(sw_dlg, Adw.ShortcutsDialog)
+            assert sw_parent is win
+            assert win._shortcuts_window is sw_dlg
+
+            # Re-activating while open reuses the existing dialog instance.
+            win.lookup_action("show-shortcuts").activate(None)
+            assert len(presented_sw) == 2
+            assert presented_sw[1][0] is sw_dlg
+            assert presented_sw[1][1] is win
+
+            sw_dlg.emit("closed")
+            assert win._shortcuts_window is None
+        else:
+            presented_sw = []
+            monkeypatch.setattr(
+                Gtk.ShortcutsWindow,
+                "present",
+                lambda self_sw: presented_sw.append(self_sw),
+            )
+            win.lookup_action("show-shortcuts").activate(None)
+            assert len(presented_sw) == 1
+            assert isinstance(presented_sw[0], Gtk.ShortcutsWindow)
+            assert presented_sw[0].get_transient_for() is win
+            presented_sw[0].emit("destroy")
+            presented_sw[0].destroy()
+            assert win._shortcuts_window is None
 
         # about presents an Adw.AboutDialog populated with ULUM metadata.
         presented = []
@@ -1774,36 +1801,111 @@ def test_app_registers_accelerators_and_quit_action(monkeypatch):
     assert quit_called == [True]
 
 
+def _assert_gtk_shortcuts_window(sw, win, Gtk) -> None:
+    assert isinstance(sw, Gtk.ShortcutsWindow)
+    assert sw.get_transient_for() is win
+
+    all_widgets = list(_walk_widgets(sw))
+    sections = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsSection)]
+    groups = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsGroup)]
+    shortcuts = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsShortcut)]
+
+    assert sections, "ShortcutsWindow must contain at least one Gtk.ShortcutsSection"
+    group_titles = [g.get_property("title") for g in groups]
+    assert "General" in group_titles
+    assert "Navigation" in group_titles
+
+    accels = {sc.get_property("accelerator") for sc in shortcuts}
+    assert "F5 <Control>r" in accels
+    assert "<Control>f" in accels
+    assert "Escape" in accels
+    assert "<Control>question" in accels
+    assert "<Control>q" in accels
+    for idx in range(1, 8):
+        assert f"<Control>{idx}" in accels
+
+
 def test_build_shortcuts_window_has_grouped_sections_and_shortcuts():
-    Gtk, _Adw, win = _create_window()
+    Gtk, Adw, win = _create_window()
+    from gi.repository import GLib
     from ulum.gui.shortcuts import build_shortcuts_window
 
     try:
-        sw = build_shortcuts_window(win)
-        try:
-            assert isinstance(sw, Gtk.ShortcutsWindow)
-            assert sw.get_transient_for() is win
+        if getattr(Adw, "ShortcutsDialog", None) is not None:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                dlg = build_shortcuts_window(win)
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
 
-            all_widgets = list(_walk_widgets(sw))
-            sections = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsSection)]
-            groups = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsGroup)]
-            shortcuts = [w for w in all_widgets if isinstance(w, Gtk.ShortcutsShortcut)]
+            try:
+                assert isinstance(dlg, Adw.ShortcutsDialog)
+                assert dlg.get_title() == "ULUM Shortcuts"
 
-            assert sections, "ShortcutsWindow must contain at least one Gtk.ShortcutsSection"
-            group_titles = [g.get_property("title") for g in groups]
-            assert "General" in group_titles
-            assert "Navigation" in group_titles
+                dlg.present(win)
+                ctx = GLib.MainContext.default()
+                while ctx.pending():
+                    ctx.iteration(False)
 
-            accels = {sc.get_property("accelerator") for sc in shortcuts}
-            assert "F5 <Control>r" in accels
-            assert "<Control>f" in accels
-            assert "Escape" in accels
-            assert "<Control>question" in accels
-            assert "<Control>q" in accels
-            for idx in range(1, 8):
-                assert f"<Control>{idx}" in accels
-        finally:
-            sw.destroy()
+                root = dlg.get_child() if isinstance(dlg, Adw.Dialog) else dlg
+                all_widgets = list(_walk_widgets(root))
+                labels = {w.get_text() for w in all_widgets if isinstance(w, Gtk.Label)}
+                assert "General" in labels
+                assert "Navigation" in labels
+
+                accels = {
+                    w.get_accelerator()
+                    for w in all_widgets
+                    if isinstance(w, Adw.ShortcutLabel)
+                }
+                assert "F5 <Control>r" in accels
+                assert "<Control>f" in accels
+                assert "Escape" in accels
+                assert "<Control>question" in accels
+                assert "<Control>q" in accels
+                for idx in range(1, 8):
+                    assert f"<Control>{idx}" in accels
+            finally:
+                dlg.force_close()
+        else:
+            sw = build_shortcuts_window(win)
+            try:
+                _assert_gtk_shortcuts_window(sw, win, Gtk)
+            finally:
+                sw.destroy()
+    finally:
+        win.destroy()
+
+
+def test_build_shortcuts_window_falls_back_to_gtk_when_adw_dialog_missing(monkeypatch):
+    Gtk, Adw, win = _create_window()
+    from ulum.gui.shortcuts import build_shortcuts_window
+
+    monkeypatch.setattr(Adw, "ShortcutsDialog", None, raising=False)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            sw = build_shortcuts_window(win)
+            try:
+                _assert_gtk_shortcuts_window(sw, win, Gtk)
+            finally:
+                sw.destroy()
+
+            presented_sw = []
+            monkeypatch.setattr(
+                Gtk.ShortcutsWindow,
+                "present",
+                lambda self_sw: presented_sw.append(self_sw),
+            )
+            win.lookup_action("show-shortcuts").activate(None)
+            assert len(presented_sw) == 1
+            assert isinstance(presented_sw[0], Gtk.ShortcutsWindow)
+            assert presented_sw[0].get_transient_for() is win
+            assert win._shortcuts_window is presented_sw[0]
+            presented_sw[0].emit("destroy")
+            presented_sw[0].destroy()
+            assert win._shortcuts_window is None
     finally:
         win.destroy()
 

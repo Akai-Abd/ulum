@@ -1,10 +1,11 @@
-"""Keyboard accelerators and Gtk.ShortcutsWindow builder for ULUM."""
-from typing import Dict, List, Optional, Tuple
+"""Keyboard accelerators and native shortcuts dialog/window builder for ULUM."""
+from typing import Dict, List, Optional, Tuple, Union
 
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gtk
 
 APP_ACCELERATORS: Dict[str, List[str]] = {
     "win.refresh": ["F5", "<Control>r"],
@@ -52,8 +53,21 @@ def register_app_accelerators(app: Gtk.Application) -> None:
         app.set_accels_for_action(action_name, accels)
 
 
-def build_shortcuts_window(parent: Optional[Gtk.Window] = None) -> Gtk.ShortcutsWindow:
-    """Build the native Gtk.ShortcutsWindow describing ULUM's keyboard shortcuts."""
+def build_shortcuts_window(
+    parent: Optional[Gtk.Window] = None,
+) -> Union[Adw.Dialog, Gtk.Window]:
+    """Build the native shortcuts dialog (Adw.ShortcutsDialog or Gtk.ShortcutsWindow fallback)."""
+    shortcuts_dialog_cls = getattr(Adw, "ShortcutsDialog", None)
+    if shortcuts_dialog_cls is not None:
+        dialog = shortcuts_dialog_cls()
+        dialog.set_title("ULUM Shortcuts")
+        for group_title, entries in SHORTCUT_SECTIONS:
+            section = Adw.ShortcutsSection.new(group_title)
+            for accel, title in entries:
+                section.add(Adw.ShortcutsItem.new(title, accel))
+            dialog.add(section)
+        return dialog
+
     window = Gtk.ShortcutsWindow()
     window.set_modal(True)
     if parent is not None:
