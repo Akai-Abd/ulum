@@ -10,12 +10,16 @@ from typing import Callable, List, Optional, Sequence, Tuple
 from ulum.utils.logging import logger
 
 HELPER_BIN_PATH = Path("/usr/bin/ulum-helper")
+INTERNAL_HELPER_ACTIONS = frozenset({"snap-clean-cache", "clear-crash-reports"})
+
 
 def command_exists(binary: str) -> bool:
     return shutil.which(binary) is not None
 
+
 def is_root() -> bool:
     return os.geteuid() == 0
+
 
 def _build_pkexec_cmd(full_cmd: List[str], env_prefix: List[str]) -> List[str]:
     if HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK):
@@ -42,6 +46,37 @@ def _build_pkexec_cmd(full_cmd: List[str], env_prefix: List[str]) -> List[str]:
     return ["pkexec"] + env_prefix + [prog] + full_cmd[1:]
 
 
+def _select_escalation_cmd(
+    cmd: List[str],
+    env_prefix: List[str],
+    pkexec_builder: Callable[[List[str], List[str]], List[str]],
+) -> List[str]:
+    can_sudo_nopasswd = False
+    if command_exists("sudo"):
+        try:
+            can_sudo_nopasswd = (
+                subprocess.run(
+                    ["sudo", "-n", "true"],
+                    capture_output=True,
+                    timeout=5,
+                ).returncode == 0
+            )
+        except Exception:
+            can_sudo_nopasswd = False
+
+    is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+    if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
+        return pkexec_builder(cmd, env_prefix)
+    if command_exists("sudo"):
+        return ["sudo"] + env_prefix + cmd
+    if command_exists("pkexec"):
+        return pkexec_builder(cmd, env_prefix)
+    raise PermissionError("Root privileges required but neither 'sudo' nor 'pkexec' was found.")
+
+
 def _prepare_cmd_and_env(
     cmd: Sequence[str],
     require_root: bool = False,
@@ -49,38 +84,42 @@ def _prepare_cmd_and_env(
 ) -> Tuple[List[str], dict]:
     full_cmd = list(cmd)
     if require_root and not is_root():
-        can_sudo_nopasswd = False
-        if command_exists("sudo"):
-            try:
-                can_sudo_nopasswd = (
-                    subprocess.run(
-                        ["sudo", "-n", "true"],
-                        capture_output=True,
-                        timeout=5,
-                    ).returncode == 0
-                )
-            except Exception:
-                can_sudo_nopasswd = False
-
-        is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
-            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-        )
-
         env_prefix = ["env"] + [f"{k}={v}" for k, v in env.items()] if env else []
-
-        if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
-            full_cmd = _build_pkexec_cmd(full_cmd, env_prefix)
-        elif command_exists("sudo"):
-            full_cmd = ["sudo"] + env_prefix + full_cmd
-        elif command_exists("pkexec"):
-            full_cmd = _build_pkexec_cmd(full_cmd, env_prefix)
-        else:
-            raise PermissionError("Root privileges required but neither 'sudo' nor 'pkexec' was found.")
+        full_cmd = _select_escalation_cmd(full_cmd, env_prefix, _build_pkexec_cmd)
 
     full_env = os.environ.copy()
     if env:
         full_env.update(env)
     return full_cmd, full_env
+
+
+def run_helper_action(
+    action: str,
+    timeout: int = 120,
+    on_line: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute an allow-listed internal ulum-helper action via root/pkexec/sudo."""
+    if action not in INTERNAL_HELPER_ACTIONS:
+        raise ValueError(f"Unsupported internal helper action: {action!r}")
+    base_cmd = [str(HELPER_BIN_PATH), action]
+    if not (HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK)):
+        return subprocess.CompletedProcess(
+            base_cmd,
+            127,
+            stdout="",
+            stderr=f"Privileged helper is not installed at {HELPER_BIN_PATH}.",
+        )
+    if is_root():
+        cmd = base_cmd
+    else:
+        try:
+            cmd = _select_escalation_cmd(base_cmd, [], lambda c, _e: ["pkexec"] + c)
+        except PermissionError as exc:
+            return subprocess.CompletedProcess(base_cmd, 1, stdout="", stderr=str(exc))
+    if on_line is not None or cancel_event is not None:
+        return run_cmd_stream(cmd, require_root=False, timeout=timeout, on_line=on_line, cancel_event=cancel_event)
+    return run_cmd(cmd, require_root=False, timeout=timeout)
 
 def run_cmd(
     cmd: Sequence[str],

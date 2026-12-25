@@ -1,6 +1,5 @@
 import datetime
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -627,58 +626,6 @@ def leftovers_cmd(
     orc.repo.save_cleanup_candidates(candidates, source="system", package_id="<residual>")
     print_leftovers_table(candidates)
 
-_INTERNAL_HELPER_ACTIONS = frozenset({"snap-clean-cache", "clear-crash-reports"})
-
-
-def _run_internal_helper_action(
-    action: str,
-    on_line=None,
-    cancel_event=None,
-) -> subprocess.CompletedProcess[str]:
-    """Execute an internal-only ulum-helper action via pkexec/sudo/direct helper binary."""
-    if action not in _INTERNAL_HELPER_ACTIONS:
-        raise ValueError(f"Unsupported internal helper action: {action!r}")
-    from ulum.utils.process import HELPER_BIN_PATH, command_exists, is_root, run_cmd, run_cmd_stream
-
-    if not (HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK)):
-        return subprocess.CompletedProcess(
-            [str(HELPER_BIN_PATH), action],
-            127,
-            stdout="",
-            stderr=f"Privileged helper is not installed at {HELPER_BIN_PATH}.",
-        )
-    if is_root():
-        cmd = [str(HELPER_BIN_PATH), action]
-    else:
-        can_sudo_nopasswd = False
-        if command_exists("sudo"):
-            try:
-                can_sudo_nopasswd = (
-                    subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5).returncode == 0
-                )
-            except Exception:
-                can_sudo_nopasswd = False
-        is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
-            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-        )
-        if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
-            cmd = ["pkexec", str(HELPER_BIN_PATH), action]
-        elif command_exists("sudo"):
-            cmd = ["sudo", str(HELPER_BIN_PATH), action]
-        elif command_exists("pkexec"):
-            cmd = ["pkexec", str(HELPER_BIN_PATH), action]
-        else:
-            return subprocess.CompletedProcess(
-                [str(HELPER_BIN_PATH), action],
-                1,
-                stdout="",
-                stderr="Root privileges required but neither 'sudo' nor 'pkexec' was found.",
-            )
-    if on_line is not None or cancel_event is not None:
-        return run_cmd_stream(cmd, require_root=False, timeout=120, on_line=on_line, cancel_event=cancel_event)
-    return run_cmd(cmd, require_root=False, timeout=120)
-
-
 @app.command("cleanup")
 def cleanup_cmd(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation for verified leftovers, kernels, or system cleanup"),
@@ -754,7 +701,7 @@ def cleanup_cmd(
         if not yes and not Confirm.ask("Proceed with these safe system cleanup operations?"):
             console.print("[dim]System cleanup cancelled.[/dim]")
             return
-        from ulum.utils.process import run_cmd
+        from ulum.utils.process import run_cmd, run_helper_action
 
         actions_done: list[str] = []
         errors: list[str] = []
@@ -792,7 +739,7 @@ def cleanup_cmd(
                     errors.append((res_j.stderr or res_j.stdout or f"journalctl vacuum failed ({res_j.returncode})").strip())
                     exit_code = exit_code or res_j.returncode or 1
             if crash_reports and crash_report_paths:
-                res_cr = _run_internal_helper_action("clear-crash-reports")
+                res_cr = run_helper_action("clear-crash-reports")
                 if res_cr.returncode == 0:
                     actions_done.append(f"clear-crash-reports ({len(crash_report_paths)} files)")
                 else:

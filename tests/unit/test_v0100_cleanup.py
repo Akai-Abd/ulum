@@ -515,7 +515,7 @@ def test_cli_cleanup_opt_in_execution_boundaries(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        "ulum.cli.app._run_internal_helper_action",
+        "ulum.utils.process.run_helper_action",
         lambda action, **kw: (
             helper_actions.append(action)
             or subprocess.CompletedProcess(["ulum-helper", action], 0, stdout="ok", stderr="")
@@ -615,5 +615,132 @@ def test_gui_leftovers_extended_cleanup_and_runtime_owners(monkeypatch):
         assert shown and shown[0][0] == "Flatpak Runtime Owners"
         assert "org.gnome.Calculator" in shown[0][1]
         assert _format_runtime_owners_text({}) .startswith("No Flatpak runtime")
+    finally:
+        win.destroy()
+
+
+def test_run_helper_action_shared_escalation(tmp_path: Path, monkeypatch):
+    from ulum.utils import process as proc_mod
+
+    with pytest.raises(ValueError, match="Unsupported internal helper action"):
+        proc_mod.run_helper_action("rm-everything")
+
+    missing = tmp_path / "missing-helper"
+    monkeypatch.setattr(proc_mod, "HELPER_BIN_PATH", missing)
+    res_missing = proc_mod.run_helper_action("snap-clean-cache")
+    assert res_missing.returncode == 127
+    assert "not installed" in res_missing.stderr
+
+    fake_helper = tmp_path / "ulum-helper"
+    fake_helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_helper.chmod(0o755)
+    monkeypatch.setattr(proc_mod, "HELPER_BIN_PATH", fake_helper)
+    monkeypatch.setattr(proc_mod, "is_root", lambda: False)
+    monkeypatch.setattr(
+        proc_mod,
+        "_select_escalation_cmd",
+        lambda cmd, env_prefix, pkexec_builder: pkexec_builder(cmd, env_prefix),
+    )
+    captured = []
+    monkeypatch.setattr(
+        proc_mod,
+        "run_cmd",
+        lambda cmd, **kw: (
+            captured.append((list(cmd), bool(kw.get("require_root"))))
+            or subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        ),
+    )
+    res_ok = proc_mod.run_helper_action("clear-crash-reports")
+    assert res_ok.returncode == 0
+    assert captured == [(["pkexec", str(fake_helper), "clear-crash-reports"], False)]
+
+
+def test_gui_leftovers_action_toasts_and_refresh_boundaries(monkeypatch):
+    from unittest.mock import patch
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.views import leftovers as leftovers_view
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        toasts = []
+        errors = []
+        refresh_calls = []
+
+        monkeypatch.setattr(win, "toast", lambda msg: toasts.append(msg))
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr(leftovers_view, "show_confirm_dialog", lambda _p, **kw: kw["on_confirm"]())
+        monkeypatch.setattr(leftovers_view, "show_error_dialog", lambda _p, title, msg: errors.append((title, msg)))
+        monkeypatch.setattr(SystemCleaner, "get_dpkg_rc_packages", classmethod(lambda cls: ["old-pkg"]))
+        monkeypatch.setattr(SystemCleaner, "get_snap_cache_size", classmethod(lambda cls, cache_dir=None: 0))
+        monkeypatch.setattr(SystemCleaner, "get_journal_disk_usage", classmethod(lambda cls: 0))
+        monkeypatch.setattr(SystemCleaner, "get_crash_reports", classmethod(lambda cls, crash_dir=None: []))
+        monkeypatch.setattr(FlatpakAdapter, "get_runtime_owners", lambda self: {})
+
+        orig_refresh = leftovers_view._refresh_extended_cleanup
+
+        def spy_refresh(w, show_toast=True):
+            refresh_calls.append(show_toast)
+            return orig_refresh(w, show_toast=show_toast)
+
+        monkeypatch.setattr(leftovers_view, "_refresh_extended_cleanup", spy_refresh)
+        win._extended_cleanup_state = {"rc_pkgs": ["old-pkg"]}
+
+        # 1. Cancel (exit 130) -> shows cancel toast, NO refresh
+        monkeypatch.setattr(
+            win,
+            "run_operation_stream",
+            lambda _title, task, done: done(subprocess.CompletedProcess(["x"], 130, "", "cancelled"), None),
+        )
+        leftovers_view._confirm_and_run_rc_purge(win)
+        leftovers_view._confirm_and_run_internal_action(win, "snap-clean-cache", "Clean Snap Cache", "msg", "Clean")
+        leftovers_view._confirm_and_run_journal_vacuum(win)
+        assert refresh_calls == []
+        assert toasts == [
+            "Residual config purge cancelled.",
+            "Clean Snap Cache cancelled.",
+            "Journal vacuum cancelled.",
+        ]
+
+        # 2. Error -> shows error dialog, NO refresh
+        toasts.clear()
+        monkeypatch.setattr(
+            win,
+            "run_operation_stream",
+            lambda _title, task, done: done(subprocess.CompletedProcess(["x"], 1, "", "boom"), None),
+        )
+        leftovers_view._confirm_and_run_internal_action(win, "clear-crash-reports", "Clear Crash Reports", "msg", "Clear")
+        assert refresh_calls == []
+        assert len(errors) == 1 and errors[0][0] == "Clear Crash Reports Failed"
+
+        # 3. Success -> shows success toast AND refreshes silently (show_toast=False) without clobbering
+        errors.clear()
+        monkeypatch.setattr(
+            win,
+            "run_operation_stream",
+            lambda _title, task, done: done(subprocess.CompletedProcess(["x"], 0, "ok", ""), None),
+        )
+        leftovers_view._confirm_and_run_rc_purge(win)
+        leftovers_view._confirm_and_run_internal_action(win, "snap-clean-cache", "Clean Snap Cache", "msg", "Clean")
+        leftovers_view._confirm_and_run_journal_vacuum(win)
+        assert refresh_calls == [False, False, False]
+        assert toasts == [
+            "Purged 1 residual package config(s).",
+            "Clean Snap Cache completed.",
+            "Vacuumed systemd journal to 500M.",
+        ]
     finally:
         win.destroy()

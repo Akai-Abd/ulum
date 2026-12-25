@@ -1,7 +1,5 @@
 """View 3: Leftovers & Cleanup view builder."""
 import os
-import subprocess
-import sys
 from typing import TYPE_CHECKING, Dict, List
 
 import gi
@@ -27,40 +25,12 @@ from ulum.gui.widgets import (
 )
 from ulum.removal.system_cleanup import SystemCleaner
 from ulum.utils.helper import _ALLOWED_JOURNAL_VACUUM_SIZES
-from ulum.utils.process import HELPER_BIN_PATH, command_exists, is_root, run_cmd_stream
+from ulum.utils.process import run_cmd_stream, run_helper_action
 
 if TYPE_CHECKING:
     from ulum.gui.window import MainWindow
 
 _JOURNAL_SIZE_CHOICES = ["100M", "200M", "500M", "1G"]
-_INTERNAL_HELPER_ACTIONS = frozenset({"snap-clean-cache", "clear-crash-reports"})
-
-
-def _build_internal_helper_cmd(action: str) -> tuple[List[str] | None, str]:
-    if action not in _INTERNAL_HELPER_ACTIONS:
-        return None, f"Unsupported helper action: {action!r}"
-    if not (HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK)):
-        return None, f"Privileged helper is not installed at {HELPER_BIN_PATH}."
-    if is_root():
-        return [str(HELPER_BIN_PATH), action], ""
-    can_sudo_nopasswd = False
-    if command_exists("sudo"):
-        try:
-            can_sudo_nopasswd = (
-                subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5).returncode == 0
-            )
-        except Exception:
-            can_sudo_nopasswd = False
-    is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
-        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
-    )
-    if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
-        return ["pkexec", str(HELPER_BIN_PATH), action], ""
-    if command_exists("sudo"):
-        return ["sudo", str(HELPER_BIN_PATH), action], ""
-    if command_exists("pkexec"):
-        return ["pkexec", str(HELPER_BIN_PATH), action], ""
-    return None, "Root privileges required but neither 'sudo' nor 'pkexec' was found."
 
 
 def _replace_expander_rows(expander: Adw.ExpanderRow, tracked: List[Gtk.Widget], new_rows: List[Gtk.Widget]) -> None:
@@ -84,7 +54,7 @@ def _format_runtime_owners_text(owners: Dict[str, List[str]]) -> str:
     return "\n".join(lines)
 
 
-def _refresh_extended_cleanup(win: "MainWindow") -> None:
+def _refresh_extended_cleanup(win: "MainWindow", show_toast: bool = True) -> None:
     def task():
         rc_pkgs = SystemCleaner.get_dpkg_rc_packages()
         snap_cache = SystemCleaner.get_snap_cache_size()
@@ -149,7 +119,8 @@ def _refresh_extended_cleanup(win: "MainWindow") -> None:
         else:
             tooltip = "Show which Flatpak apps depend on each installed runtime"
         win.btn_runtime_owners.set_tooltip_text(tooltip)
-        win.toast("Refreshed extended cleanup diagnostics.")
+        if show_toast:
+            win.toast("Refreshed extended cleanup diagnostics.")
 
     win.run_in_background(task, done)
 
@@ -199,12 +170,13 @@ def _confirm_and_run_rc_purge(win: "MainWindow") -> None:
         def done(res, err):
             if res is not None and res.returncode == 130:
                 win.toast("Residual config purge cancelled.")
-            elif err or (res is not None and res.returncode != 0):
+                return
+            if err or (res is not None and res.returncode != 0):
                 detail = str(err) if err else (res.stderr or res.stdout or f"Exit {res.returncode}")
                 show_error_dialog(win, "RC Purge Failed", detail)
-            else:
-                win.toast(f"Purged {len(rc_pkgs)} residual package config(s).")
-            _refresh_extended_cleanup(win)
+                return
+            win.toast(f"Purged {len(rc_pkgs)} residual package config(s).")
+            _refresh_extended_cleanup(win, show_toast=False)
 
         win.run_operation_stream("Purge Residual Configs", task, done)
 
@@ -221,21 +193,19 @@ def _confirm_and_run_rc_purge(win: "MainWindow") -> None:
 def _confirm_and_run_internal_action(win: "MainWindow", action: str, title: str, message: str, confirm_label: str) -> None:
     def execute() -> None:
         def task(on_line, cancel_event):
-            cmd, err = _build_internal_helper_cmd(action)
-            if cmd is None:
-                return subprocess.CompletedProcess([action], 1, stdout="", stderr=err)
             on_line(f"[HELPER] Running {action}...")
-            return run_cmd_stream(cmd, require_root=False, timeout=120, on_line=on_line, cancel_event=cancel_event)
+            return run_helper_action(action, timeout=120, on_line=on_line, cancel_event=cancel_event)
 
         def done(res, err):
             if res is not None and res.returncode == 130:
                 win.toast(f"{title} cancelled.")
-            elif err or (res is not None and res.returncode != 0):
+                return
+            if err or (res is not None and res.returncode != 0):
                 detail = str(err) if err else (res.stderr or res.stdout or f"Exit {res.returncode}")
                 show_error_dialog(win, f"{title} Failed", detail)
-            else:
-                win.toast(f"{title} completed.")
-            _refresh_extended_cleanup(win)
+                return
+            win.toast(f"{title} completed.")
+            _refresh_extended_cleanup(win, show_toast=False)
 
         win.run_operation_stream(title, task, done)
 
@@ -271,12 +241,13 @@ def _confirm_and_run_journal_vacuum(win: "MainWindow") -> None:
         def done(res, err):
             if res is not None and res.returncode == 130:
                 win.toast("Journal vacuum cancelled.")
-            elif err or (res is not None and res.returncode != 0):
+                return
+            if err or (res is not None and res.returncode != 0):
                 detail = str(err) if err else (res.stderr or res.stdout or f"Exit {res.returncode}")
                 show_error_dialog(win, "Journal Vacuum Failed", detail)
-            else:
-                win.toast(f"Vacuumed systemd journal to {size}.")
-            _refresh_extended_cleanup(win)
+                return
+            win.toast(f"Vacuumed systemd journal to {size}.")
+            _refresh_extended_cleanup(win, show_toast=False)
 
         win.run_operation_stream("Vacuum Systemd Journal", task, done)
 
