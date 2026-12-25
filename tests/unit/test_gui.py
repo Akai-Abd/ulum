@@ -541,3 +541,177 @@ def test_gui_doctor_repositories_panel_populates_safely_and_reverts_on_failure(m
         assert len(error_dialogs) == 1
     finally:
         win.destroy()
+
+
+def test_gui_settings_automation_controls_and_validation(tmp_path, monkeypatch):
+    from ulum.core.config import AutomationConfig, ConfigCorruptError, UlumConfig, load_config
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    cfg_dir = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_dir))
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "test_gui.db"))
+
+    initial_cfg = UlumConfig(
+        automation=AutomationConfig(
+            cadence="daily",
+            quiet_hours="22:00-07:00",
+            prestage_downloads=False,
+            webhook_url="https://ntfy.sh/initial-topic",
+        )
+    )
+    saved_snapshots = []
+
+    def _fake_save(cfg):
+        from ulum.core.config import save_config as real_save
+
+        real_save(cfg, cfg_dir / "ulum" / "config.toml")
+        saved_snapshots.append(
+            (
+                cfg.automation.cadence,
+                cfg.automation.prestage_downloads,
+                cfg.automation.quiet_hours,
+                cfg.automation.webhook_url,
+            )
+        )
+
+    monkeypatch.setattr("ulum.gui.window.load_config", lambda: initial_cfg)
+    monkeypatch.setattr("ulum.gui.views.settings.save_config", _fake_save, raising=False)
+
+    toasts = []
+    errors = []
+    try:
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        monkeypatch.setattr(win, "toast", lambda msg: toasts.append(msg))
+        monkeypatch.setattr(
+            "ulum.gui.views.settings.show_error_dialog",
+            lambda _p, title, msg: errors.append((title, msg)),
+            raising=False,
+        )
+
+        # Group and controls exist with initial config values (no save triggered during build)
+        assert hasattr(win, "automation_group")
+        assert hasattr(win, "automation_cadence_row")
+        assert hasattr(win, "automation_prestage_row")
+        assert hasattr(win, "quiet_hours_entry_row")
+        assert hasattr(win, "webhook_entry_row")
+        assert hasattr(win, "webhook_warning_row")
+        assert hasattr(win, "quiet_hours_warning_row")
+        assert saved_snapshots == []
+
+        cadence_model = win.automation_cadence_row.get_model()
+        assert [cadence_model.get_string(i) for i in range(cadence_model.get_n_items())] == [
+            "Hourly",
+            "Daily",
+            "Weekly",
+        ]
+        assert win.automation_cadence_row.get_selected() == 1
+        assert win.automation_prestage_row.get_active() is False
+        prestage_sub = win.automation_prestage_row.get_subtitle().lower()
+        assert "metered" in prestage_sub
+        assert "unattended" in prestage_sub
+        assert win.quiet_hours_entry_row.get_text() == "22:00-07:00"
+        assert win.webhook_entry_row.get_text() == "https://ntfy.sh/initial-topic"
+        assert win.webhook_warning_row.get_visible() is False
+        assert win.quiet_hours_warning_row.get_visible() is False
+
+        # Cadence change persists immediately
+        win.automation_cadence_row.set_selected(2)
+        assert win.config.automation.cadence == "weekly"
+        assert saved_snapshots[-1][0] == "weekly"
+
+        # Pre-stage toggle persists immediately
+        win.automation_prestage_row.set_active(True)
+        assert win.config.automation.prestage_downloads is True
+        assert saved_snapshots[-1][1] is True
+
+        # Invalid quiet hours rejected with error CSS class and warning, not saved
+        save_count = len(saved_snapshots)
+        for bad_window in ("25:00-07:00", "22:99-07:00", "bad", "08:00-08:00", "8:00-17:00"):
+            win.quiet_hours_entry_row.set_text(bad_window)
+            win.quiet_hours_entry_row.emit("apply")
+            assert win.quiet_hours_entry_row.has_css_class("error") is True
+            assert win.quiet_hours_warning_row.get_visible() is True
+            assert len(saved_snapshots) == save_count
+            assert win.config.automation.quiet_hours == "22:00-07:00"
+
+        # Valid quiet hours saved; clearing sets None
+        win.quiet_hours_entry_row.set_text("13:00-17:00")
+        win.quiet_hours_entry_row.emit("apply")
+        assert win.quiet_hours_entry_row.has_css_class("error") is False
+        assert win.quiet_hours_warning_row.get_visible() is False
+        assert win.config.automation.quiet_hours == "13:00-17:00"
+        assert saved_snapshots[-1][2] == "13:00-17:00"
+
+        win.quiet_hours_entry_row.set_text("   ")
+        win.quiet_hours_entry_row.emit("apply")
+        assert win.config.automation.quiet_hours is None
+        assert saved_snapshots[-1][2] is None
+
+        # Invalid webhook URLs rejected with error CSS class & warning, not saved
+        save_count = len(saved_snapshots)
+        for bad_url in (
+            "http://example.com/hook",
+            "https://127.0.0.1/hook",
+            "https://localhost/hook",
+            "https://user:pass@example.com/hook",
+            "ftp://example.com/hook",
+        ):
+            win.webhook_entry_row.set_text(bad_url)
+            win.webhook_entry_row.emit("apply")
+            assert win.webhook_entry_row.has_css_class("error") is True
+            assert win.webhook_warning_row.get_visible() is True
+            assert "https" in win.webhook_warning_row.get_subtitle().lower()
+            assert len(saved_snapshots) == save_count
+            assert win.config.automation.webhook_url == "https://ntfy.sh/initial-topic"
+
+        # Valid HTTPS webhook URL saved; clearing sets None
+        win.webhook_entry_row.set_text("https://hooks.example.com/ulum")
+        win.webhook_entry_row.emit("apply")
+        assert win.webhook_entry_row.has_css_class("error") is False
+        assert win.webhook_warning_row.get_visible() is False
+        assert win.config.automation.webhook_url == "https://hooks.example.com/ulum"
+        assert saved_snapshots[-1][3] == "https://hooks.example.com/ulum"
+
+        win.webhook_entry_row.set_text("")
+        win.webhook_entry_row.emit("apply")
+        assert win.config.automation.webhook_url is None
+        assert saved_snapshots[-1][3] is None
+        assert win.webhook_entry_row.has_css_class("error") is False
+
+        # Config round-tripped cleanly on disk
+        reloaded = load_config(cfg_dir / "ulum" / "config.toml")
+        assert reloaded.automation.cadence == "weekly"
+        assert reloaded.automation.prestage_downloads is True
+        assert reloaded.automation.quiet_hours is None
+        assert reloaded.automation.webhook_url is None
+
+        # ConfigCorruptError shows error dialog and reverts cadence/pre-stage controls
+        def _raise_corrupt(_cfg):
+            raise ConfigCorruptError("config.toml is corrupt")
+
+        monkeypatch.setattr("ulum.gui.views.settings.save_config", _raise_corrupt)
+        win.automation_cadence_row.set_selected(0)
+        assert len(errors) == 1
+        assert win.config.automation.cadence == "weekly"
+        assert win.automation_cadence_row.get_selected() == 2
+
+        win.automation_prestage_row.set_active(False)
+        assert len(errors) == 2
+        assert win.config.automation.prestage_downloads is True
+        assert win.automation_prestage_row.get_active() is True
+    finally:
+        win.destroy()

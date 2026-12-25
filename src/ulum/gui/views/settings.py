@@ -9,13 +9,242 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from ulum import __version__
+from ulum.core.automation import _QUIET_HOURS_RE, is_valid_webhook_url
+from ulum.core.config import (
+    AutomationConfig,
+    ConfigCorruptError,
+    VALID_AUTOMATION_CADENCES,
+    save_config,
+)
 from ulum.core.system import get_system_info
 from ulum.db.database import get_db_path
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
+from ulum.gui.dialogs import show_error_dialog
 from ulum.gui.widgets import ADAPTER_DESCRIPTIONS, _make_action_bar, _make_button
 
 if TYPE_CHECKING:
     from ulum.gui.window import MainWindow
+
+_CADENCE_LABELS = [c.capitalize() for c in VALID_AUTOMATION_CADENCES]
+
+
+def _is_valid_quiet_hours(value: str) -> bool:
+    """Return True if value is a valid non-empty HH:MM-HH:MM window with distinct bounds."""
+    match = _QUIET_HOURS_RE.match(value)
+    if not match:
+        return False
+    sh, sm, eh, em = (int(g) for g in match.groups())
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return False
+    return (sh, sm) != (eh, em)
+
+
+def _get_automation_config(win: "MainWindow") -> AutomationConfig:
+    auto_cfg = getattr(win.config, "automation", None)
+    if not isinstance(auto_cfg, AutomationConfig):
+        auto_cfg = AutomationConfig()
+        win.config.automation = auto_cfg
+    return auto_cfg
+
+
+def _save_automation_config(win: "MainWindow", toast_msg: str) -> bool:
+    try:
+        save_config(win.config)
+        win.toast(toast_msg)
+        return True
+    except ConfigCorruptError as e:
+        show_error_dialog(win, "Config Save Error", str(e))
+        return False
+    except Exception as e:
+        show_error_dialog(win, "Config Save Error", str(e))
+        return False
+
+
+def _set_entry_error(entry_row: Adw.EntryRow, warning_row: Adw.ActionRow, message: str | None) -> None:
+    if message:
+        entry_row.add_css_class("error")
+        warning_row.set_subtitle(message)
+        warning_row.set_visible(True)
+    else:
+        entry_row.remove_css_class("error")
+        warning_row.set_subtitle("")
+        warning_row.set_visible(False)
+
+
+def _build_automation_group(win: "MainWindow") -> Adw.PreferencesGroup:
+    auto_cfg = _get_automation_config(win)
+    group = Adw.PreferencesGroup(
+        title="Automation",
+        description="Configure background check cadence, download pre-staging, quiet hours, and HTTPS webhooks.",
+    )
+    win.automation_group = group
+    win._suppress_automation_saves = True
+
+    cadence_val = (auto_cfg.cadence or "daily").strip().lower()
+    cadence_idx = (
+        VALID_AUTOMATION_CADENCES.index(cadence_val)
+        if cadence_val in VALID_AUTOMATION_CADENCES
+        else VALID_AUTOMATION_CADENCES.index("daily")
+    )
+    win.automation_cadence_row = Adw.ComboRow(
+        use_markup=False,
+        title="Check Cadence",
+        subtitle="How often background checks run (used by ulum-check.timer)",
+        model=Gtk.StringList.new(_CADENCE_LABELS),
+    )
+    win.automation_cadence_row.set_selected(cadence_idx)
+
+    def _on_cadence_changed(combo_row: Adw.ComboRow, _param) -> None:
+        if getattr(win, "_suppress_automation_saves", False):
+            return
+        cfg = _get_automation_config(win)
+        prev_cadence = cfg.cadence
+        selected_idx = int(combo_row.get_selected())
+        new_cadence = (
+            VALID_AUTOMATION_CADENCES[selected_idx]
+            if 0 <= selected_idx < len(VALID_AUTOMATION_CADENCES)
+            else "daily"
+        )
+        # Guard against deferred GObject notify::selected emitted after a revert.
+        if new_cadence == prev_cadence:
+            return
+        cfg.cadence = new_cadence
+        if not _save_automation_config(win, f"Automation cadence set to {new_cadence}."):
+            cfg.cadence = prev_cadence
+            prev_idx = (
+                VALID_AUTOMATION_CADENCES.index(prev_cadence)
+                if prev_cadence in VALID_AUTOMATION_CADENCES
+                else VALID_AUTOMATION_CADENCES.index("daily")
+            )
+            win._suppress_automation_saves = True
+            combo_row.set_selected(prev_idx)
+            win._suppress_automation_saves = False
+
+    win.automation_cadence_row.connect("notify::selected", _on_cadence_changed)
+    group.add(win.automation_cadence_row)
+
+    win.automation_prestage_row = Adw.SwitchRow(
+        use_markup=False,
+        title="Pre-stage Downloads",
+        subtitle="Download updates in the background; skips metered connections and never installs unattended",
+    )
+    win.automation_prestage_row.set_active(bool(auto_cfg.prestage_downloads))
+
+    def _on_prestage_toggled(switch_row: Adw.SwitchRow, _param) -> None:
+        if getattr(win, "_suppress_automation_saves", False):
+            return
+        cfg = _get_automation_config(win)
+        prev_val = bool(cfg.prestage_downloads)
+        new_val = bool(switch_row.get_active())
+        if new_val == prev_val:
+            return
+        cfg.prestage_downloads = new_val
+        state_label = "enabled" if new_val else "disabled"
+        if not _save_automation_config(win, f"Download pre-staging {state_label}."):
+            cfg.prestage_downloads = prev_val
+            win._suppress_automation_saves = True
+            switch_row.set_active(prev_val)
+            win._suppress_automation_saves = False
+
+    win.automation_prestage_row.connect("notify::active", _on_prestage_toggled)
+    group.add(win.automation_prestage_row)
+
+    win.quiet_hours_entry_row = Adw.EntryRow(
+        use_markup=False,
+        title="Quiet Hours (HH:MM-HH:MM, optional)",
+    )
+    win.quiet_hours_entry_row.set_show_apply_button(True)
+    win.quiet_hours_entry_row.set_text(auto_cfg.quiet_hours or "")
+    win.quiet_hours_warning_row = Adw.ActionRow(
+        use_markup=False,
+        title="Invalid quiet hours",
+        subtitle="",
+    )
+    win.quiet_hours_warning_row.set_visible(False)
+
+    def _on_quiet_hours_changed(entry_row: Adw.EntryRow) -> None:
+        raw = entry_row.get_text().strip()
+        if not raw or _is_valid_quiet_hours(raw):
+            _set_entry_error(entry_row, win.quiet_hours_warning_row, None)
+
+    def _on_quiet_hours_apply(entry_row: Adw.EntryRow) -> None:
+        raw = entry_row.get_text().strip()
+        if raw and not _is_valid_quiet_hours(raw):
+            _set_entry_error(
+                entry_row,
+                win.quiet_hours_warning_row,
+                "Use HH:MM-HH:MM with distinct 24-hour times (e.g. 22:00-07:00), or leave empty to disable.",
+            )
+            return
+        _set_entry_error(entry_row, win.quiet_hours_warning_row, None)
+        cfg = _get_automation_config(win)
+        prev_val = cfg.quiet_hours
+        cfg.quiet_hours = raw or None
+        msg = f"Quiet hours set to {raw}." if raw else "Quiet hours disabled."
+        if not _save_automation_config(win, msg):
+            cfg.quiet_hours = prev_val
+
+    win.quiet_hours_entry_row.connect("changed", _on_quiet_hours_changed)
+    win.quiet_hours_entry_row.connect("apply", _on_quiet_hours_apply)
+    group.add(win.quiet_hours_entry_row)
+    group.add(win.quiet_hours_warning_row)
+
+    if auto_cfg.quiet_hours and not _is_valid_quiet_hours(auto_cfg.quiet_hours.strip()):
+        _set_entry_error(
+            win.quiet_hours_entry_row,
+            win.quiet_hours_warning_row,
+            "Use HH:MM-HH:MM with distinct 24-hour times (e.g. 22:00-07:00), or leave empty to disable.",
+        )
+
+    win.webhook_entry_row = Adw.EntryRow(
+        use_markup=False,
+        title="Webhook URL (HTTPS only, optional)",
+    )
+    win.webhook_entry_row.set_show_apply_button(True)
+    win.webhook_entry_row.set_text(auto_cfg.webhook_url or "")
+    win.webhook_warning_row = Adw.ActionRow(
+        use_markup=False,
+        title="Invalid webhook URL",
+        subtitle="",
+    )
+    win.webhook_warning_row.set_visible(False)
+
+    def _on_webhook_changed(entry_row: Adw.EntryRow) -> None:
+        raw = entry_row.get_text().strip()
+        if not raw or is_valid_webhook_url(raw):
+            _set_entry_error(entry_row, win.webhook_warning_row, None)
+
+    def _on_webhook_apply(entry_row: Adw.EntryRow) -> None:
+        raw = entry_row.get_text().strip()
+        if raw and not is_valid_webhook_url(raw):
+            _set_entry_error(
+                entry_row,
+                win.webhook_warning_row,
+                "Webhook URL must use https:// with a non-loopback host and no embedded credentials.",
+            )
+            return
+        _set_entry_error(entry_row, win.webhook_warning_row, None)
+        cfg = _get_automation_config(win)
+        prev_val = cfg.webhook_url
+        cfg.webhook_url = raw or None
+        msg = "Webhook URL saved." if raw else "Webhook URL cleared."
+        if not _save_automation_config(win, msg):
+            cfg.webhook_url = prev_val
+
+    win.webhook_entry_row.connect("changed", _on_webhook_changed)
+    win.webhook_entry_row.connect("apply", _on_webhook_apply)
+    group.add(win.webhook_entry_row)
+    group.add(win.webhook_warning_row)
+
+    if auto_cfg.webhook_url and not is_valid_webhook_url(auto_cfg.webhook_url.strip()):
+        _set_entry_error(
+            win.webhook_entry_row,
+            win.webhook_warning_row,
+            "Webhook URL must use https:// with a non-loopback host and no embedded credentials.",
+        )
+
+    win._suppress_automation_saves = False
+    return group
 
 
 def build_settings_view(win: "MainWindow") -> None:
@@ -79,6 +308,7 @@ def build_settings_view(win: "MainWindow") -> None:
     win._suppress_schedule_toggle = False
     notif_group.add(win.switch_schedule)
     page.add(notif_group)
+    page.add(_build_automation_group(win))
 
     # Self-Updater Group
     self_group = Adw.PreferencesGroup(
