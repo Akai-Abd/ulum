@@ -6,7 +6,7 @@ import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Set
+from typing import Dict, List, Set
 
 logger = logging.getLogger("ulum")
 _CORRUPT_CONFIG_PATHS: Set[Path] = set()
@@ -75,6 +75,7 @@ class UlumConfig:
     require_confirmation: bool = True
     log_level: str = "INFO"
     update_channel: str = "stable"
+    appimage_sources: Dict[str, str] = field(default_factory=dict)
 
 
 def normalize_qualified_id(identifier: str) -> str:
@@ -104,6 +105,14 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             data = tomllib.load(f)
         raw_channel = str(data.get("update_channel", "stable")).strip().lower()
         channel = raw_channel if raw_channel in ("stable", "nightly") else "stable"
+        raw_sources = data.get("appimage_sources", {})
+        if not isinstance(raw_sources, dict):
+            raise ValueError("appimage_sources must be a TOML table.")
+        appimage_sources = {
+            k.strip(): v.strip()
+            for k, v in raw_sources.items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
         cfg = UlumConfig(
             enabled_adapters=data.get("enabled_adapters", _default_enabled_adapters()),
             excluded_packages=data.get("excluded_packages", []),
@@ -111,6 +120,7 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             require_confirmation=data.get("require_confirmation", True),
             log_level=str(data.get("log_level", "INFO")).upper(),
             update_channel=channel,
+            appimage_sources=appimage_sources,
         )
         with _CORRUPT_PATHS_LOCK:
             _CORRUPT_CONFIG_PATHS.discard(key)
@@ -172,6 +182,14 @@ require_confirmation = {str(config.require_confirmation).lower()}
 log_level = {json.dumps(str(config.log_level))}
 update_channel = {json.dumps(safe_channel)}
 """
+    clean_sources = sorted(
+        (k.strip(), v.strip())
+        for k, v in config.appimage_sources.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    )
+    if clean_sources:
+        source_lines = "\n".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in clean_sources)
+        content += f"\n[appimage_sources]\n{source_lines}\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
