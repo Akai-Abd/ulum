@@ -12,6 +12,7 @@ from ulum.core.models import (
     ScopeType,
     SourceType,
     UpdateRecord,
+    UrgencyLevel,
 )
 from ulum.utils.fs import parse_byte_size
 from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
@@ -119,9 +120,136 @@ def parse_apt_deferred_updates(stdout: str) -> List[Dict[str, str]]:
     return results
 
 
+def _is_security_version(version) -> bool:
+    """Return True if a python3-apt Version originates from a security pocket."""
+    for origin in getattr(version, "origins", None) or ():
+        archive = str(getattr(origin, "archive", "") or "").strip()
+        label = str(getattr(origin, "label", "") or "").strip()
+        if archive.endswith("-security") or "security" in archive.lower() or "security" in label.lower():
+            return True
+    return False
+
+
 class AptAdapter(BaseAdapter):
-    def __init__(self):
+    def __init__(self, use_python_apt: bool = False):
         self._last_download_size: Optional[int] = None
+        self.use_python_apt = bool(use_python_apt)
+
+    def _open_python_apt_cache(self):
+        try:
+            import apt
+            return apt.Cache()
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("python3-apt unavailable or failed to open cache; falling back to CLI: %s", exc)
+            return None
+
+    def _list_installed_python_apt(self) -> Optional[List[ApplicationRecord]]:
+        cache = self._open_python_apt_cache()
+        if cache is None:
+            return None
+        try:
+            apps: List[ApplicationRecord] = []
+            for pkg in cache:
+                if not getattr(pkg, "is_installed", False):
+                    continue
+                installed = getattr(pkg, "installed", None)
+                version = getattr(installed, "version", None) if installed is not None else None
+                pkg_name = str(getattr(pkg, "name", "") or "").strip()
+                if not pkg_name or not version:
+                    continue
+                arch_attr = getattr(pkg, "architecture", None)
+                try:
+                    pkg_arch = arch_attr() if callable(arch_attr) else arch_attr
+                except Exception:
+                    pkg_arch = None
+                apps.append(
+                    ApplicationRecord(
+                        source=SourceType.APT,
+                        source_scope=ScopeType.SYSTEM,
+                        package_id=pkg_name,
+                        display_name=pkg_name,
+                        installed_version=str(version),
+                        install_location="/usr",
+                        arch=str(pkg_arch) if pkg_arch else None,
+                    )
+                )
+            return apps
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("python3-apt list_installed failed; falling back to CLI: %s", exc)
+            return None
+        finally:
+            close_fn = getattr(cache, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def _check_updates_python_apt(
+        self,
+        installed_apps: Optional[Dict[str, ApplicationRecord]] = None,
+    ) -> Optional[List[UpdateRecord]]:
+        cache = self._open_python_apt_cache()
+        if cache is None:
+            return None
+        try:
+            updates: List[UpdateRecord] = []
+            total_dl_bytes = 0
+            installed_map = installed_apps or {}
+            for pkg in cache:
+                if not (getattr(pkg, "is_installed", False) and getattr(pkg, "is_upgradable", False)):
+                    continue
+                pkg_name = str(getattr(pkg, "name", "") or "").strip()
+                candidate = getattr(pkg, "candidate", None)
+                if not pkg_name or candidate is None:
+                    continue
+                installed = getattr(pkg, "installed", None)
+                cur_ver = str(getattr(installed, "version", None) or "unknown")
+                avail_ver = str(getattr(candidate, "version", None) or "unknown")
+                urgency = UrgencyLevel.SECURITY.value if _is_security_version(candidate) else UrgencyLevel.UNKNOWN.value
+                raw_size = getattr(candidate, "size", None)
+                dl_bytes = raw_size if isinstance(raw_size, int) and raw_size >= 0 else 0
+                total_dl_bytes += dl_bytes
+                # apt_pkg.DepCache.phasing_applied() returns False when deferred due to phasing.
+                is_phased = getattr(pkg, "phasing_applied", True) is False
+                fullname = str(getattr(pkg, "fullname", "") or "").strip()
+                arch_attr = getattr(pkg, "architecture", None)
+                try:
+                    pkg_arch = arch_attr() if callable(arch_attr) else arch_attr
+                except Exception:
+                    pkg_arch = None
+                app = (
+                    installed_map.get(pkg_name)
+                    or (installed_map.get(fullname) if fullname else None)
+                    or ApplicationRecord(
+                        source=SourceType.APT,
+                        source_scope=ScopeType.SYSTEM,
+                        package_id=pkg_name,
+                        display_name=pkg_name,
+                        installed_version=cur_ver,
+                        install_location="/usr",
+                        arch=str(pkg_arch) if pkg_arch else None,
+                    )
+                )
+                updates.append(
+                    UpdateRecord(
+                        application=app,
+                        available_version=avail_ver,
+                        urgency=urgency,
+                        download_size_bytes=dl_bytes or None,
+                        update_status="phased" if is_phased else "available",
+                        deferral_note="Deferred due to Ubuntu phasing" if is_phased else None,
+                    )
+                )
+            self._last_download_size = total_dl_bytes
+            return updates
+        except Exception as exc:
+            from ulum.utils.logging import logger
+            logger.debug("python3-apt check_updates failed; falling back to CLI: %s", exc)
+            return None
+        finally:
+            close_fn = getattr(cache, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     @property
     def name(self) -> str:
@@ -133,6 +261,10 @@ class AptAdapter(BaseAdapter):
     def list_installed(self) -> List[ApplicationRecord]:
         if not self.is_available():
             return []
+        if self.use_python_apt:
+            pyapt_apps = self._list_installed_python_apt()
+            if pyapt_apps is not None:
+                return pyapt_apps
         res = run_cmd(
             ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Status}\n"],
             env={"LC_ALL": "C.UTF-8"},
@@ -188,6 +320,11 @@ class AptAdapter(BaseAdapter):
             if ref_res.returncode != 0:
                 from ulum.utils.logging import logger
                 logger.warning("apt-get update returned exit %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
+
+        if self.use_python_apt:
+            pyapt_updates = self._check_updates_python_apt(installed_apps=installed_apps)
+            if pyapt_updates is not None:
+                return pyapt_updates
 
         # Parse upgradable origins for security tagging and candidate versions
         security_map: Dict[str, str] = {}

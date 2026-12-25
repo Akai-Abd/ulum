@@ -45,6 +45,8 @@ class ApplicationRecord:
     install_location: Optional[str] = None
     update_supported: bool = True
     remove_supported: bool = True
+    arch: Optional[str] = None
+    branch: Optional[str] = None
 
     @property
     def qualified_id(self) -> str:

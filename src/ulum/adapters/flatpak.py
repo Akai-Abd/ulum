@@ -20,9 +20,20 @@ from ulum.utils.process import command_exists, is_root, run_cmd, run_cmd_stream
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 
 
+def _parse_flatpak_ref(ref: str) -> Tuple[str, str, str]:
+    """Split a Flatpak ref ('id', 'id//branch', or 'id/arch/branch') into (app_id, arch, branch)."""
+    if "//" in ref:
+        app_id, branch = ref.split("//", 1)
+        return app_id, "", branch
+    if "/" in ref:
+        parts = ref.split("/")
+        return parts[0], (parts[1] if len(parts) > 1 else ""), (parts[2] if len(parts) > 2 else "")
+    return ref, "", ""
+
+
 def is_flatpak_runtime(target: ApplicationRecord) -> bool:
     """Return True if a Flatpak ApplicationRecord represents a runtime or extension."""
-    app_base_id = target.package_id.split("//")[0]
+    app_base_id = target.package_id.split("/", 1)[0]
     return (
         (target.install_location is not None and "/runtime/" in target.install_location)
         or app_base_id.endswith((".Platform", ".Locale", ".Debug", ".Sources"))
@@ -74,22 +85,23 @@ class FlatpakAdapter(BaseAdapter):
         return run_cmd(cmd, timeout=timeout, env=self._flatpak_env())
 
     def _disambiguate_ref(self, target: str, installed: List[ApplicationRecord]) -> str:
-        if "//" in target:
+        if "/" in target:
             return target
-        branch_count = sum(1 for a in installed if a.package_id.split("//")[0] == target)
+        branch_count = sum(1 for a in installed if a.package_id.split("/", 1)[0] == target)
         return f"{target}//stable" if branch_count > 1 else target
 
     def list_installed(self) -> List[ApplicationRecord]:
         if not self.is_available():
             return []
         res = run_cmd(
-            ["flatpak", "list", "--columns=application:f,name:f,version:f,branch:f,installation:f,active:f"],
+            ["flatpak", "list", "--columns=application:f,name:f,version:f,branch:f,installation:f,active:f,arch:f"],
             env=self._flatpak_env(),
         )
         if res.returncode != 0:
             return []
 
-        apps: List[ApplicationRecord] = []
+        raw_rows: List[Tuple[str, str, str, str, ScopeType, str]] = []
+        arches_by_key: Dict[Tuple[ScopeType, str, str], set[str]] = {}
         for line in res.stdout.splitlines():
             parts = line.split("\t")
             if not parts or not parts[0].strip():
@@ -98,22 +110,36 @@ class FlatpakAdapter(BaseAdapter):
             name = parts[1].strip() if len(parts) > 1 and parts[1].strip() else app_id
             version = parts[2].strip() if len(parts) > 2 else ""
 
-            # Support 4-column test mocks ('app\tname\tver\tscope') and 5-6 column real flatpak list
+            # Support 4-column test mocks ('app\tname\tver\tscope') and 5-7 column real flatpak list
             if len(parts) == 4 and parts[3].strip().lower() in ("system", "user"):
                 branch = ""
                 scope_str = parts[3].strip().lower()
                 active = ""
+                arch = ""
             else:
                 branch = parts[3].strip() if len(parts) > 3 else ""
                 scope_str = parts[4].strip().lower() if len(parts) > 4 else "system"
                 active = parts[5].strip() if len(parts) > 5 else ""
+                arch = parts[6].strip() if len(parts) > 6 else ""
 
             if not version:
                 version = f"{branch} ({active[:8]})" if active else (branch or "latest")
 
             scope = ScopeType.USER if "user" in scope_str else ScopeType.SYSTEM
-            # shortcut: package_id tags non-stable branches with //branch, upgrade to full ref if multiple architectures co-install
-            pkg_id = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
+            raw_rows.append((app_id, name, version, branch, scope, arch))
+            if arch:
+                arches_by_key.setdefault((scope, app_id, branch or "stable"), set()).add(arch)
+
+        apps: List[ApplicationRecord] = []
+        for app_id, name, version, branch, scope, arch in raw_rows:
+            norm_branch = branch or "stable"
+            is_multi_arch = len(arches_by_key.get((scope, app_id, norm_branch), set())) > 1
+            if is_multi_arch and arch:
+                pkg_id = f"{app_id}/{arch}/{norm_branch}"
+            elif branch and branch != "stable":
+                pkg_id = f"{app_id}//{branch}"
+            else:
+                pkg_id = app_id
 
             base_dir = Path("/var/lib/flatpak") if scope == ScopeType.SYSTEM else get_user_home() / ".local/share/flatpak"
             loc = base_dir / "app" / app_id
@@ -128,6 +154,8 @@ class FlatpakAdapter(BaseAdapter):
                     display_name=name,
                     installed_version=version,
                     install_location=str(loc),
+                    arch=arch or None,
+                    branch=branch or None,
                 )
             )
         return apps
@@ -151,6 +179,16 @@ class FlatpakAdapter(BaseAdapter):
                 self._run_user_flatpak(["flatpak", "update", "--appstream", "--user"])
 
         installed_map = {(app.source_scope, app.package_id): app for app in installed_apps}
+        canonical_map: Dict[Tuple[ScopeType, str, str, str], ApplicationRecord] = {}
+        arches_seen: Dict[Tuple[ScopeType, str, str], set[str]] = {}
+        for app in installed_apps:
+            base_id, parsed_arch, parsed_branch = _parse_flatpak_ref(app.package_id)
+            eff_arch = app.arch or parsed_arch
+            eff_branch = app.branch or parsed_branch or "stable"
+            if eff_arch:
+                canonical_map[(app.source_scope, base_id, eff_branch, eff_arch)] = app
+                arches_seen.setdefault((app.source_scope, base_id, eff_branch), set()).add(eff_arch)
+        multi_arch_keys = {k for k, arches in arches_seen.items() if len(arches) > 1}
         scopes: List[Tuple[ScopeType, str]] = []
         if has_system:
             scopes.append((ScopeType.SYSTEM, "--system"))
@@ -165,7 +203,7 @@ class FlatpakAdapter(BaseAdapter):
                 "remote-ls",
                 scope_flag,
                 "--updates",
-                "--columns=application:f,branch:f,version:f,commit:f,download-size:f",
+                "--columns=application:f,branch:f,version:f,commit:f,download-size:f,arch:f",
             ]
             if scope == ScopeType.USER:
                 res = self._run_user_flatpak(remote_cmd)
@@ -185,6 +223,7 @@ class FlatpakAdapter(BaseAdapter):
                 raw_ver = parts[2].strip() if len(parts) > 2 else ""
                 commit = parts[3].strip() if len(parts) > 3 else ""
                 raw_size = parts[4].strip() if len(parts) > 4 else ""
+                arch = parts[5].strip() if len(parts) > 5 else ""
                 dl_bytes = parse_byte_size(raw_size) if raw_size else 0
                 total_dl_bytes += dl_bytes
 
@@ -195,8 +234,18 @@ class FlatpakAdapter(BaseAdapter):
                 else:
                     new_version = branch or "latest"
 
-                target_key = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
-                app = installed_map.get((scope, target_key))
+                norm_branch = branch or "stable"
+                app: Optional[ApplicationRecord] = None
+                if arch:
+                    app = installed_map.get((scope, f"{app_id}/{arch}/{norm_branch}"))
+                    if not app:
+                        app = canonical_map.get((scope, app_id, norm_branch, arch))
+                if not app and not arch and (scope, app_id, norm_branch) in multi_arch_keys:
+                    # Do not guess an architecture when multiple arches are co-installed and arch is absent.
+                    continue
+                if not app:
+                    target_key = f"{app_id}//{branch}" if branch and branch != "stable" else app_id
+                    app = installed_map.get((scope, target_key))
                 if not app and branch in ("", "stable"):
                     app = installed_map.get((scope, app_id))
                 if app:
@@ -384,7 +433,7 @@ class FlatpakAdapter(BaseAdapter):
         preserved_items = ["Unused runtimes (run 'flatpak uninstall --unused' separately)"]
         safety_warnings: List[str] = []
         permission_reset_id: Optional[str] = None
-        app_base_id = target.package_id.split("//")[0]
+        app_base_id = target.package_id.split("/", 1)[0]
         is_runtime = is_flatpak_runtime(target)
         if is_runtime:
             dependents = self._find_runtime_dependents(app_base_id)
@@ -399,12 +448,12 @@ class FlatpakAdapter(BaseAdapter):
                     f"Warning: '{ref}' is a Flatpak runtime/extension. Removing it may affect apps that depend on it."
                 )
         if complete:
-            app_base_id = target.package_id.split("//")[0]
+            app_base_id = target.package_id.split("/", 1)[0]
             def _norm_ref(pid: str) -> str:
-                return pid if "//" in pid else f"{pid}//stable"
+                return pid if "/" in pid else f"{pid}//stable"
 
             target_norm = _norm_ref(target.package_id)
-            matching_base = [a for a in installed if a.package_id.split("//")[0] == app_base_id]
+            matching_base = [a for a in installed if a.package_id.split("/", 1)[0] == app_base_id]
             has_other_install = bool(matching_base) and any(
                 not (a.source_scope == target.source_scope and _norm_ref(a.package_id) == target_norm)
                 for a in matching_base
