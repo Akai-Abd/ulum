@@ -989,7 +989,13 @@ def validate_batch_manifest(raw_json: str) -> Tuple[Optional[List[List[str]]], s
     """Validate a batch-update JSON manifest against size, count, and allow-list rules."""
     if not isinstance(raw_json, str):
         return None, "Batch manifest must be a JSON string."
-    if len(raw_json) > _MAX_BATCH_MANIFEST_BYTES or len(raw_json.encode("utf-8")) > _MAX_BATCH_MANIFEST_BYTES:
+    if len(raw_json) > _MAX_BATCH_MANIFEST_BYTES:
+        return None, "Batch manifest exceeds maximum allowed size of 64 KB."
+    try:
+        encoded = raw_json.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return None, f"Batch manifest contains invalid UTF-8 characters: {exc}"
+    if len(encoded) > _MAX_BATCH_MANIFEST_BYTES:
         return None, "Batch manifest exceeds maximum allowed size of 64 KB."
     try:
         parsed = json.loads(raw_json)

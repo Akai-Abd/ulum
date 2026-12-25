@@ -83,6 +83,21 @@ class TestValidateBatchManifest:
         assert steps is None
         assert "64" in err
 
+    def test_should_reject_lone_unicode_surrogates_without_crashing(self, capsys):
+        for bad in (
+            '[["apt-upgrade", "\ud800"]]',
+            '[["apt-upgrade", "\udc80"]]',
+        ):
+            steps, err = validate_batch_manifest(bad)
+            assert steps is None
+            assert "utf-8" in err.lower()
+            assert map_command_to_helper_args([str(HELPER_BIN_PATH), "batch-update", bad]) is None
+            with patch("ulum.utils.helper.subprocess.run") as mock_run:
+                rc = helper_mod.main(["batch-update", bad])
+            assert rc == 2
+            mock_run.assert_not_called()
+            assert "rejected" in capsys.readouterr().err.lower()
+
     def test_should_reject_nested_batch_update(self):
         inner = json.dumps([["apt-update"]])
         outer = json.dumps([["batch-update", inner]])
@@ -264,6 +279,7 @@ class TestOrchestratorExecuteUpdatesBatch:
     def _mock_baseline(self, monkeypatch):
         monkeypatch.setattr("ulum.core.orchestrator.capture_system_baseline", lambda: {})
         monkeypatch.setattr("ulum.core.orchestrator.compute_health_diff", lambda _a, _b: {})
+        monkeypatch.setattr("ulum.core.orchestrator._is_helper_available", lambda: True)
 
     def _make_orchestrator(self, tmp_path: Path, enabled):
         conn = init_db(tmp_path / "ulum.db")
@@ -405,13 +421,198 @@ class TestOrchestratorExecuteUpdatesBatch:
             fallback_calls.append(kwargs)
             return [(kwargs["source"], ExecutionResult(success=True, exit_code=0, stdout="fallback"))]
 
-        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=FileNotFoundError("no helper")), \
+        with patch("ulum.core.orchestrator._is_helper_available", return_value=False), \
+             patch("ulum.core.orchestrator.run_cmd_stream") as mock_stream, \
              patch.object(orc, "execute_updates", side_effect=fake_exec_updates):
             results = orc.execute_updates_batch()
 
+        mock_stream.assert_not_called()
         assert len(fallback_calls) == 2
         assert [src for src, _ in results] == ["apt", "snap"]
         assert all(res.success for _, res in results)
+
+    def test_should_preserve_user_flatpak_rows_on_bulk_update_when_user_update_fails(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["flatpak"])
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.repo.save_updates([
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.FLATPAK,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id="org.example.Sys",
+                    display_name="Sys",
+                    installed_version="1.0",
+                ),
+                available_version="1.1",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.FLATPAK,
+                    source_scope=ScopeType.USER,
+                    package_id="org.example.User",
+                    display_name="User",
+                    installed_version="1.0",
+                ),
+                available_version="1.1",
+            ),
+        ])
+        orc.adapters["flatpak"].execute_update = MagicMock(
+            return_value=ExecutionResult(success=False, exit_code=1, stderr="user failed")
+        )
+
+        def fake_stream(cmd, **kwargs):
+            assert json.loads(cmd[2]) == [["flatpak-system-update"]]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream):
+            results = orc.execute_updates_batch()
+
+        assert len(results) == 2
+        assert results[0][1].success is True
+        assert results[1][1].success is False
+        orc.adapters["flatpak"].execute_update.assert_called_once()
+        assert orc.adapters["flatpak"].execute_update.call_args[0][0] == ["org.example.User"]
+        remaining = {(r["source_scope"], r["package_id"]) for r in orc.repo.get_updates(source="flatpak")}
+        assert remaining == {("user", "org.example.User")}
+
+    def test_should_route_dual_scope_flatpak_target_to_both_system_and_user(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["flatpak"])
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.repo.save_updates([
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.FLATPAK,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id="org.example.Dual",
+                    display_name="Dual",
+                    installed_version="1.0",
+                ),
+                available_version="2.0",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.FLATPAK,
+                    source_scope=ScopeType.USER,
+                    package_id="org.example.Dual",
+                    display_name="Dual",
+                    installed_version="1.0",
+                ),
+                available_version="2.0",
+            ),
+        ])
+        orc.adapters["flatpak"].execute_update = MagicMock(
+            return_value=ExecutionResult(success=True, exit_code=0, stdout="user ok")
+        )
+
+        def fake_stream(cmd, **kwargs):
+            assert json.loads(cmd[2]) == [["flatpak-system-update", "org.example.Dual"]]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream):
+            results = orc.execute_updates_batch(targets=["flatpak:org.example.Dual"])
+
+        assert len(results) == 2
+        assert all(res.success for _, res in results)
+        orc.adapters["flatpak"].execute_update.assert_called_once()
+        assert orc.adapters["flatpak"].execute_update.call_args[0][0] == ["org.example.Dual"]
+        assert orc.repo.get_updates(source="flatpak") == []
+
+    def test_should_delete_and_record_history_for_unprivileged_and_batch_updates_with_rollback_meta(
+        self, tmp_path: Path
+    ):
+        orc = self._make_orchestrator(tmp_path, ["flatpak", "snap", "pipx"])
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.adapters["snap"].is_available = lambda: True
+        orc.adapters["pipx"].is_available = lambda: True
+        commit_sha = "a" * 40
+        orc.adapters["flatpak"].get_active_commit = MagicMock(return_value=commit_sha)
+        orc.adapters["snap"].get_active_revision = MagicMock(return_value="42")
+        orc.adapters["pipx"].execute_update = MagicMock(
+            return_value=ExecutionResult(success=True, exit_code=0, stdout="pipx ok")
+        )
+        orc.repo.save_updates([
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.FLATPAK,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id="org.example.App",
+                    display_name="App",
+                    installed_version="1.0",
+                ),
+                available_version="1.1",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.SNAP,
+                    source_scope=ScopeType.SYSTEM,
+                    package_id="firefox",
+                    display_name="Firefox",
+                    installed_version="120",
+                ),
+                available_version="121",
+            ),
+            UpdateRecord(
+                application=ApplicationRecord(
+                    source=SourceType.PIPX,
+                    source_scope=ScopeType.USER,
+                    package_id="black",
+                    display_name="black",
+                    installed_version="24.1",
+                ),
+                available_version="24.2",
+            ),
+        ])
+
+        def fake_stream(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream):
+            results = orc.execute_updates_batch()
+
+        assert [src for src, _ in results] == ["flatpak", "snap", "pipx"]
+        assert all(res.success for _, res in results)
+        assert orc.repo.get_updates() == []
+
+        hist = {(h["source"], h["package_id"]): h for h in orc.repo.get_update_history(limit=20)}
+        assert ("flatpak", "org.example.App") in hist
+        assert ("snap", "firefox") in hist
+        assert ("pipx", "black") in hist
+        assert json.loads(hist[("flatpak", "org.example.App")]["metadata_json"])["prev_commit"] == commit_sha
+        assert json.loads(hist[("snap", "firefox")]["metadata_json"])["prev_revision"] == "42"
+        op_sources = {h["source"] for h in orc.repo.get_operation_history(operation_type="update", limit=20)}
+        assert {"flatpak", "snap", "pipx"}.issubset(op_sources)
+
+    def test_should_skip_empty_fwupd_bulk_without_running_adapter_or_dry_run_command(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["fwupd"])
+        orc.adapters["fwupd"].is_available = lambda: True
+        orc.adapters["fwupd"].check_updates = MagicMock(return_value=[])
+        orc.adapters["fwupd"].execute_update = MagicMock()
+
+        with patch("ulum.core.preflight.check_power_state", return_value={"on_ac": True, "battery_percent": 100}), \
+             patch("ulum.core.orchestrator.run_cmd_stream") as mock_stream:
+            dry_res = orc.execute_updates_batch(dry_run=True)
+            live_res = orc.execute_updates_batch(dry_run=False)
+
+        assert dry_res == []
+        assert live_res == []
+        mock_stream.assert_not_called()
+        orc.adapters["fwupd"].execute_update.assert_not_called()
+
+    def test_should_fail_closed_with_exit_2_on_unmapped_privileged_command(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["snap"])
+        orc.adapters["snap"].is_available = lambda: True
+        orc.adapters["snap"].execute_update = MagicMock()
+
+        with patch("ulum.core.orchestrator.run_cmd_stream") as mock_stream:
+            results = orc.execute_updates_batch(targets=["snap:--devmode"])
+
+        mock_stream.assert_not_called()
+        orc.adapters["snap"].execute_update.assert_not_called()
+        assert len(results) == 1
+        assert results[0][0] == "snap"
+        assert results[0][1].success is False
+        assert results[0][1].exit_code == 2
+        assert "unmapped" in (results[0][1].error_summary or "").lower()
 
     def test_should_split_flatpak_system_and_user_targets_without_deleting_failed_user_update(self, tmp_path: Path):
         orc = self._make_orchestrator(tmp_path, ["flatpak"])

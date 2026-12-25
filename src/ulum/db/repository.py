@@ -241,16 +241,23 @@ class Repository:
                         (source, package_id),
                     )
 
-    def delete_updates_by_source(self, source: str, update_status: Optional[str] = None) -> None:
+    def delete_updates_by_source(
+        self,
+        source: str,
+        update_status: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> None:
+        clauses = ["source = ?"]
+        params: list = [source]
+        if update_status is not None:
+            clauses.append("update_status = ?")
+            params.append(update_status)
+        if scope is not None:
+            clauses.append("source_scope = ?")
+            params.append(scope)
         with self._lock:
             with self.conn:
-                if update_status is not None:
-                    self.conn.execute(
-                        "DELETE FROM updates WHERE source = ? AND update_status = ?",
-                        (source, update_status),
-                    )
-                else:
-                    self.conn.execute("DELETE FROM updates WHERE source = ?", (source,))
+                self.conn.execute(f"DELETE FROM updates WHERE {' AND '.join(clauses)}", params)
 
     def record_update_history(
         self,

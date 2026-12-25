@@ -123,6 +123,10 @@ def should_prompt_update_confirmation(
     return bool(require_confirmation or has_critical_warning)
 
 
+def _is_helper_available() -> bool:
+    return HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK)
+
+
 class Orchestrator:
     def __init__(self, repo: Repository, config: UlumConfig):
         self.repo = repo
@@ -1116,23 +1120,220 @@ class Orchestrator:
             else:
                 targets = sec_targets
 
-        def _resolve_scope(src: str, pkg: str) -> Optional[str]:
+        def _resolve_scopes(src: str, pkg: str) -> List[str]:
             qid = f"{src}:{pkg}"
             if qid in resolved_scopes:
-                return resolved_scopes[qid]
+                return [resolved_scopes[qid]]
             try:
-                matches = [
-                    u.get("source_scope")
+                matches = {
+                    u["source_scope"]
                     for u in self.repo.get_updates(source=src)
                     if u.get("package_id") == pkg and u.get("source_scope")
-                ]
-                unique = set(matches)
-                if len(unique) == 1:
-                    return next(iter(unique))
+                }
+                return sorted(matches)
             except Exception:
-                pass
-            return None
+                return []
 
+        def _resolve_scope(src: str, pkg: str) -> Optional[str]:
+            scopes = _resolve_scopes(src, pkg)
+            return scopes[0] if len(scopes) == 1 else None
+
+        def _snapshot_pending(src: str, scope: Optional[str] = None) -> Dict[Tuple[str, str], dict]:
+            snap: Dict[Tuple[str, str], dict] = {}
+            try:
+                for row in self.repo.get_updates(source=src, scope=scope):
+                    scope_val = row.get("source_scope") or "system"
+                    pkg_val = row.get("package_id")
+                    if pkg_val:
+                        snap[(scope_val, pkg_val)] = row
+            except Exception as exc:
+                logger.debug("Failed snapshotting pending updates for '%s': %s", src, exc)
+            return snap
+
+        def _lookup_pending(
+            snap: Dict[Tuple[str, str], dict],
+            pkg: str,
+            scope: Optional[str],
+        ) -> Optional[dict]:
+            if scope and (scope, pkg) in snap:
+                return snap[(scope, pkg)]
+            matches = [row for (_sc, p), row in snap.items() if p == pkg]
+            return matches[0] if len(matches) == 1 else None
+
+        def _build_update_metadata(
+            pkg_scope: Optional[str],
+            pending_row: Optional[dict],
+            rollback_meta: Optional[Dict[str, Any]] = None,
+            src: Optional[str] = None,
+        ) -> Optional[str]:
+            meta: Dict[str, Any] = {}
+            if pkg_scope:
+                meta["source_scope"] = pkg_scope
+            if pending_row and pending_row.get("urgency"):
+                meta["urgency"] = pending_row["urgency"]
+            if src == "fwupd":
+                meta["reboot_required"] = True
+            if rollback_meta:
+                meta.update(rollback_meta)
+            return json.dumps(meta) if meta else None
+
+        def _capture_rollback_meta(
+            adapter: BaseAdapter,
+            src: str,
+            pkg: str,
+            pkg_scope: Optional[str],
+        ) -> Dict[str, Any]:
+            extra: Dict[str, Any] = {}
+            try:
+                if src == "snap" and hasattr(adapter, "get_active_revision"):
+                    rev = adapter.get_active_revision(pkg)
+                    if rev:
+                        extra["prev_revision"] = rev
+                elif src == "flatpak" and hasattr(adapter, "get_active_commit"):
+                    commit = adapter.get_active_commit(pkg, scope=pkg_scope or "system")
+                    if commit:
+                        extra["prev_commit"] = commit
+            except Exception as exc:
+                logger.debug("Failed capturing rollback metadata for %s:%s: %s", src, pkg, exc)
+            return extra
+
+        def _record_item_outcome(
+            src: str,
+            pkgs: Optional[List[str]],
+            item_scope: Optional[str],
+            pending_snap: Dict[Tuple[str, str], dict],
+            rollback_by_key: Dict[Tuple[Optional[str], str], Dict[str, Any]],
+            res: ExecutionResult,
+            started: str,
+            finished: str,
+            summary_prefix: str,
+        ) -> None:
+            if res.success:
+                if pkgs:
+                    for pkg in pkgs:
+                        del_scope = item_scope or _resolve_scope(src, pkg)
+                        self.repo.delete_update(src, pkg, scope=del_scope)
+                else:
+                    self.repo.delete_updates_by_source(src, update_status="available", scope=item_scope)
+
+            if pkgs:
+                for pkg in pkgs:
+                    pkg_scope = item_scope or _resolve_scope(src, pkg)
+                    pending_row = _lookup_pending(pending_snap, pkg, pkg_scope)
+                    if not pkg_scope and pending_row:
+                        pkg_scope = pending_row.get("source_scope")
+                    prev_ver = pending_row.get("current_version") if pending_row else None
+                    new_ver = pending_row.get("available_version") if pending_row else None
+                    if prev_ver is None:
+                        try:
+                            app_rec = self.repo.get_application_by_id(f"{src}:{pkg}", scope=pkg_scope)
+                            if app_rec:
+                                prev_ver = app_rec.installed_version
+                                if not pkg_scope:
+                                    pkg_scope = app_rec.source_scope.value
+                        except Exception:
+                            pass
+                    self.repo.record_update_history(
+                        source=src,
+                        package_id=pkg,
+                        previous_version=prev_ver,
+                        new_version=new_ver,
+                        status="success" if res.success else "failed",
+                        exit_code=res.exit_code,
+                        started_at=started,
+                        finished_at=finished,
+                        error_summary=res.error_summary,
+                        metadata_json=_build_update_metadata(
+                            pkg_scope,
+                            pending_row,
+                            rollback_meta=rollback_by_key.get((pkg_scope, pkg)),
+                            src=src,
+                        ),
+                    )
+                    self.repo.record_operation_history(
+                        operation_type="update",
+                        target_id=f"{src}:{pkg}",
+                        source=src,
+                        status="success" if res.success else "failed",
+                        exit_code=res.exit_code,
+                        approved_plan_summary=f"{summary_prefix} {src}:{pkg}",
+                        started_at=started,
+                        finished_at=finished,
+                        error_summary=res.error_summary,
+                    )
+            else:
+                rows = list(pending_snap.values())
+                if rows:
+                    for row in rows:
+                        r_scope = row.get("source_scope")
+                        r_pkg = row["package_id"]
+                        self.repo.record_update_history(
+                            source=src,
+                            package_id=r_pkg,
+                            previous_version=row.get("current_version"),
+                            new_version=row.get("available_version"),
+                            status="success" if res.success else "failed",
+                            exit_code=res.exit_code,
+                            started_at=started,
+                            finished_at=finished,
+                            error_summary=res.error_summary,
+                            metadata_json=_build_update_metadata(
+                                r_scope,
+                                row,
+                                rollback_meta=rollback_by_key.get((r_scope, r_pkg)),
+                                src=src,
+                            ),
+                        )
+                else:
+                    self.repo.record_update_history(
+                        source=src,
+                        package_id="<bulk>",
+                        previous_version=None,
+                        new_version=None,
+                        status="success" if res.success else "failed",
+                        exit_code=res.exit_code,
+                        started_at=started,
+                        finished_at=finished,
+                        error_summary=res.error_summary,
+                    )
+                self.repo.record_operation_history(
+                    operation_type="update",
+                    target_id=f"{src}:<bulk>",
+                    source=src,
+                    status="success" if res.success else "failed",
+                    exit_code=res.exit_code,
+                    approved_plan_summary=f"{summary_prefix} {src}",
+                    started_at=started,
+                    finished_at=finished,
+                    error_summary=res.error_summary,
+                )
+
+        def _capture_item_state(
+            src: str,
+            pkgs: Optional[List[str]],
+            item_scope: Optional[str],
+            cache_stale: bool,
+        ) -> Tuple[Dict[Tuple[str, str], dict], Dict[Tuple[Optional[str], str], Dict[str, Any]]]:
+            adapter = self.adapters[src]
+            if pkgs is not None:
+                snap = _snapshot_pending(src, scope=item_scope)
+                rb: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+                for pkg in pkgs:
+                    pkg_scope = item_scope or _resolve_scope(src, pkg)
+                    pending_row = _lookup_pending(snap, pkg, pkg_scope)
+                    if not pkg_scope and pending_row:
+                        pkg_scope = pending_row.get("source_scope")
+                    rb[(pkg_scope, pkg)] = _capture_rollback_meta(adapter, src, pkg, pkg_scope)
+                return snap, rb
+            snap = {} if cache_stale else _snapshot_pending(src, scope=item_scope)
+            rb = {}
+            for row in snap.values():
+                r_scope = row.get("source_scope")
+                r_pkg = row["package_id"]
+                rb[(r_scope, r_pkg)] = _capture_rollback_meta(adapter, src, r_pkg, r_scope)
+            return snap, rb
+
+        cache_stale = self._is_update_cache_stale()
         work_items: List[Tuple[str, Optional[List[str]]]] = []
         if targets:
             grouped: Dict[str, List[str]] = {}
@@ -1162,7 +1363,6 @@ class Orchestrator:
             sources_to_run = [source] if source else list(active_adapters.keys())
             if unattended:
                 sources_to_run = [s for s in sources_to_run if s != "fwupd"]
-            cache_stale = self._is_update_cache_stale()
             for src in sources_to_run:
                 adapter = self.adapters.get(src)
                 if not adapter or not adapter.is_available():
@@ -1197,28 +1397,46 @@ class Orchestrator:
                     work_items.append((src, None))
 
         manifest: List[List[str]] = []
-        batch_items: List[Tuple[str, Optional[List[str]]]] = []
-        unprivileged_items: List[Tuple[str, Optional[List[str]]]] = []
+        batch_items: List[Tuple[str, Optional[List[str]], Optional[str]]] = []
+        unprivileged_items: List[Tuple[str, Optional[List[str]], Optional[str]]] = []
 
         for src, pkgs in work_items:
             adapter = self.adapters[src]
             if src not in privileged_sources:
-                unprivileged_items.append((src, pkgs))
+                unprivileged_items.append((src, pkgs, None))
                 continue
 
-            batch_pkgs = pkgs
+            batch_pkgs: Optional[List[str]] = pkgs
+            batch_scope: Optional[str] = None
             if src == "apt":
                 src_steps = [["apt-upgrade"] + list(pkgs)] if pkgs else [["apt-update"], ["apt-upgrade"]]
             elif src == "flatpak":
                 if pkgs:
-                    sys_pkgs = [p for p in pkgs if (_resolve_scope("flatpak", p) or "system") == "system"]
-                    user_pkgs = [p for p in pkgs if _resolve_scope("flatpak", p) == "user"]
+                    sys_pkgs: List[str] = []
+                    user_pkgs: List[str] = []
+                    for pkg in pkgs:
+                        pkg_scopes = _resolve_scopes("flatpak", pkg)
+                        if not pkg_scopes:
+                            if pkg not in sys_pkgs:
+                                sys_pkgs.append(pkg)
+                            continue
+                        if "system" in pkg_scopes and pkg not in sys_pkgs:
+                            sys_pkgs.append(pkg)
+                        if "user" in pkg_scopes and pkg not in user_pkgs:
+                            user_pkgs.append(pkg)
                     if user_pkgs:
-                        unprivileged_items.append(("flatpak", user_pkgs))
+                        unprivileged_items.append(("flatpak", user_pkgs, "user"))
                     batch_pkgs = sys_pkgs
+                    batch_scope = "system"
                     src_steps = [["flatpak-system-update"] + sys_pkgs] if sys_pkgs else []
                 else:
+                    batch_scope = "system"
                     src_steps = [["flatpak-system-update"]]
+                    user_rows = self.repo.get_updates(source="flatpak", scope="user")
+                    if user_rows:
+                        user_bulk_pkgs = list(dict.fromkeys(r["package_id"] for r in user_rows if r.get("package_id")))
+                        if user_bulk_pkgs:
+                            unprivileged_items.append(("flatpak", user_bulk_pkgs, "user"))
             elif src == "fwupd":
                 if not dry_run and hasattr(adapter, "check_power_guard"):
                     allowed, guard_msg = adapter.check_power_guard(check_power_state())
@@ -1238,38 +1456,68 @@ class Orchestrator:
                         continue
                 else:
                     dev_ids = list(pkgs)
+                if not dev_ids:
+                    continue
                 src_steps = [["fwupd-update", dev_id] for dev_id in dev_ids]
             else:
                 native_cmd = adapter.build_update_command(pkgs)
                 mapped = map_command_to_helper_args(native_cmd) if native_cmd else None
-                src_steps = [mapped] if mapped else []
+                if not mapped:
+                    reason = f"Refusing unmapped privileged update command for '{src}'."
+                    results.append((src, ExecutionResult(success=False, exit_code=2, stderr=reason, error_summary=reason)))
+                    continue
+                src_steps = [mapped]
 
             if src_steps:
                 manifest.extend(src_steps)
-                batch_items.append((src, batch_pkgs))
-            elif src != "flatpak":
-                unprivileged_items.append((src, pkgs))
+                batch_items.append((src, batch_pkgs, batch_scope))
 
         self._last_health_diff = None
         baseline: Optional[Dict[str, Any]] = None
         ran_any_live = False
+        fell_back_flatpak_bulk = False
 
         try:
             if batch_items and manifest:
                 manifest_json = json.dumps(manifest)
                 validated, manifest_err = validate_batch_manifest(manifest_json)
                 if validated is None:
-                    for src, _ in batch_items:
+                    for src, _, _ in batch_items:
                         results.append(
                             (src, ExecutionResult(success=False, exit_code=2, stderr=manifest_err, error_summary=manifest_err))
                         )
                 elif dry_run:
                     dry_stdout = f"Dry-run command: {HELPER_BIN_PATH} batch-update {manifest_json}"
-                    for src, _ in batch_items:
+                    for src, _, _ in batch_items:
                         results.append((src, ExecutionResult(success=True, exit_code=0, stdout=dry_stdout)))
+                elif not _is_helper_available():
+                    logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
+                    for src, pkgs, item_scope in batch_items:
+                        fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
+                        fb_scopes = dict(resolved_scopes)
+                        if pkgs and item_scope:
+                            for p in pkgs:
+                                fb_scopes[f"{src}:{p}"] = item_scope
+                        if src == "flatpak" and pkgs is None:
+                            fell_back_flatpak_bulk = True
+                        results.extend(
+                            self.execute_updates(
+                                targets=fb_targets,
+                                source=None if fb_targets else src,
+                                dry_run=False,
+                                on_line=on_line,
+                                cancel_event=cancel_event,
+                                target_scopes=fb_scopes,
+                                unattended=unattended,
+                            )
+                        )
                 else:
                     baseline = capture_system_baseline()
                     ran_any_live = True
+                    item_states = [
+                        _capture_item_state(src, pkgs, item_scope, cache_stale)
+                        for src, pkgs, item_scope in batch_items
+                    ]
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     phase_exits: Dict[str, int] = {}
 
@@ -1292,8 +1540,14 @@ class Orchestrator:
                         )
                     except FileNotFoundError:
                         logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
-                        for src, pkgs in batch_items:
+                        for src, pkgs, item_scope in batch_items:
                             fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
+                            fb_scopes = dict(resolved_scopes)
+                            if pkgs and item_scope:
+                                for p in pkgs:
+                                    fb_scopes[f"{src}:{p}"] = item_scope
+                            if src == "flatpak" and pkgs is None:
+                                fell_back_flatpak_bulk = True
                             results.extend(
                                 self.execute_updates(
                                     targets=fb_targets,
@@ -1301,14 +1555,14 @@ class Orchestrator:
                                     dry_run=False,
                                     on_line=on_line,
                                     cancel_event=cancel_event,
-                                    target_scopes=resolved_scopes,
+                                    target_scopes=fb_scopes,
                                     unattended=unattended,
                                 )
                             )
                         proc = None
                     except PermissionError as exc:
                         err_msg = str(exc)
-                        for src, _ in batch_items:
+                        for src, _, _ in batch_items:
                             results.append(
                                 (src, ExecutionResult(success=False, exit_code=1, stderr=err_msg, error_summary=err_msg))
                             )
@@ -1316,7 +1570,7 @@ class Orchestrator:
 
                     if proc is not None:
                         finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                        for src, pkgs in batch_items:
+                        for (src, pkgs, item_scope), (pending_snap, rb_map) in zip(batch_items, item_states):
                             if src in phase_exits:
                                 rc = phase_exits[src]
                                 err_sum = None if rc == 0 else ((proc.stderr or "").strip() or f"{src} failed (exit {rc})")
@@ -1333,27 +1587,22 @@ class Orchestrator:
                                 stderr=proc.stderr,
                                 error_summary=err_sum,
                             )
-                            if res.success:
-                                if pkgs:
-                                    for pkg in pkgs:
-                                        self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
-                                else:
-                                    self.repo.delete_updates_by_source(src, update_status="available")
-                            target_id = f"{src}:{','.join(pkgs)}" if pkgs else f"{src}:<bulk>"
-                            self.repo.record_operation_history(
-                                operation_type="update",
-                                target_id=target_id,
-                                source=src,
-                                status="success" if res.success else "failed",
-                                exit_code=res.exit_code,
-                                approved_plan_summary=f"Batch update {src}",
-                                started_at=started,
-                                finished_at=finished,
-                                error_summary=res.error_summary,
+                            _record_item_outcome(
+                                src,
+                                pkgs,
+                                item_scope,
+                                pending_snap,
+                                rb_map,
+                                res,
+                                started,
+                                finished,
+                                "Batch update",
                             )
                             results.append((src, res))
 
-            for src, pkgs in unprivileged_items:
+            for src, pkgs, item_scope in unprivileged_items:
+                if fell_back_flatpak_bulk and src == "flatpak" and item_scope == "user":
+                    continue
                 adapter = self.adapters[src]
                 if dry_run:
                     cmd = adapter.build_update_command(pkgs)
@@ -1371,6 +1620,8 @@ class Orchestrator:
                 if baseline is None:
                     baseline = capture_system_baseline()
                 ran_any_live = True
+                pending_snap, rb_map = _capture_item_state(src, pkgs, item_scope, cache_stale)
+                started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 sig = inspect.signature(adapter.execute_update)
                 kwargs: Dict[str, Any] = {}
                 if "on_line" in sig.parameters and on_line is not None:
@@ -1378,6 +1629,18 @@ class Orchestrator:
                 if "cancel_event" in sig.parameters and cancel_event is not None:
                     kwargs["cancel_event"] = cancel_event
                 res = adapter.execute_update(pkgs, **kwargs)
+                finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                _record_item_outcome(
+                    src,
+                    pkgs,
+                    item_scope,
+                    pending_snap,
+                    rb_map,
+                    res,
+                    started,
+                    finished,
+                    "Update",
+                )
                 results.append((src, res))
         finally:
             if ran_any_live and baseline is not None:
