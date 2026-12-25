@@ -75,6 +75,9 @@ _MAX_BATCH_STEPS = 32
 _BATCH_DISALLOWED_ACTIONS = frozenset({
     "batch-update",
     "apt-prestage",
+    "apt-install",
+    "flatpak-system-install",
+    "snap-install",
     "repo-copy",
     "deb-install",
     "rm-stale-lock",
@@ -340,6 +343,20 @@ def _validate_repo_copy(src_str: str, dst_str: str) -> Tuple[bool, str]:
     return (raw is not None), err
 
 
+def _validate_flatpak_install_pair(tokens: Sequence[str]) -> Tuple[bool, str]:
+    if len(tokens) != 2:
+        return False, "flatpak-system-install expects <remote> <ref>."
+    ok, err = _validate_pkg_tokens(tokens, require_non_empty=True)
+    if not ok:
+        return False, err
+    remote, ref = tokens[0], tokens[1]
+    if ".." in remote or "/" in remote or ":" in remote:
+        return False, f"Invalid flatpak remote: {remote!r}"
+    if ".." in ref or ":" in ref:
+        return False, f"Invalid flatpak ref: {ref!r}"
+    return True, ""
+
+
 def _validate_apt_upgrade_tokens(tokens: Sequence[str]) -> Tuple[bool, str]:
     for tok in tokens:
         if not tok or tok.startswith("-") or not _APT_UPGRADE_PKG_RE.match(tok):
@@ -563,6 +580,15 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, "apt-prestage accepts no extra arguments."
         return ["apt-get", "dist-upgrade", "-d", "-y"], dict(_ENV_SAFE), ""
 
+    if action == "apt-install":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        for tok in rest:
+            if ".." in tok or "/" in tok or tok.endswith("-"):
+                return None, {}, f"Invalid apt-install package argument: {tok!r}"
+        return ["apt-get", "install", "-y"] + rest, dict(_ENV_SAFE), ""
+
     if action == "apt-upgrade":
         ok, err = _validate_apt_upgrade_tokens(rest)
         if not ok:
@@ -680,6 +706,16 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, err
         return ["snap", "refresh"] + rest, {"LC_ALL": "C.UTF-8"}, ""
 
+    if action == "snap-install":
+        if len(rest) != 1:
+            return None, {}, "snap-install expects exactly one <snap-name>."
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        if ".." in rest[0] or "/" in rest[0]:
+            return None, {}, f"Invalid snap name: {rest[0]!r}"
+        return ["snap", "install", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "snap-remove":
         purge = False
         if rest and rest[0] == "--purge":
@@ -715,6 +751,16 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         if rest:
             return None, {}, "flatpak-system-uninstall-unused accepts no extra arguments."
         return ["flatpak", "uninstall", "-y", "--noninteractive", "--system", "--unused"], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "flatpak-system-install":
+        ok, err = _validate_flatpak_install_pair(rest)
+        if not ok:
+            return None, {}, err
+        return (
+            ["flatpak", "install", "--system", "-y", "--noninteractive", rest[0], rest[1]],
+            {"LC_ALL": "C.UTF-8"},
+            "",
+        )
 
     if action == "flatpak-system-update":
         ok, err = _validate_pkg_tokens(rest, require_non_empty=False)
@@ -900,6 +946,12 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
         return ["repo-copy", args[0], args[1]]
 
     if prog == "snap":
+        if args and args[0] == "install":
+            rest = args[1:]
+            if len(rest) == 1 and ".." not in rest[0] and "/" not in rest[0]:
+                ok, _ = _validate_pkg_tokens(rest, require_non_empty=True)
+                if ok:
+                    return ["snap-install", rest[0]]
         if args and args[0] == "refresh":
             pkgs = args[1:]
             if all(_PKG_ID_RE.match(p) and not p.startswith("-") for p in pkgs):
@@ -938,6 +990,11 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             return ["snapshot-create", "snapper", args[2]]
 
     if prog == "flatpak" and "--system" in args:
+        if args[:1] == ["install"]:
+            rest = [a for a in args[1:] if a not in ("-y", "--noninteractive", "--system")]
+            ok, _ = _validate_flatpak_install_pair(rest)
+            if ok:
+                return ["flatpak-system-install", rest[0], rest[1]]
         if args[:1] == ["uninstall"] and "--unused" in args:
             return ["flatpak-system-uninstall-unused"]
         if args[:1] == ["update"]:
