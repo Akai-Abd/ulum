@@ -127,6 +127,11 @@ cp "$DIR/assets/org.ulum.pkexec.policy" "$PKG_DIR/usr/share/polkit-1/actions/org
 cp "$DIR/assets/ulum.svg" "$PKG_DIR/usr/share/icons/hicolor/scalable/apps/ulum.svg"
 cp "$DIR/assets/ulum.svg" "$PKG_DIR/usr/share/pixmaps/ulum.svg"
 cp "$DIR/LICENSE" "$PKG_DIR/usr/share/doc/ulum/copyright"
+if [ -f "$DIR/assets/release.pub" ] && [ ! -L "$DIR/assets/release.pub" ]; then
+    mkdir -p "$PKG_DIR/usr/share/ulum"
+    cp "$DIR/assets/release.pub" "$PKG_DIR/usr/share/ulum/release.pub"
+    chmod 0644 "$PKG_DIR/usr/share/ulum/release.pub"
+fi
 
 # Generate Debian-format changelog from CHANGELOG.md
 VERSION="$VERSION" CHANGELOG_SRC="$DIR/CHANGELOG.md" CHANGELOG_OUT="$PKG_DIR/usr/share/doc/ulum/changelog" python3 - << 'PYEOF'

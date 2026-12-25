@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import urllib.error
 import urllib.parse
@@ -28,6 +29,8 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "release-assets.githubusercontent.com",
 })
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
+MAX_SIGNATURE_BYTES = 64 * 1024  # 64 KB
+DEFAULT_RELEASE_PUBKEY = Path("/usr/share/ulum/release.pub")
 
 
 def parse_version_tuple(v: str) -> Tuple[int, ...]:
@@ -107,6 +110,73 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+def _validate_regular_non_symlink(path: Path, label: str) -> Tuple[bool, str]:
+    """Ensure path exists, is not a symlink, and refers to a regular file."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return False, f"Release verification {label} unavailable: {e}"
+    if stat.S_ISLNK(st.st_mode):
+        return False, f"Refusing symlinked {label}: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return False, f"Refusing non-regular {label}: {path}"
+    return True, ""
+
+
+def verify_release_signature(
+    artifact_path: Path,
+    signature_path: Path,
+    pubkey_path: Path = DEFAULT_RELEASE_PUBKEY,
+) -> Tuple[bool, str]:
+    """Verify a detached Ed25519 signature via OpenSSL; fail closed on any error."""
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        return False, "openssl binary not found; cannot verify release signature."
+
+    art = Path(artifact_path)
+    sig = Path(signature_path)
+    pub = Path(pubkey_path)
+    for target, label in ((art, "artifact"), (sig, "signature"), (pub, "public key")):
+        ok, err = _validate_regular_non_symlink(target, label)
+        if not ok:
+            return False, err
+
+    try:
+        sig_size = os.lstat(sig).st_size
+    except OSError as e:
+        return False, f"Failed to stat signature file: {e}"
+    if sig_size <= 0 or sig_size > MAX_SIGNATURE_BYTES:
+        return False, f"Invalid signature file size ({sig_size} bytes)."
+
+    try:
+        proc = subprocess.run(
+            [
+                openssl_bin,
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-rawin",
+                "-inkey",
+                str(pub),
+                "-sigfile",
+                str(sig),
+                "-in",
+                str(art),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"Signature verification error: {e}"
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return False, f"Signature verification failed: {detail}"
+    return True, "Release signature verified."
+
+
 class SelfUpdater:
     """Checks for new ULUM application releases on GitHub and handles automated upgrades."""
 
@@ -147,9 +217,10 @@ class SelfUpdater:
 
             tag_name = data.get("tag_name", "").strip()
 
-            # Find .deb download URL and checksum in release assets
+            # Find .deb download URL, matching detached signature URL, and checksum in release assets
             deb_url = None
             deb_name = None
+            sig_urls: Dict[str, str] = {}
             sha256_val = None
 
             for asset in data.get("assets", []):
@@ -157,6 +228,10 @@ class SelfUpdater:
                 if name.endswith(".deb"):
                     deb_url = asset.get("browser_download_url")
                     deb_name = name
+                elif name.endswith(".deb.sig"):
+                    sig_urls[name] = asset.get("browser_download_url")
+
+            signature_url = sig_urls.get(f"{deb_name}.sig") if deb_name else None
 
             if selected_channel == "nightly":
                 # Extract version string from rolling nightly deb filename (e.g. ulum_0.8.0+nightly.abc1234_all.deb)
@@ -190,6 +265,7 @@ class SelfUpdater:
                 "release_notes": body,
                 "release_url": data.get("html_url", f"https://github.com/{GITHUB_REPO}/releases"),
                 "download_url": deb_url,
+                "signature_url": signature_url,
                 "deb_filename": deb_name,
                 "sha256": sha256_val,
                 "published_at": data.get("published_at", ""),
@@ -347,8 +423,11 @@ class SelfUpdater:
         require_sha256: bool = True,
         on_line: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[Any] = None,
+        signature_url: Optional[str] = None,
+        pubkey_path: Optional[Path] = None,
+        require_signature: Optional[bool] = None,
     ) -> ExecutionResult:
-        """Downloads the new .deb release, verifies SHA256, and installs it safely."""
+        """Downloads the new .deb release, verifies SHA256 (and detached Ed25519 signature when enabled), and installs it safely."""
         if not _is_allowed_https_url(download_url):
             return ExecutionResult(
                 success=False,
@@ -366,8 +445,42 @@ class SelfUpdater:
                 error_summary="Unverified package: SHA256 missing",
             )
 
+        effective_pubkey = Path(pubkey_path) if pubkey_path is not None else DEFAULT_RELEASE_PUBKEY
+        pubkey_present = os.path.lexists(effective_pubkey)
+        if require_signature is True:
+            should_verify_sig = True
+        elif require_signature is False:
+            should_verify_sig = False
+        else:
+            should_verify_sig = pubkey_present
+
+        if should_verify_sig:
+            pub_ok, pub_err = _validate_regular_non_symlink(effective_pubkey, "public key")
+            if not pub_ok:
+                return ExecutionResult(
+                    success=False,
+                    exit_code=1,
+                    stderr=pub_err,
+                    error_summary="Release signature verification unavailable",
+                )
+            if not signature_url:
+                return ExecutionResult(
+                    success=False,
+                    exit_code=1,
+                    stderr="Detached release signature URL is missing. Refusing to install unverified package.",
+                    error_summary="Unverified package: signature missing",
+                )
+            if not _is_allowed_https_url(signature_url):
+                return ExecutionResult(
+                    success=False,
+                    exit_code=1,
+                    stderr="Invalid or untrusted signature URL. Only GitHub HTTPS release assets are allowed.",
+                    error_summary="Untrusted signature URL",
+                )
+
         temp_dir = tempfile.mkdtemp(prefix="ulum_update_")
         target_deb = Path(temp_dir) / "ulum_latest.deb"
+        target_sig = Path(temp_dir) / "ulum_latest.deb.sig"
 
         logger.info("Downloading ULUM update from %s...", download_url)
         try:
@@ -416,6 +529,36 @@ class SelfUpdater:
                     )
                 logger.info("SHA256 checksum verified successfully: %s", actual_sha)
 
+            if should_verify_sig and signature_url:
+                sig_req = urllib.request.Request(signature_url, headers={"User-Agent": f"ULUM/{__version__}"})
+                sig_bytes = 0
+                with _open_pinned_url(sig_req, timeout=30) as sig_resp, open(target_sig, "wb") as sig_out:
+                    while True:
+                        chunk = sig_resp.read(16384)
+                        if not chunk:
+                            break
+                        sig_bytes += len(chunk)
+                        if sig_bytes > MAX_SIGNATURE_BYTES:
+                            return ExecutionResult(
+                                success=False,
+                                exit_code=1,
+                                stderr="Downloaded signature exceeds maximum allowed size (64 KB).",
+                                error_summary="Signature download too large",
+                            )
+                        sig_out.write(chunk)
+                sig_ok, sig_msg = verify_release_signature(target_deb, target_sig, effective_pubkey)
+                if not sig_ok:
+                    target_deb.unlink(missing_ok=True)
+                    target_sig.unlink(missing_ok=True)
+                    logger.critical("Release signature verification failed: %s", sig_msg)
+                    return ExecutionResult(
+                        success=False,
+                        exit_code=1,
+                        stderr=sig_msg,
+                        error_summary="Signature verification failed: package refused",
+                    )
+                logger.info("Release Ed25519 signature verified successfully.")
+
             # Archive current installed .deb for real rollback when dpkg-repack is available
             rollback_dir = cls.get_rollback_dir()
             archived_deb = cls.archive_current_package(rollback_dir=rollback_dir)
@@ -450,6 +593,20 @@ class SelfUpdater:
                         exit_code=1,
                         stderr=err_msg,
                         error_summary="Checksum mismatch: package refused",
+                    )
+
+            if should_verify_sig:
+                post_sig_ok, post_sig_msg = verify_release_signature(target_deb, target_sig, effective_pubkey)
+                if not post_sig_ok:
+                    target_deb.unlink(missing_ok=True)
+                    target_sig.unlink(missing_ok=True)
+                    err_msg = f"Post-archive {post_sig_msg}"
+                    logger.critical(err_msg)
+                    return ExecutionResult(
+                        success=False,
+                        exit_code=1,
+                        stderr=err_msg,
+                        error_summary="Signature verification failed: package refused",
                     )
 
             logger.info("Installing new package: %s", target_deb)
@@ -494,8 +651,10 @@ class SelfUpdater:
             )
         finally:
             try:
-                if target_deb.exists():
-                    target_deb.unlink()
+                if target_deb.exists() or target_deb.is_symlink():
+                    target_deb.unlink(missing_ok=True)
+                if target_sig.exists() or target_sig.is_symlink():
+                    target_sig.unlink(missing_ok=True)
                 shutil.rmtree(temp_dir, ignore_errors=True)
             except Exception:
                 pass
