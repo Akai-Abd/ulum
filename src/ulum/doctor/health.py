@@ -18,6 +18,7 @@ from ulum.core.system import detect_package_managers, get_reboot_status, get_sys
 from ulum.db.database import get_db_path, init_db
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.db.repository import Repository
+from ulum.doctor.keyring import collect_signed_by_keyrings, inspect_keyrings
 from ulum.doctor.repos import AptRepoDoctor
 from ulum.removal.kernels import KernelCleaner
 from ulum.utils.process import command_exists, is_root, run_cmd
@@ -158,12 +159,54 @@ class SystemDoctor:
             except Exception as e:
                 logger.debug("Failed checking broken sources: %s", e)
 
+        # Read-only GPG keyring expiry & deprecated trusted.gpg inspection
+        keyring_report: Dict[str, Any] = {
+            "deprecated_trusted_gpg": False,
+            "expired_keys": [],
+            "expiring_soon_keys": [],
+        }
+        try:
+            extra_keyrings = collect_signed_by_keyrings(
+                sources_dir=sources_dir,
+                primary_sources=sources_list,
+            )
+            keyring_report = inspect_keyrings(extra_keyrings=extra_keyrings)
+        except Exception as e:
+            logger.debug("Failed inspecting GPG keyrings: %s", e)
+
+        duplicate_entries_count = 0
+        codename_mismatch_count = 0
+        try:
+            repo_entries = AptRepoDoctor.list_repositories()
+            duplicate_entries_count = sum(1 for r in repo_entries if r.get("duplicate"))
+            codename_mismatch_count = sum(1 for r in repo_entries if r.get("codename_mismatch"))
+        except Exception as e:
+            logger.debug("Failed listing structured repositories: %s", e)
+
+        deprecated_trusted_gpg = bool(keyring_report.get("deprecated_trusted_gpg", False))
+        expired_keys = list(keyring_report.get("expired_keys", []))
+        expiring_soon_keys = list(keyring_report.get("expiring_soon_keys", []))
+
+        warnings: List[str] = []
+        if disabled_by_ulum > 0:
+            warnings.append(f"{disabled_by_ulum} disabled by ULUM")
+        if expired_keys:
+            warnings.append(f"{len(expired_keys)} expired GPG key(s)")
+        if expiring_soon_keys:
+            warnings.append(f"{len(expiring_soon_keys)} GPG key(s) expiring within 30d")
+        if deprecated_trusted_gpg:
+            warnings.append("deprecated /etc/apt/trusted.gpg present")
+        if duplicate_entries_count > 0:
+            warnings.append(f"{duplicate_entries_count} duplicate repo entries")
+        if codename_mismatch_count > 0:
+            warnings.append(f"{codename_mismatch_count} codename mismatch(es)")
+
         if broken_entries:
             status = "fail"
             msg = f"{len(broken_entries)} broken/404 repository source(s) detected. Run 'ulum doctor --fix-repos'."
-        elif disabled_by_ulum > 0:
+        elif warnings:
             status = "warn"
-            msg = f"{active_entries_count} active sources across {source_files_count} files ({disabled_by_ulum} disabled by ULUM)"
+            msg = f"{active_entries_count} active sources across {source_files_count} files ({'; '.join(warnings)})"
         else:
             status = "ok"
             msg = f"{active_entries_count} active sources across {source_files_count} files"
@@ -179,6 +222,13 @@ class SystemDoctor:
                 "disabled_by_ulum": disabled_by_ulum,
                 "broken_entries_count": len(broken_entries),
                 "broken_entries": broken_entries,
+                "deprecated_trusted_gpg": deprecated_trusted_gpg,
+                "expired_keys_count": len(expired_keys),
+                "expired_keys": expired_keys,
+                "expiring_soon_keys_count": len(expiring_soon_keys),
+                "expiring_soon_keys": expiring_soon_keys,
+                "duplicate_entries_count": duplicate_entries_count,
+                "codename_mismatch_count": codename_mismatch_count,
             },
         )
 
