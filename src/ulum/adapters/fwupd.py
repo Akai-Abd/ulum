@@ -39,6 +39,9 @@ def _is_valid_device_id(device_id: str) -> bool:
 
 
 class FwupdAdapter(BaseAdapter):
+    def __init__(self) -> None:
+        self.last_notice: Optional[str] = None
+
     @property
     def name(self) -> str:
         return "fwupd"
@@ -121,25 +124,32 @@ class FwupdAdapter(BaseAdapter):
             )
         return apps
 
-    def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
+    def check_updates(self, refresh: bool = False, allow_root_refresh: bool = True) -> List[UpdateRecord]:
+        self.last_notice = None
         if not self.is_available():
             return []
         if refresh:
-            try:
-                ref_res = run_cmd(
-                    ["fwupdmgr", "refresh", "--force"],
-                    require_root=True,
-                    timeout=60,
-                    env={"LC_ALL": "C.UTF-8"},
-                )
-                if ref_res.returncode != 0:
-                    logger.warning(
-                        "fwupdmgr refresh exited %d: %s",
-                        ref_res.returncode,
-                        (ref_res.stderr or ref_res.stdout or "").strip(),
+            if not allow_root_refresh:
+                self.last_notice = "Skipped fwupd refresh in unattended mode (no non-interactive root)."
+            else:
+                try:
+                    ref_res = run_cmd(
+                        ["fwupdmgr", "refresh", "--force"],
+                        require_root=True,
+                        timeout=60,
+                        env={"LC_ALL": "C.UTF-8"},
                     )
-            except Exception as exc:
-                logger.warning("fwupdmgr refresh failed: %s", exc)
+                    if ref_res.returncode != 0:
+                        detail = (ref_res.stderr or ref_res.stdout or "").strip()
+                        self.last_notice = f"fwupdmgr refresh exited {ref_res.returncode}: {detail}"
+                        logger.warning(
+                            "fwupdmgr refresh exited %d: %s",
+                            ref_res.returncode,
+                            detail,
+                        )
+                except Exception as exc:
+                    self.last_notice = f"fwupdmgr refresh failed: {exc}"
+                    logger.warning("fwupdmgr refresh failed: %s", exc)
 
         res = run_cmd(["fwupdmgr", "get-updates", "--json"], env={"LC_ALL": "C.UTF-8"}, timeout=30)
         if res.returncode == _FWUPD_EXIT_NOTHING_TO_DO:

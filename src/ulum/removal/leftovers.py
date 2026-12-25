@@ -25,7 +25,7 @@ GENERIC_SYSTEM_DIRS = frozenset(
         # Developer, browser, security, container, and common app dirs
         "git", "Code", "ssh", "gnupg", "keyrings", "mozilla", "google-chrome",
         "BraveSoftware", "JetBrains", "docker", "obs-studio", "discord",
-        "VirtualBox", "go-build", "npm", "cargo", "rustup",
+        "VirtualBox", "go-build", "npm", "cargo", "rustup", "ulum",
     }
 )
 
@@ -40,7 +40,7 @@ _LOCAL_SHARE_PROTECTED_DIRS = frozenset(
         "pipx", "uv", "yarn", "pnpm", "nvm", "pyenv", "rbenv", "nix",
         "games", "data", "logs", "kxmlgui5", "konsole", "kate", "kded5",
         "kservices5", "kio", "baloo", "akonadi", "okular", "dolphin",
-        "plasmashell", "sddm", "xorg", "wayland",
+        "plasmashell", "sddm", "xorg", "wayland", "ulum",
     }
 )
 

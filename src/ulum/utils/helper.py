@@ -27,13 +27,21 @@ _FWUPD_DEVICE_ID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[A-Za-z0-9][A-Za-z0-9._-
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 _SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
 _APT_LIST_LINE_RE = re.compile(
-    r"^(?:deb|deb-src)(?:\s+\[[^\]]+\])?\s+"
-    r"(?:https?|ftp|file|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|copy|cdrom):\S+"
+    r"^(?:deb|deb-src)(?:\s+\[([^\]]+)\])?\s+"
+    r"(?:https?|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|cdrom):\S+"
     r"\s+\S+(?:\s+\S+)*$"
 )
 _APT_URI_SCHEME_RE = re.compile(
-    r"^(?:https?|ftp|file|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|copy|cdrom):\S+$"
+    r"^(?:https?|mirror(?:\+(?:https?|file))?|tor\+https?|tor\+http|cdrom):\S+$"
 )
+_DISALLOWED_APT_SECURITY_KEYS = frozenset({
+    "trusted",
+    "allow-insecure",
+    "allow-weak",
+    "allow-downgrade-to-insecure",
+})
+_DEFAULT_RELEASE_PUBKEY = Path("/usr/share/ulum/release.pub")
+_MAX_SIGNATURE_BYTES = 64 * 1024
 _DEB822_FIELD_RE = re.compile(r"^([A-Za-z][A-Za-z-]*):\s*(.*)$")
 _DEB822_ALLOWED_KEYS = frozenset({
     "types",
@@ -160,27 +168,49 @@ def _is_allowed_apt_source_target(path_str: str) -> bool:
     return False
 
 
+def _get_invoking_uid() -> Tuple[Optional[int], str]:
+    """Return the unprivileged invoking UID from PKEXEC_UID or SUDO_UID when elevated."""
+    for env_key in ("PKEXEC_UID", "SUDO_UID"):
+        raw = os.environ.get(env_key)
+        if raw is None:
+            continue
+        if not raw or not raw.isdigit():
+            return None, f"Invalid {env_key} environment value: {raw!r}"
+        return int(raw), ""
+    return None, ""
+
+
 def _get_allowed_owner_uids() -> Tuple[Optional[FrozenSet[int]], str]:
-    pkexec_uid = os.environ.get("PKEXEC_UID")
-    if pkexec_uid is not None:
-        if not pkexec_uid or not pkexec_uid.isdigit():
-            return None, f"Invalid PKEXEC_UID environment value: {pkexec_uid!r}"
-        return frozenset({0, int(pkexec_uid)}), ""
+    invoking_uid, err = _get_invoking_uid()
+    if err:
+        return None, err
+    if invoking_uid is not None:
+        return frozenset({0, invoking_uid}), ""
     if os.geteuid() == 0:
         return frozenset({0}), ""
     return frozenset({0, os.geteuid()}), ""
 
 
-def _get_user_backup_dir() -> Optional[Path]:
-    pkexec_uid = os.environ.get("PKEXEC_UID")
+def _get_user_subdir(*parts: str) -> Optional[Path]:
+    invoking_uid, err = _get_invoking_uid()
+    if err:
+        return None
     try:
-        if pkexec_uid is not None:
-            if not pkexec_uid or not pkexec_uid.isdigit():
-                return None
-            return Path(pwd.getpwuid(int(pkexec_uid)).pw_dir) / ".local" / "share" / "ulum" / "backups"
-        return Path.home() / ".local" / "share" / "ulum" / "backups"
+        if invoking_uid is not None:
+            home = Path(pwd.getpwuid(invoking_uid).pw_dir)
+        else:
+            home = Path.home()
+        return home.joinpath(*parts)
     except Exception:
         return None
+
+
+def _get_user_backup_dir() -> Optional[Path]:
+    return _get_user_subdir(".local", "share", "ulum", "backups")
+
+
+def _get_user_rollback_dir() -> Optional[Path]:
+    return _get_user_subdir(".local", "share", "ulum", "rollback")
 
 
 def _get_allowed_temp_roots() -> FrozenSet[Path]:
@@ -242,6 +272,9 @@ def _validate_deb822_field_value(key: str, value: str, line_no: int) -> Tuple[bo
     elif key == "enabled":
         if value.lower() not in ("yes", "no"):
             return False, f"Invalid Enabled value on line {line_no}: {value!r}"
+    elif key in _DISALLOWED_APT_SECURITY_KEYS:
+        if value.lower() not in ("no", "false"):
+            return False, f"Disallowed insecure APT option {key}={value!r} on line {line_no}."
     return True, ""
 
 
@@ -288,8 +321,17 @@ def _validate_apt_source_content(content: str, dst_name: str) -> Tuple[bool, str
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if not _APT_LIST_LINE_RE.match(stripped):
+        match = _APT_LIST_LINE_RE.match(stripped)
+        if not match:
             return False, f"Invalid APT source entry on line {line_no}."
+        opts_block = match.group(1) or ""
+        for opt in opts_block.split():
+            if "=" not in opt:
+                continue
+            opt_key, opt_val = opt.split("=", 1)
+            norm_opt_key = opt_key.strip().rstrip("+-").lower()
+            if norm_opt_key in _DISALLOWED_APT_SECURITY_KEYS and opt_val.strip().lower() not in ("no", "false"):
+                return False, f"Disallowed insecure APT option {opt!r} on line {line_no}."
     return True, ""
 
 
@@ -457,7 +499,118 @@ def _parse_deb_install_args(rest: Sequence[str]) -> Tuple[bool, Optional[str], s
     return allow_downgrades, args[0], ""
 
 
-def _stage_and_validate_deb(path_str: str) -> Tuple[Optional[str], Optional[Path], str]:
+def _verify_staged_deb_signature(
+    source_deb_path: Path,
+    staged_deb_path: Path,
+    stage_dir: Path,
+    allowed_uids: FrozenSet[int],
+    allow_downgrades: bool,
+) -> Tuple[bool, str]:
+    """Verify detached Ed25519 signature inside root helper when release.pub is bundled."""
+    pubkey = _DEFAULT_RELEASE_PUBKEY
+    if not os.path.lexists(pubkey):
+        return True, ""
+    if allow_downgrades:
+        rollback_dir = _get_user_rollback_dir()
+        if rollback_dir is not None:
+            try:
+                rb_resolved = rollback_dir.resolve()
+                if rb_resolved in source_deb_path.resolve().parents:
+                    # Only allow unsigned local dpkg-repack rollbacks when strictly downgrading
+                    # an already-installed version (blocks dropping a spoofed "newer" unsigned .deb).
+                    cur_q = subprocess.run(
+                        ["dpkg-query", "-W", "-f=${Version}", "ulum"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={"LC_ALL": "C.UTF-8"},
+                    )
+                    deb_q = subprocess.run(
+                        ["dpkg-deb", "-f", str(staged_deb_path), "Version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env={"LC_ALL": "C.UTF-8"},
+                    )
+                    if cur_q.returncode == 0 and deb_q.returncode == 0:
+                        cur_ver = cur_q.stdout.strip()
+                        deb_ver = deb_q.stdout.strip()
+                        if cur_ver and deb_ver:
+                            cmp_res = subprocess.run(
+                                ["dpkg", "--compare-versions", deb_ver, "lt", cur_ver],
+                                capture_output=True,
+                                timeout=10,
+                                env={"LC_ALL": "C.UTF-8"},
+                            )
+                            if cmp_res.returncode == 0:
+                                return True, ""
+            except (OSError, subprocess.SubprocessError):
+                pass
+    try:
+        pub_st = os.lstat(pubkey)
+    except OSError as exc:
+        return False, f"Cannot inspect release public key: {exc}"
+    if stat.S_ISLNK(pub_st.st_mode) or not stat.S_ISREG(pub_st.st_mode):
+        return False, "Refusing invalid release public key."
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        return False, "openssl binary not found; cannot verify .deb signature."
+
+    sig_src = Path(f"{source_deb_path}.sig")
+    try:
+        sig_fd = os.open(str(sig_src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return False, f"Missing or unreadable detached release signature ({sig_src.name}): {exc}"
+
+    staged_sig = stage_dir / f"{staged_deb_path.name}.sig"
+    try:
+        with os.fdopen(sig_fd, "rb") as s_fh:
+            sig_st = os.fstat(s_fh.fileno())
+            if not stat.S_ISREG(sig_st.st_mode):
+                return False, "Detached release signature must be a regular non-symlink file."
+            if sig_st.st_uid not in allowed_uids:
+                return False, f"Refusing release signature owned by untrusted uid {sig_st.st_uid}."
+            if sig_st.st_size <= 0 or sig_st.st_size > _MAX_SIGNATURE_BYTES:
+                return False, "Invalid detached release signature size."
+            sig_bytes = s_fh.read(_MAX_SIGNATURE_BYTES + 1)
+            if not sig_bytes or len(sig_bytes) > _MAX_SIGNATURE_BYTES:
+                return False, "Invalid detached release signature size."
+        dst_fd = os.open(str(staged_sig), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(dst_fd, "wb") as dst_fh:
+            dst_fh.write(sig_bytes)
+        proc = subprocess.run(
+            [
+                openssl_bin,
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-rawin",
+                "-inkey",
+                str(pubkey),
+                "-sigfile",
+                str(staged_sig),
+                "-in",
+                str(staged_deb_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={"LC_ALL": "C.UTF-8"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Release signature verification error: {exc}"
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return False, f"Release signature verification failed: {detail}"
+    return True, ""
+
+
+def _stage_and_validate_deb(
+    path_str: str,
+    allow_downgrades: bool = False,
+) -> Tuple[Optional[str], Optional[Path], str]:
     if not path_str or "\x00" in path_str or not path_str.endswith(".deb"):
         return None, None, "Rollback/update file must be a .deb package."
     p = Path(path_str)
@@ -524,6 +677,15 @@ def _stage_and_validate_deb(path_str: str) -> Tuple[Optional[str], Optional[Path
         pkg_name = res.stdout.strip()
         if pkg_name != "ulum":
             raise ValueError(f"Refusing .deb package {pkg_name!r}: only 'ulum' is permitted.")
+        sig_ok, sig_err = _verify_staged_deb_signature(
+            p,
+            staged_path,
+            stage_dir,
+            allowed_uids,
+            allow_downgrades=allow_downgrades,
+        )
+        if not sig_ok:
+            raise ValueError(sig_err)
         return str(staged_path), stage_dir, ""
     except Exception as exc:
         if stage_dir is not None:
@@ -531,8 +693,8 @@ def _stage_and_validate_deb(path_str: str) -> Tuple[Optional[str], Optional[Path
         return None, None, str(exc)
 
 
-def _validate_deb_file(path_str: str) -> Tuple[bool, str]:
-    staged_path, stage_dir, err = _stage_and_validate_deb(path_str)
+def _validate_deb_file(path_str: str, allow_downgrades: bool = False) -> Tuple[bool, str]:
+    staged_path, stage_dir, err = _stage_and_validate_deb(path_str, allow_downgrades=allow_downgrades)
     if stage_dir is not None:
         shutil.rmtree(stage_dir, ignore_errors=True)
     return (staged_path is not None), err
@@ -851,7 +1013,7 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         allow_downgrades, deb_path, err = _parse_deb_install_args(rest)
         if deb_path is None:
             return None, {}, err
-        ok, err = _validate_deb_file(deb_path)
+        ok, err = _validate_deb_file(deb_path, allow_downgrades=allow_downgrades)
         if not ok:
             return None, {}, err
         cmd = ["apt-get", "install", "--reinstall", "-y"]
@@ -1207,7 +1369,7 @@ def _exec_deb_install(rest: Sequence[str]) -> int:
     if deb_path is None:
         sys.stderr.write(f"ulum-helper rejected request: {err}\n")
         return 2
-    staged_deb, stage_dir, err = _stage_and_validate_deb(deb_path)
+    staged_deb, stage_dir, err = _stage_and_validate_deb(deb_path, allow_downgrades=allow_downgrades)
     if staged_deb is None or stage_dir is None:
         sys.stderr.write(f"ulum-helper rejected request: {err}\n")
         return 2

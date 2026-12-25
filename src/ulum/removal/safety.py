@@ -23,14 +23,29 @@ SYSTEM_BLACKLIST = {
 
 def get_allowed_cleanup_bases() -> List[Path]:
     home = get_user_home().resolve()
-    return [
-        (home / ".config").resolve(),
-        (home / ".cache").resolve(),
-        (home / ".local" / "share").resolve(),
-        (home / ".local" / "state").resolve(),
-        (home / ".var" / "app").resolve(),
-        (home / "snap").resolve(),
+    candidates = [
+        home / ".config",
+        home / ".cache",
+        home / ".local" / "share",
+        home / ".local" / "state",
+        home / ".var" / "app",
+        home / "snap",
     ]
+    if not (os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_USER")):
+        for env_key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+            val = os.environ.get(env_key)
+            if val:
+                p = Path(val).expanduser()
+                if p.is_absolute():
+                    candidates.append(p)
+    resolved: List[Path] = []
+    seen = set()
+    for base in candidates:
+        res = base.resolve()
+        if res not in seen and res != home and res != Path("/"):
+            seen.add(res)
+            resolved.append(res)
+    return resolved
 
 def get_protected_user_paths() -> List[Path]:
     home = get_user_home().resolve()

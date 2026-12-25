@@ -231,8 +231,13 @@ class PacmanAdapter(BaseAdapter):
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
         if targets:
-            logger.info(
-                "Arch Pacman performs full system upgrades (-Syu) to avoid partial upgrades; ignoring target subset: %s",
+            self.last_notice = (
+                "Arch Pacman requires full system upgrades (-Syu) to avoid partial upgrades; "
+                "targeted subset and ULUM-only exclusions cannot be applied (use IgnorePkg in /etc/pacman.conf)."
+            )
+            logger.warning(
+                "%s Requested subset: %s",
+                self.last_notice,
                 list(targets),
             )
         return ["pacman", "-Syu", "--noconfirm"]

@@ -28,8 +28,11 @@ jobs:
           .ci-venv/bin/pip install -e . pytest
           xvfb-run -a .ci-venv/bin/pytest -v
 
-      - name: Validate Desktop Entry
-        run: desktop-file-validate assets/ulum.desktop
+      - name: Validate Desktop Entry & Polkit Policy
+        run: |
+          desktop-file-validate assets/ulum.desktop
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('assets/org.ulum.pkexec.policy')"
+          .ci-venv/bin/python -m compileall -q src/ulum
 
       - name: Build Debian Package
         run: ./scripts/build_deb.sh

@@ -154,7 +154,7 @@ def test_dispatch_menu_action_uses_safe_argv_and_ignores_unknown():
     on_process = MagicMock()
 
     assert dispatch_menu_action(MENU_ID_CHECK_NOW, popen=mock_popen, on_quit=on_quit, on_process=on_process) is True
-    assert mock_popen.call_args.args == (["ulum", "check", "--refresh"],)
+    assert mock_popen.call_args.args == (["ulum", "background-run"],)
     assert mock_popen.call_args.kwargs.get("shell") is False
     assert mock_popen.call_args.kwargs.get("start_new_session") is True
     assert mock_popen.call_args.kwargs.get("stdin") is subprocess.DEVNULL
@@ -243,10 +243,11 @@ def test_run_tray_degrades_gracefully_when_register_fails(caplog):
     fake_conn = MagicMock()
     calls: list[str] = []
 
-    def _call_sync(_bus, _path, _iface, method, _params, _reply, _flags, _timeout, _cancellable):
+    def _call_sync(_bus, _path, _iface, method, params, _reply, _flags, _timeout, _cancellable):
         calls.append(method)
         if method == "NameHasOwner":
-            return GLib.Variant("(b)", (True,))
+            bus = params.unpack()[0] if params is not None else ""
+            return GLib.Variant("(b)", (bus == tray.SNI_WATCHER_BUS,))
         if method == "RegisterStatusNotifierItem":
             raise GLib.Error("ServiceUnknown: watcher vanished")
         return None
@@ -261,6 +262,8 @@ def test_run_tray_degrades_gracefully_when_register_fails(caplog):
     fake_gio.BusNameOwnerFlags.NONE = 0
 
     def _own_name(conn, name, _flags, on_acquired, _on_lost):
+        if name == tray.TRAY_SINGLETON_BUS:
+            return 41
         # RegisterStatusNotifierItem must NOT be called before name acquisition.
         assert "RegisterStatusNotifierItem" not in calls
         on_acquired(conn, name)
@@ -278,7 +281,7 @@ def test_run_tray_degrades_gracefully_when_register_fails(caplog):
     assert "RegisterStatusNotifierItem" in calls
     assert any("statusnotifierwatcher" in rec.message.lower() for rec in caplog.records)
     assert fake_conn.unregister_object.call_count == 2
-    fake_gio.bus_unown_name.assert_called_once_with(42)
+    assert {c.args[0] for c in fake_gio.bus_unown_name.call_args_list} == {41, 42}
 
 
 def test_run_tray_exits_cleanly_on_name_lost(caplog):
@@ -286,7 +289,9 @@ def test_run_tray_exits_cleanly_on_name_lost(caplog):
     from ulum.gui import tray
 
     fake_conn = MagicMock()
-    fake_conn.call_sync.return_value = GLib.Variant("(b)", (True,))
+    fake_conn.call_sync.side_effect = lambda _b, _p, _i, m, params, *_a: GLib.Variant(
+        "(b)", (bool(params is not None and params.unpack()[0] == tray.SNI_WATCHER_BUS),)
+    ) if m == "NameHasOwner" else None
     fake_conn.register_object.side_effect = [10, 11]
 
     fake_gio = MagicMock()
@@ -296,6 +301,8 @@ def test_run_tray_exits_cleanly_on_name_lost(caplog):
     fake_gio.BusNameOwnerFlags.NONE = 0
 
     def _own_name(conn, name, _flags, _on_acquired, on_lost):
+        if name == tray.TRAY_SINGLETON_BUS:
+            return 98
         on_lost(conn, name)
         return 99
 
@@ -313,7 +320,7 @@ def test_run_tray_exits_cleanly_on_name_lost(caplog):
     )
     assert any("lost d-bus name" in rec.message.lower() for rec in caplog.records)
     assert fake_conn.unregister_object.call_count == 2
-    fake_gio.bus_unown_name.assert_called_once_with(99)
+    assert {c.args[0] for c in fake_gio.bus_unown_name.call_args_list} == {98, 99}
 
 
 def test_attention_icon_name_tracks_reboot_and_emits_signal():

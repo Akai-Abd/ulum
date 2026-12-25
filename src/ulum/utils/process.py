@@ -1,16 +1,20 @@
+import codecs
 import os
 import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 from ulum.utils.logging import logger
 
 HELPER_BIN_PATH = Path("/usr/bin/ulum-helper")
 INTERNAL_HELPER_ACTIONS = frozenset({"snap-clean-cache", "clear-crash-reports"})
+MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MB rolling cap for retained stdout
 
 
 def command_exists(binary: str) -> bool:
@@ -64,6 +68,14 @@ def _select_escalation_cmd(
         except Exception:
             can_sudo_nopasswd = False
 
+    def _build_sudo_cmd(full_cmd: List[str]) -> List[str]:
+        if HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK):
+            from ulum.utils.helper import map_command_to_helper_args
+            helper_args = map_command_to_helper_args(full_cmd)
+            if helper_args is not None:
+                return ["sudo", str(HELPER_BIN_PATH)] + helper_args
+        return ["sudo"] + env_prefix + full_cmd
+
     is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     )
@@ -71,7 +83,7 @@ def _select_escalation_cmd(
     if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
         return pkexec_builder(cmd, env_prefix)
     if command_exists("sudo"):
-        return ["sudo"] + env_prefix + cmd
+        return _build_sudo_cmd(cmd)
     if command_exists("pkexec"):
         return pkexec_builder(cmd, env_prefix)
     raise PermissionError("Root privileges required but neither 'sudo' nor 'pkexec' was found.")
@@ -154,13 +166,35 @@ def _stop_process(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
     try:
-        proc.terminate()
+        if os.name == "posix" and hasattr(os, "killpg"):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+        else:
+            proc.terminate()
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=2.0)
+        try:
+            if os.name == "posix" and hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=2.0)
+        except OSError:
+            pass
     except OSError:
         pass
+
+
+def _append_capped_line(buf: deque[str], line: str, size_ref: List[int]) -> None:
+    buf.append(line)
+    size_ref[0] += len(line)
+    while size_ref[0] > MAX_STREAM_BUFFER_BYTES and len(buf) > 1:
+        size_ref[0] -= len(buf.popleft())
 
 
 def run_cmd_stream(
@@ -179,20 +213,32 @@ def run_cmd_stream(
         full_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
+        bufsize=0,
+        start_new_session=(os.name == "posix"),
         env=full_env,
     )
 
-    lines: List[str] = []
+    lines: deque[str] = deque()
+    buf_bytes = [0]
+    pending = ""
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     start = time.monotonic()
     selector = selectors.DefaultSelector()
     assert proc.stdout is not None
-    selector.register(proc.stdout, selectors.EVENT_READ)
+    fd = proc.stdout.fileno()
+    selector.register(fd, selectors.EVENT_READ)
+
+    def _emit_line(text_line: str) -> None:
+        _append_capped_line(lines, text_line, buf_bytes)
+        if on_line:
+            on_line(text_line.rstrip("\r\n"))
 
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
+                if pending:
+                    _emit_line(pending)
+                    pending = ""
                 _stop_process(proc)
                 return subprocess.CompletedProcess(
                     full_cmd,
@@ -202,6 +248,9 @@ def run_cmd_stream(
                 )
 
             if timeout and (time.monotonic() - start) > timeout:
+                if pending:
+                    _emit_line(pending)
+                    pending = ""
                 _stop_process(proc)
                 logger.error("Streaming command timed out after %ds: %s", timeout, " ".join(full_cmd))
                 raise subprocess.TimeoutExpired(full_cmd, timeout, output="".join(lines))
@@ -212,24 +261,34 @@ def run_cmd_stream(
                     break
                 continue
 
-            for key, _ in events:
-                line = key.fileobj.readline()
-                if not line:
-                    if proc.poll() is not None:
-                        selector.unregister(key.fileobj)
+            for _key, _ in events:
+                try:
+                    chunk = os.read(fd, 8192)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    pending += utf8_decoder.decode(b"", final=True)
+                    selector.unregister(fd)
                     break
-                lines.append(line)
-                if on_line:
-                    on_line(line.rstrip("\r\n"))
+                pending += utf8_decoder.decode(chunk, final=False)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    _emit_line(line + "\n")
+                # Flush standalone carriage-return progress updates without blocking on newline.
+                if "\r" in pending and len(pending) >= 1:
+                    parts = pending.split("\r")
+                    for part in parts[:-1]:
+                        if part:
+                            _emit_line(part + "\n")
+                    pending = parts[-1]
 
             if not selector.get_map():
                 break
 
-        # Drain any trailing buffered lines after process exits
-        for rem in proc.stdout.readlines():
-            lines.append(rem)
-            if on_line:
-                on_line(rem.rstrip("\r\n"))
+        if pending:
+            _emit_line(pending)
 
         returncode = proc.wait()
         return subprocess.CompletedProcess(full_cmd, returncode, stdout="".join(lines), stderr="")

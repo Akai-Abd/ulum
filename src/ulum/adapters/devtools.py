@@ -372,6 +372,7 @@ class PipxAdapter(_UserDevToolAdapter):
 
     _pkg_id_re = _STD_PKG_RE
     _uninstall_args = ("pipx", "uninstall")
+    supports_outdated_check = False
 
     @property
     def name(self) -> str:
@@ -405,6 +406,7 @@ class UvToolAdapter(_UserDevToolAdapter):
 
     _pkg_id_re = _STD_PKG_RE
     _uninstall_args = ("uv", "tool", "uninstall")
+    supports_outdated_check = False
 
     @property
     def name(self) -> str:

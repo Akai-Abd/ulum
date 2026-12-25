@@ -27,7 +27,7 @@ Section: admin
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Abdurrahman <Akai-Abd@users.noreply.github.com>
-Depends: python3 (>= 3.12), python3-rich, python3-typer, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, polkitd | policykit-1, pkexec, psmisc
+Depends: python3 (>= 3.12), python3-rich, python3-typer, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, polkitd | policykit-1, pkexec, psmisc, openssl
 Recommends: dpkg-repack
 Description: Universal Linux Update Manager
  Unified update manager and safe removal orchestrator for APT, DNF, Pacman,
@@ -131,6 +131,11 @@ if [ -f "$DIR/assets/release.pub" ] && [ ! -L "$DIR/assets/release.pub" ]; then
     mkdir -p "$PKG_DIR/usr/share/ulum"
     cp "$DIR/assets/release.pub" "$PKG_DIR/usr/share/ulum/release.pub"
     chmod 0644 "$PKG_DIR/usr/share/ulum/release.pub"
+elif [ "${ULUM_REQUIRE_RELEASE_PUBKEY:-0}" = "1" ]; then
+    echo "Error: assets/release.pub is required when ULUM_REQUIRE_RELEASE_PUBKEY=1." >&2
+    exit 1
+else
+    echo "Warning: assets/release.pub not found; built package will not bundle Ed25519 release verification key." >&2
 fi
 
 # Generate Debian-format changelog from CHANGELOG.md

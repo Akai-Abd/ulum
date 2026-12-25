@@ -189,6 +189,9 @@ def build_manifest(
     flatpak_items: List[Dict[str, str]] = []
     snap_items: List[str] = []
     appimage_items: List[Dict[str, Any]] = []
+    dnf_items: List[str] = []
+    pacman_items: List[str] = []
+    devtools_items: Dict[str, List[str]] = {}
 
     for app in installed:
         if app.source == SourceType.FLATPAK:
@@ -204,6 +207,12 @@ def build_manifest(
             )
         elif app.source == SourceType.SNAP:
             snap_items.append(app.package_id)
+        elif app.source == SourceType.DNF:
+            dnf_items.append(app.package_id)
+        elif app.source == SourceType.PACMAN:
+            pacman_items.append(app.package_id)
+        elif app.source in (SourceType.PIPX, SourceType.UV, SourceType.NPM, SourceType.CARGO):
+            devtools_items.setdefault(app.source.value, []).append(app.package_id)
         elif app.source == SourceType.APPIMAGE:
             item: Dict[str, Any] = {
                 "package_id": app.package_id,
@@ -218,6 +227,10 @@ def build_manifest(
 
     flatpak_items.sort(key=lambda item: (item["scope"], item["package_id"]))
     snap_items.sort()
+    dnf_items.sort()
+    pacman_items.sort()
+    for tool_pkgs in devtools_items.values():
+        tool_pkgs.sort()
     appimage_items.sort(key=lambda item: item["package_id"])
 
     auto = orc.config.automation
@@ -252,6 +265,9 @@ def build_manifest(
             "flatpak": flatpak_items,
             "snap": snap_items,
             "appimage": appimage_items,
+            **({"dnf": dnf_items} if dnf_items else {}),
+            **({"pacman": pacman_items} if pacman_items else {}),
+            **({"devtools": devtools_items} if devtools_items else {}),
         },
     }
 
@@ -304,6 +320,9 @@ _ENUM_VALUE_PATHS = frozenset({
 })
 _PRESERVE_IDENTIFIER_PATHS = frozenset({
     ("packages", "apt_manual", "*"),
+    ("packages", "dnf", "*"),
+    ("packages", "pacman", "*"),
+    ("packages", "devtools", "*", "*"),
     ("packages", "snap", "*"),
     ("packages", "flatpak", "*", "package_id"),
     ("packages", "flatpak", "*", "remote"),
@@ -335,6 +354,11 @@ def _build_redactor(
     for secret in sorted(secret_values, key=len, reverse=True):
         sensitive_rules.append((re.compile(re.escape(secret)), "<redacted>"))
 
+    # Redact inline URL credentials (e.g. https://user:token@host/path)
+    sensitive_rules.append(
+        (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1<redacted>@")
+    )
+
     home_clean = home_dir.rstrip("/") if home_dir else ""
     if home_clean and home_clean != "/":
         sensitive_rules.append(
@@ -342,12 +366,12 @@ def _build_redactor(
         )
 
     identity_rules: List[Tuple[re.Pattern[str], str]] = []
-    if hostname and hostname != "<hostname>":
+    if hostname and hostname != "<hostname>" and len(hostname) >= 3:
         identity_rules.append(
             (re.compile(r"(?<![A-Za-z0-9])" + re.escape(hostname) + r"(?![A-Za-z0-9])"), "<hostname>")
         )
 
-    if username and username != "<user>":
+    if username and username != "<user>" and len(username) >= 4:
         identity_rules.append(
             (re.compile(r"(?<![A-Za-z0-9])" + re.escape(username) + r"(?![A-Za-z0-9])"), "<user>")
         )
@@ -421,6 +445,9 @@ def diff_manifest(
     packages = manifest.get("packages") or {}
 
     apt_installed: set[str] = set()
+    dnf_installed: set[str] = set()
+    pacman_installed: set[str] = set()
+    devtools_installed: Dict[str, set[str]] = {}
     flatpak_by_scope: set[Tuple[str, str]] = set()
     flatpak_any_id: set[str] = set()
     snap_installed: set[str] = set()
@@ -429,6 +456,12 @@ def diff_manifest(
     for app in installed:
         if app.source == SourceType.APT:
             apt_installed.add(app.package_id)
+        elif app.source == SourceType.DNF:
+            dnf_installed.add(app.package_id)
+        elif app.source == SourceType.PACMAN:
+            pacman_installed.add(app.package_id)
+        elif app.source in (SourceType.PIPX, SourceType.UV, SourceType.NPM, SourceType.CARGO):
+            devtools_installed.setdefault(app.source.value, set()).add(app.package_id)
         elif app.source == SourceType.FLATPAK:
             scope = app.source_scope.value
             base_id = app.package_id.split("/", 1)[0]
@@ -492,13 +525,39 @@ def diff_manifest(
             seen_appimage.add(low)
             missing_appimage.append(copy.deepcopy(entry))
 
-    return {
+    missing_dnf = [
+        pkg for pkg in (packages.get("dnf") or [])
+        if isinstance(pkg, str) and pkg and pkg not in dnf_installed
+    ]
+    missing_pacman = [
+        pkg for pkg in (packages.get("pacman") or [])
+        if isinstance(pkg, str) and pkg and pkg not in pacman_installed
+    ]
+    missing_devtools: Dict[str, List[str]] = {}
+    raw_devtools = packages.get("devtools")
+    if isinstance(raw_devtools, dict):
+        for tool_name, tool_pkgs in raw_devtools.items():
+            if not isinstance(tool_name, str) or not isinstance(tool_pkgs, list):
+                continue
+            cur = devtools_installed.get(tool_name, set())
+            missing = [p for p in tool_pkgs if isinstance(p, str) and p and p not in cur]
+            if missing:
+                missing_devtools[tool_name] = missing
+
+    diff_result: Dict[str, Any] = {
         "apt": missing_apt,
         "flatpak": missing_flatpak,
         "snap": missing_snap,
         "appimage": missing_appimage,
         "excluded_packages": list(manifest.get("excluded_packages") or []),
     }
+    if missing_dnf:
+        diff_result["dnf"] = missing_dnf
+    if missing_pacman:
+        diff_result["pacman"] = missing_pacman
+    if missing_devtools:
+        diff_result["devtools"] = missing_devtools
+    return diff_result
 
 
 def _toml_key(key: str) -> str:

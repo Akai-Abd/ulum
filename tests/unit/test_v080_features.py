@@ -270,7 +270,7 @@ def test_update_channel_config_and_nightly_self_update(tmp_path):
     class _FakeResp:
         status = 200
 
-        def read(self):
+        def read(self, _n=-1):
             return json.dumps(payload).encode("utf-8")
 
         def __enter__(self):

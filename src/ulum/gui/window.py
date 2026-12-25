@@ -3442,10 +3442,13 @@ class MainWindow(Adw.ApplicationWindow):
                 err_txt = str(error) if error else ((res.stderr or res.stdout or "Failed updating timer").strip())
                 show_error_dialog(self, "Background Timer Error", err_txt)
             else:
+                cadence_label = (
+                    getattr(getattr(self.config, "automation", None), "cadence", "daily") or "daily"
+                ).capitalize()
                 self.toast(
-                    "Daily background update checks enabled."
+                    f"{cadence_label} background update checks enabled."
                     if enable
-                    else "Daily background update checks disabled."
+                    else "Background update checks disabled."
                 )
 
         self.run_in_background(task, done)

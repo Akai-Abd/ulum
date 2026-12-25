@@ -32,7 +32,10 @@ from ulum.removal.kernels import KernelCleaner
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.removal.leftovers import LeftoverScanner
 from ulum.removal.safety import SafetyValidator
+from ulum.utils.oplock import OperationLock, OperationLockError
 from ulum.utils.self_update import SelfUpdater
+
+_MAX_MANIFEST_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 _KERNEL_PACKAGE_TOKENS = ("linux-image-", "linux-headers-", "linux-generic", "linux-hwe")
 
@@ -550,9 +553,22 @@ def update_cmd(
             console.print("[dim]Update cancelled by user.[/dim]")
             raise typer.Exit(code=0)
 
-    results = orc.execute_updates(
-        targets=targets, source=source, security_only=security_only, dry_run=dry_run
-    )
+    lock_ctx = None
+    if not dry_run:
+        lock_ctx = OperationLock(timeout=0.0)
+        try:
+            lock_ctx.acquire()
+        except OperationLockError as exc:
+            console.print(f"[bold red]Busy:[/bold red] {rich_escape(str(exc))}")
+            raise typer.Exit(code=1)
+
+    try:
+        results = orc.execute_updates(
+            targets=targets, source=source, security_only=security_only, dry_run=dry_run
+        )
+    finally:
+        if lock_ctx is not None:
+            lock_ctx.release()
     if not results and security_only:
         console.print("[green]✓ No pending security updates found.[/green]")
         return
@@ -1555,12 +1571,14 @@ def schedule_cmd(
             console.print("[dim]Run 'ulum schedule --install' to enable background update checks.[/dim]")
         return
 
+    from ulum.utils.fs import atomic_write_text
+
     systemd_user.mkdir(parents=True, exist_ok=True)
     ulum_bin = shutil.which("ulum") or f"{get_user_home()}/.local/bin/ulum"
     cadence = load_config().automation.cadence
     service_content, timer_content = render_systemd_units(ulum_bin, cadence)
-    service_file.write_text(service_content, encoding="utf-8")
-    timer_file.write_text(timer_content, encoding="utf-8")
+    atomic_write_text(service_file, service_content)
+    atomic_write_text(timer_file, timer_content)
     reload_res = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
     enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", "ulum-check.timer"], capture_output=True, text=True)
     if reload_res.returncode != 0 or enable_res.returncode != 0:
@@ -1579,6 +1597,10 @@ def _load_manifest_file(file: Path) -> dict:
 
     if not file.is_file():
         raise FileNotFoundError(f"Manifest file not found: {file}")
+    if file.stat().st_size > _MAX_MANIFEST_FILE_BYTES:
+        raise ValueError(
+            f"Manifest file exceeds maximum allowed size ({_MAX_MANIFEST_FILE_BYTES // (1024 * 1024)} MB)."
+        )
     raw = file.read_text(encoding="utf-8")
     if file.suffix.lower() == ".toml":
         parsed = tomllib.loads(raw)
@@ -1652,6 +1674,11 @@ def export_cmd(
         raise typer.Exit(code=2)
 
     orc = get_orchestrator()
+    if not orc.repo.get_applications() and not orc.repo.get_setting("last_scan_at"):
+        try:
+            orc.scan_all()
+        except Exception as exc:
+            console.print(f"[yellow]! Warning: initial scan failed ({rich_escape(str(exc))}); manifest may be incomplete.[/yellow]")
     manifest = build_manifest(orc, include_doctor=include_doctor, include_history=include_history)
     if redact:
         host = manifest.get("host") or {}
@@ -1694,6 +1721,22 @@ def import_cmd(
 
     orc = get_orchestrator()
     installed = orc.repo.get_applications()
+    if not installed and not orc.repo.get_setting("last_scan_at"):
+        try:
+            orc.scan_all()
+            installed = orc.repo.get_applications()
+        except Exception as exc:
+            console.print(f"[yellow]! Warning: inventory scan failed ({rich_escape(str(exc))}); diff may be incomplete.[/yellow]")
+
+    manifest_os = manifest.get("os") if isinstance(manifest.get("os"), dict) else {}
+    manifest_distro = str(manifest_os.get("distro_id") or "").strip().lower()
+    host_distro = get_system_info().distro_id.strip().lower()
+    if manifest_distro and host_distro and manifest_distro != host_distro:
+        console.print(
+            f"[bold yellow]⚠ Cross-distro manifest:[/bold yellow] exported on '{rich_escape(manifest_distro)}', "
+            f"importing on '{rich_escape(host_distro)}'. Verify APT/DNF/Pacman package names before confirming."
+        )
+
     diff = diff_manifest(manifest, installed)
 
     missing_apt = list(diff.get("apt") or [])

@@ -31,6 +31,8 @@ jobs:
 
       - name: Build Debian Package (Stable Tag)
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ULUM_REQUIRE_RELEASE_PUBKEY: "1"
         run: |
           ./scripts/build_deb.sh
 
@@ -142,9 +144,14 @@ jobs:
             chmod 600 "$KEY_FILE"
             printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_FILE"
             openssl pkeyutl -sign -rawin -inkey "$KEY_FILE" -in "$DEB" -out "${DEB}.sig"
-            echo "Signed ${DEB} -> ${DEB}.sig"
+            openssl pkeyutl -verify -pubin -rawin -inkey assets/release.pub -sigfile "${DEB}.sig" -in "$DEB"
+            echo "Signed and verified ${DEB} -> ${DEB}.sig"
           else
-            echo "RELEASE_SIGNING_KEY not configured; skipping detached Ed25519 signature."
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::RELEASE_SIGNING_KEY is required for stable tag releases." >&2
+              exit 1
+            fi
+            echo "RELEASE_SIGNING_KEY not configured; skipping detached Ed25519 signature for nightly build."
           fi
 
       - name: Upload Stable Release Asset
@@ -157,7 +164,7 @@ jobs:
             dist/ulum_*_all.deb
             dist/ulum_*_all.deb.sha256
             dist/ulum_*_all.deb.sig
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
           make_latest: "true"

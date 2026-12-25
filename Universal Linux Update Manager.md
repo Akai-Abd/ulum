@@ -2,9 +2,9 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 1.1.0  
-**Status:** Release v1.1.0 (Automation & Portability: ELF64 `.upd_info`/GitHub AppImage updates with verified atomic swaps, Python-backed `ulum background-run` automation with quiet hours/pre-staging/HTTPS webhooks, Settings Automation & Export controls, portable manifest `export`/`import` with recursive redaction & allow-listed install helpers, and Ed25519 signed self-update verification — **765/765 tests passing, 0 warnings**)  
+**Status:** Release v1.1.0 + Unreleased Security & Reliability Hardening (Helper `repo-copy`/`deb-install` signature enforcement, `sudo -n` helper routing, unattended `allow_root_refresh` gating, `OperationLock`/`prune_history` wiring, webhook SSRF/deduplication, AppImage unverified-checksum badges, streaming process-group cleanup & buffer cap, GUI cadence timer sync, `ulum` leftover self-protection, pre-release `compare_versions()`, expanded multi-distro matrix & manifest coverage, and tray singleton/recovery — **781/781 tests passing, 0 warnings**)  
 **Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
-**Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
+**Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Ubuntu `24.10–26.04`, Debian `12/13`, Pop!_OS/Kali/Zorin/Elementary/neon/Raspbian, Fedora `41–44`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
 **Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI) / `ulum-tray` (Tray)
 

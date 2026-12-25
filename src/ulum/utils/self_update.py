@@ -30,12 +30,57 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
 })
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 MAX_SIGNATURE_BYTES = 64 * 1024  # 64 KB
+MAX_RELEASE_JSON_BYTES = 4 * 1024 * 1024  # 4 MB
 DEFAULT_RELEASE_PUBKEY = Path("/usr/share/ulum/release.pub")
+
+
+_PRERELEASE_RANKS = {
+    "dev": -4,
+    "alpha": -3,
+    "a": -3,
+    "beta": -2,
+    "b": -2,
+    "rc": -1,
+    "pre": -1,
+}
+_PRERELEASE_RE = re.compile(
+    r"^v?(\d+(?:\.\d+)*)(?:[-._+](dev|alpha|beta|rc|pre|a|b)(?:[-._]?(\d+))?(?=$|[-._+]))?",
+    re.IGNORECASE,
+)
 
 
 def parse_version_tuple(v: str) -> Tuple[int, ...]:
     nums = [int(n) for n in re.findall(r"\d+", v)]
     return tuple(nums) if nums else (0, 0, 0)
+
+
+def _version_sort_key(v: str) -> Tuple[Tuple[int, ...], int, int]:
+    cleaned = str(v or "").strip()
+    # Strip build metadata (+...) before comparing
+    core = cleaned.split("+", 1)[0].strip()
+    match = _PRERELEASE_RE.match(core)
+    if not match:
+        return (parse_version_tuple(core), 0, 0)
+    base_nums = [int(n) for n in match.group(1).split(".")]
+    while len(base_nums) > 1 and base_nums[-1] == 0:
+        base_nums.pop()
+    stage = (match.group(2) or "").lower()
+    if not stage:
+        return (tuple(base_nums), 0, 0)
+    stage_rank = _PRERELEASE_RANKS.get(stage, -1)
+    pre_num = int(match.group(3)) if match.group(3) else 0
+    return (tuple(base_nums), stage_rank, pre_num)
+
+
+def compare_versions(left: str, right: str) -> int:
+    """Compare two version strings honoring pre-release tags (alpha < beta < rc < final)."""
+    lk = _version_sort_key(left)
+    rk = _version_sort_key(right)
+    if lk < rk:
+        return -1
+    if lk > rk:
+        return 1
+    return 0
 
 
 def _is_allowed_https_url(
@@ -213,7 +258,15 @@ class SelfUpdater:
                         "current_version": cur_version,
                         "channel": selected_channel,
                     }
-                data = json.loads(response.read().decode("utf-8"))
+                raw_json = response.read(MAX_RELEASE_JSON_BYTES + 1)
+                if len(raw_json) > MAX_RELEASE_JSON_BYTES:
+                    return {
+                        "success": False,
+                        "error": "GitHub release metadata exceeded maximum allowed size.",
+                        "current_version": cur_version,
+                        "channel": selected_channel,
+                    }
+                data = json.loads(raw_json.decode("utf-8"))
 
             tag_name = data.get("tag_name", "").strip()
 
@@ -241,9 +294,7 @@ class SelfUpdater:
                 update_available = bool(deb_url) and (latest_version != cur_norm)
             else:
                 latest_version = tag_name.lstrip("v")
-                current_tuple = parse_version_tuple(cur_version)
-                latest_tuple = parse_version_tuple(latest_version)
-                update_available = latest_tuple > current_tuple
+                update_available = compare_versions(latest_version, cur_version) > 0
 
             body = data.get("body", "") or ""
             sha_match = re.search(

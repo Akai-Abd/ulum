@@ -51,19 +51,23 @@ def get_config_dir() -> Path:
         base = Path(xdg) if xdg else get_user_home() / ".config"
     return base / "ulum"
 
-_BASE_DEFAULT_ADAPTERS = ("apt", "flatpak", "snap", "appimage", "fwupd")
+_BASE_DEFAULT_ADAPTERS = ("flatpak", "snap", "appimage", "fwupd")
 
 
 def _default_enabled_adapters() -> List[str]:
-    adapters = list(_BASE_DEFAULT_ADAPTERS)
+    adapters: List[str] = []
     try:
         from ulum.core.backend import detect_backend
 
         primary = detect_backend().primary_source
-        if primary and primary not in adapters:
+        if primary:
             adapters.append(primary)
     except Exception as exc:
         logger.debug("Failed to detect primary backend adapter: %s", exc)
+        adapters.append("apt")
+    for base in _BASE_DEFAULT_ADAPTERS:
+        if base not in adapters:
+            adapters.append(base)
     return adapters
 
 
@@ -142,16 +146,34 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
             prestage_downloads=prestage_downloads,
             webhook_url=webhook_url,
         )
+        def _str_list(key_name: str, default_val: List[str]) -> List[str]:
+            raw = data.get(key_name, None)
+            if raw is None:
+                return default_val
+            if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+                raise ValueError(f"{key_name} must be a list of strings.")
+            return [item for item in raw]
+
         cfg = UlumConfig(
-            enabled_adapters=data.get("enabled_adapters", _default_enabled_adapters()),
-            excluded_packages=data.get("excluded_packages", []),
-            ignored_leftovers=data.get("ignored_leftovers", []),
-            require_confirmation=data.get("require_confirmation", True),
+            enabled_adapters=_str_list("enabled_adapters", _default_enabled_adapters()),
+            excluded_packages=_str_list("excluded_packages", []),
+            ignored_leftovers=_str_list("ignored_leftovers", []),
+            require_confirmation=bool(data.get("require_confirmation", True)),
             log_level=str(data.get("log_level", "INFO")).upper(),
             update_channel=channel,
             appimage_sources=appimage_sources,
             automation=automation,
         )
+        if webhook_url:
+            try:
+                mode = path.stat().st_mode
+                if mode & 0o044:
+                    logger.warning(
+                        "Config file '%s' is readable by group/others while containing webhook_url; consider chmod 600.",
+                        path,
+                    )
+            except OSError:
+                pass
         with _CORRUPT_PATHS_LOCK:
             _CORRUPT_CONFIG_PATHS.discard(key)
         return cfg

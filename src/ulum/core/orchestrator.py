@@ -44,6 +44,12 @@ from ulum.utils.logging import logger
 from ulum.utils.process import HELPER_BIN_PATH, run_cmd_stream
 
 _DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
+_NATIVE_DB_PATHS = (
+    _DPKG_STATUS_PATH,
+    Path("/var/lib/rpm/rpmdb.sqlite"),
+    Path("/var/lib/rpm/Packages"),
+    Path("/var/lib/pacman/local"),
+)
 _APT_CACHE_DIR = Path("/var/cache/apt/archives")
 _BACKOFF_SETTING_KEY = "source_backoff_state"
 _BACKOFF_BASE_SECONDS = 60.0
@@ -97,10 +103,14 @@ def _normalize_utc(dt: datetime.datetime) -> datetime.datetime:
 
 
 def _is_dpkg_status_newer(last_dt: datetime.datetime) -> bool:
-    try:
-        return os.stat(str(_DPKG_STATUS_PATH)).st_mtime > _normalize_utc(last_dt).timestamp()
-    except OSError:
-        return False
+    last_ts = _normalize_utc(last_dt).timestamp()
+    for db_path in _NATIVE_DB_PATHS:
+        try:
+            if os.stat(str(db_path)).st_mtime > last_ts:
+                return True
+        except OSError:
+            continue
+    return False
 
 def _run_async(coro):
     try:
@@ -212,6 +222,10 @@ class Orchestrator:
         if sources is None:
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             self.repo.set_setting("last_scan_at", now_iso)
+        try:
+            self.repo.prune_history(max_rows=1000)
+        except Exception as e:
+            logger.debug("History prune skipped after scan: %s", e)
         return counts
 
     def _load_backoff_state(self) -> Dict[str, Dict[str, Any]]:
@@ -299,12 +313,16 @@ class Orchestrator:
         refresh: bool,
         timeout: float,
         cached_apps: Optional[Any] = None,
+        allow_root_refresh: bool = True,
     ) -> Tuple[str, List[UpdateRecord], float, Optional[str], bool]:
         start_time = time.perf_counter()
         try:
+            sig_params = inspect.signature(adapter.check_updates).parameters
             kwargs: Dict[str, Any] = {"refresh": refresh}
-            if cached_apps and "installed_apps" in inspect.signature(adapter.check_updates).parameters:
+            if cached_apps and "installed_apps" in sig_params:
                 kwargs["installed_apps"] = cached_apps
+            if "allow_root_refresh" in sig_params:
+                kwargs["allow_root_refresh"] = allow_root_refresh
             upds = await asyncio.wait_for(
                 asyncio.to_thread(adapter.check_updates, **kwargs),
                 timeout=timeout,
@@ -330,6 +348,7 @@ class Orchestrator:
         refresh: bool,
         timeout: float,
         cached_by_source: Optional[Dict[str, Any]] = None,
+        allow_root_refresh: bool = True,
     ):
         tasks = [
             self._check_source_async(
@@ -338,6 +357,7 @@ class Orchestrator:
                 refresh=refresh,
                 timeout=timeout,
                 cached_apps=(cached_by_source or {}).get(name),
+                allow_root_refresh=allow_root_refresh,
             )
             for name, adapter in active_adapters.items()
         ]
@@ -349,6 +369,7 @@ class Orchestrator:
         source: Optional[str] = None,
         timeout: float = 30.0,
         now: Optional[datetime.datetime] = None,
+        allow_root_refresh: bool = True,
     ) -> Dict[str, Any]:
         active_adapters = self.get_available_adapters()
         if source:
@@ -361,8 +382,11 @@ class Orchestrator:
         CACHE_TTL_SECONDS = 3600
         now_dt = _normalize_utc(now) if now is not None else datetime.datetime.now(datetime.timezone.utc)
         last_check_str = self.repo.get_setting("last_check_at")
+        last_adapters_str = self.repo.get_setting("last_check_adapters")
+        current_adapters_key = ",".join(sorted(active_adapters.keys()))
+        adapters_match = (not last_adapters_str) or (last_adapters_str == current_adapters_key)
 
-        if not refresh and not source and last_check_str:
+        if not refresh and not source and last_check_str and adapters_match:
             try:
                 last_dt = _normalize_utc(datetime.datetime.fromisoformat(last_check_str))
                 age = (now_dt - last_dt).total_seconds()
@@ -401,6 +425,16 @@ class Orchestrator:
                         "updates": cached_updates,
                         "deferred_updates": cached_deferred,
                         "source_status": {},
+                        "download_summary": self._last_download_summary
+                        or {
+                            "total_bytes": sum(
+                                int(u.download_size_bytes or 0) for u in cached_updates
+                            ),
+                            "formatted_size": "",
+                            "is_large_download": False,
+                            "warning": None,
+                            "breakdown": {},
+                        },
                         "is_cached": True,
                         "cache_age_seconds": age,
                     }
@@ -441,7 +475,7 @@ class Orchestrator:
                 if apps_for_src:
                     if src_name == "flatpak":
                         cached_by_source[src_name] = apps_for_src
-                    elif src_name in ("apt", "snap"):
+                    elif src_name in ("apt", "snap", "dnf", "pacman"):
                         cached_by_source[src_name] = {a.package_id: a for a in apps_for_src}
             except Exception as e:
                 logger.debug("Could not load cached apps for '%s': %s", src_name, e)
@@ -454,6 +488,7 @@ class Orchestrator:
                     refresh=refresh,
                     timeout=timeout,
                     cached_by_source=cached_by_source,
+                    allow_root_refresh=allow_root_refresh,
                 )
             )
             if adapters_to_run
@@ -511,6 +546,7 @@ class Orchestrator:
         if source is None and all_succeeded:
             self.repo.save_updates(all_updates, clear_previous=True)
             self.repo.set_setting("last_check_at", now_dt.isoformat())
+            self.repo.set_setting("last_check_adapters", current_adapters_key)
         else:
             for name, st in source_status.items():
                 if st["status"] == "success":
@@ -1534,13 +1570,18 @@ class Orchestrator:
                     ]
                     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     phase_exits: Dict[str, int] = {}
+                    active_phase: List[Optional[str]] = [None]
 
                     def _on_batch_line(line: str) -> None:
                         marker = parse_phase_marker(line)
-                        if marker is not None and marker[0] == "phase_done" and marker[2] is not None:
-                            phase_src = marker[1]
-                            if phase_exits.get(phase_src, 0) == 0:
-                                phase_exits[phase_src] = marker[2]
+                        if marker is not None:
+                            kind, phase_src, rc_val = marker
+                            if kind == "phase" and active_phase[0] is None:
+                                active_phase[0] = phase_src
+                            elif kind == "phase_done" and rc_val is not None and active_phase[0] == phase_src:
+                                if phase_exits.get(phase_src, 0) == 0:
+                                    phase_exits[phase_src] = rc_val
+                                active_phase[0] = None
                         if on_line is not None:
                             on_line(line)
 
@@ -1801,8 +1842,12 @@ class Orchestrator:
             else:
                 src, pkg = "apt", identifier
             resolved_scope = ScopeType(normalized_scope) if normalized_scope else ScopeType.SYSTEM
+            try:
+                resolved_source_type = SourceType(src)
+            except ValueError as exc:
+                raise ValueError(f"Unknown package source '{src}' in identifier '{identifier}'.") from exc
             app = ApplicationRecord(
-                source=SourceType(src),
+                source=resolved_source_type,
                 source_scope=resolved_scope,
                 package_id=pkg,
                 display_name=pkg,

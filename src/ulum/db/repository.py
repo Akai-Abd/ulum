@@ -18,6 +18,7 @@ class Repository:
         "operation_history",
         "kernel_cleans",
         "self_updates",
+        "download_estimates",
     )
 
     def __init__(self, conn: sqlite3.Connection):
@@ -54,6 +55,8 @@ class Repository:
                             display_name = excluded.display_name,
                             installed_version = excluded.installed_version,
                             install_location = excluded.install_location,
+                            update_supported = excluded.update_supported,
+                            remove_supported = excluded.remove_supported,
                             last_scanned_at = excluded.last_scanned_at
                         """,
                         rows,

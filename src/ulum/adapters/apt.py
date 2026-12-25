@@ -46,7 +46,7 @@ def parse_apt_upgradable_line(line: str) -> Optional[dict]:
 
         origins = origin.split(",")
         is_security = any(
-            orig.strip().endswith("-security") or "security" in orig.strip().lower()
+            orig.strip().lower().endswith("-security") or orig.strip().lower() == "security"
             for orig in origins
         )
         urgency = "Security" if is_security else "Unknown"
@@ -150,6 +150,7 @@ class AptAdapter(BaseAdapter):
     def __init__(self, use_python_apt: bool = False):
         self._last_download_size: Optional[int] = None
         self.use_python_apt = bool(use_python_apt)
+        self.last_notice: Optional[str] = None
 
     def _open_python_apt_cache(self):
         try:
@@ -338,36 +339,60 @@ class AptAdapter(BaseAdapter):
         return apps
 
     @staticmethod
-    def lookup_phasing_note(package_id: str) -> str:
-        """Query apt-cache policy for a package's phasing percentage, with safe fallback."""
+    def lookup_phasing_notes(package_ids: Sequence[str]) -> Dict[str, str]:
+        """Batch-query apt-cache policy for multiple packages' phasing percentages."""
         fallback = "Deferred due to Ubuntu phasing"
+        notes: Dict[str, str] = {pkg: fallback for pkg in package_ids}
+        unique = list(dict.fromkeys(p for p in package_ids if p))
+        if not unique:
+            return notes
         try:
             res = run_cmd(
-                ["apt-cache", "policy", package_id],
+                ["apt-cache", "policy", *unique],
                 env={"LC_ALL": "C.UTF-8"},
-                timeout=5,
+                timeout=15,
             )
             if getattr(res, "returncode", 1) == 0 and getattr(res, "stdout", None):
-                match = re.search(r"phased\s+(\d+%)", res.stdout, re.IGNORECASE)
-                if match:
-                    return f"phased {match.group(1)}"
+                current_pkg: Optional[str] = None
+                for raw_line in res.stdout.splitlines():
+                    if raw_line and not raw_line[0].isspace() and raw_line.rstrip().endswith(":"):
+                        current_pkg = raw_line.strip().rstrip(":")
+                        continue
+                    if current_pkg:
+                        match = re.search(r"phased\s+(\d+%)", raw_line, re.IGNORECASE)
+                        if match:
+                            notes[current_pkg] = f"phased {match.group(1)}"
         except Exception:
             pass
-        return fallback
+        return notes
+
+    @staticmethod
+    def lookup_phasing_note(package_id: str) -> str:
+        """Query apt-cache policy for a package's phasing percentage, with safe fallback."""
+        return AptAdapter.lookup_phasing_notes([package_id]).get(
+            package_id, "Deferred due to Ubuntu phasing"
+        )
 
     def check_updates(
         self,
         refresh: bool = False,
         installed_apps: Optional[Dict[str, ApplicationRecord]] = None,
+        allow_root_refresh: bool = True,
     ) -> List[UpdateRecord]:
+        self.last_notice = None
         if not self.is_available():
             return []
         c_env = {"LC_ALL": "C.UTF-8"}
         if refresh:
-            ref_res = run_cmd(["apt-get", "update"], require_root=True, env=c_env)
-            if ref_res.returncode != 0:
-                from ulum.utils.logging import logger
-                logger.warning("apt-get update returned exit %d: %s", ref_res.returncode, (ref_res.stderr or "").strip())
+            if not allow_root_refresh:
+                self.last_notice = "Skipped apt-get update in unattended mode (no non-interactive root)."
+            else:
+                ref_res = run_cmd(["apt-get", "update"], require_root=True, env=c_env)
+                if ref_res.returncode != 0:
+                    from ulum.utils.logging import logger
+                    detail = (ref_res.stderr or "").strip() or f"exit {ref_res.returncode}"
+                    self.last_notice = f"apt-get update returned exit {ref_res.returncode}: {detail}"
+                    logger.warning("apt-get update returned exit %d: %s", ref_res.returncode, detail)
 
         if self.use_python_apt:
             pyapt_updates = self._check_updates_python_apt(installed_apps=installed_apps)
@@ -441,12 +466,19 @@ class AptAdapter(BaseAdapter):
             )
             updates.append(UpdateRecord(application=app, available_version=new_ver, urgency=urgency))
 
+        phased_ids = [
+            item["package_id"]
+            for item in deferred_raw
+            if item["package_id"] not in actionable_ids and item["status"] == "phased"
+        ]
+        phasing_notes = self.lookup_phasing_notes(phased_ids) if phased_ids else {}
+
         for item in deferred_raw:
             pkg_id = item["package_id"]
             if pkg_id in actionable_ids:
                 continue
             status = item["status"]
-            note = self.lookup_phasing_note(pkg_id) if status == "phased" else item["note"]
+            note = phasing_notes.get(pkg_id, item["note"]) if status == "phased" else item["note"]
             base_pkg = pkg_id.split(":", 1)[0]
             cur_ver = current_versions.get(pkg_id) or current_versions.get(base_pkg) or "unknown"
             avail_ver = candidate_versions.get(pkg_id) or candidate_versions.get(base_pkg) or ""

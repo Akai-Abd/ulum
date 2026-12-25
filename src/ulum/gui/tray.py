@@ -19,6 +19,7 @@ logger = logging.getLogger("ulum.tray")
 SNI_WATCHER_BUS = "org.kde.StatusNotifierWatcher"
 SNI_WATCHER_PATH = "/StatusNotifierWatcher"
 SNI_WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+TRAY_SINGLETON_BUS = "org.ulum.Tray"
 SNI_OBJECT_PATH = "/StatusNotifierItem"
 SNI_IFACE = "org.kde.StatusNotifierItem"
 
@@ -36,7 +37,7 @@ MENU_ID_QUIT = 7
 
 # Fixed argv lists; never invoked with shell=True.
 MENU_COMMANDS: dict[int, tuple[str, ...]] = {
-    MENU_ID_CHECK_NOW: ("ulum", "check", "--refresh"),
+    MENU_ID_CHECK_NOW: ("ulum", "background-run"),
     MENU_ID_INSTALL_SECURITY: ("ulum-gui",),
     MENU_ID_OPEN_ULUM: ("ulum-gui",),
     MENU_ID_REBOOT_REQUIRED: ("ulum-gui",),
@@ -767,6 +768,8 @@ def run_tray() -> int:
     bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
 
     owner_id = 0
+    singleton_owner_id = 0
+    watcher_sub_id = 0
     sni_reg_id = 0
     menu_reg_id = 0
     timer_id = 0
@@ -779,12 +782,28 @@ def run_tray() -> int:
         if loop.is_running():
             loop.quit()
 
+    # Single-instance check so duplicate ulum-tray launches don't create duplicate icons.
+    try:
+        already_running_var = connection.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            glib.Variant("(s)", (TRAY_SINGLETON_BUS,)),
+            glib.VariantType.new("(b)"),
+            gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        if already_running_var is not None and bool(already_running_var.unpack()[0]):
+            logger.info("Another ulum-tray instance is already running; exiting cleanly.")
+            return 0
+    except (glib.Error, OSError):
+        pass
+
     tray = _StatusNotifierTray(gio, glib, connection, loop, on_quit=_request_exit)
 
-    def _on_name_acquired(_conn: Any, acquired_name: str) -> None:
-        nonlocal timer_id
-        if should_exit:
-            return
+    def _register_with_watcher(acquired_name: str) -> bool:
         try:
             connection.call_sync(
                 SNI_WATCHER_BUS,
@@ -797,12 +816,37 @@ def run_tray() -> int:
                 -1,
                 None,
             )
+            return True
         except (glib.Error, OSError) as exc:
             logger.info(
-                "Could not register with %s; exiting ulum-tray gracefully (%s).",
+                "Could not register with %s (%s).",
                 SNI_WATCHER_BUS,
                 exc,
             )
+            return False
+
+    def _on_watcher_owner_changed(
+        _conn: Any,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: Any,
+    ) -> None:
+        if should_exit or params is None:
+            return
+        try:
+            name, _old_owner, new_owner = params.unpack()
+        except Exception:
+            return
+        if name == SNI_WATCHER_BUS and new_owner:
+            _register_with_watcher(bus_name)
+
+    def _on_name_acquired(_conn: Any, acquired_name: str) -> None:
+        nonlocal timer_id
+        if should_exit:
+            return
+        if not _register_with_watcher(acquired_name):
             _request_exit()
             return
         tray.refresh_async()
@@ -833,6 +877,22 @@ def run_tray() -> int:
             tray.get_menu_property,
             None,
         )
+        singleton_owner_id = gio.bus_own_name_on_connection(
+            connection,
+            TRAY_SINGLETON_BUS,
+            gio.BusNameOwnerFlags.NONE,
+            None,
+            None,
+        )
+        watcher_sub_id = connection.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            SNI_WATCHER_BUS,
+            gio.DBusSignalFlags.NONE,
+            _on_watcher_owner_changed,
+        )
         owner_id = gio.bus_own_name_on_connection(
             connection,
             bus_name,
@@ -854,6 +914,10 @@ def run_tray() -> int:
         tray.close()
         if timer_id:
             glib.source_remove(timer_id)
+        if watcher_sub_id:
+            connection.signal_unsubscribe(watcher_sub_id)
+        if singleton_owner_id:
+            gio.bus_unown_name(singleton_owner_id)
         if owner_id:
             gio.bus_unown_name(owner_id)
         if sni_reg_id:

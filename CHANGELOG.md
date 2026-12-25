@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### 🔒 Security
+
+- **Release Signing Enforcement & Root-Side Helper Verification (`.github/workflows/release.yml`, `scripts/build_deb.sh`, `src/ulum/utils/helper.py`, `src/ulum/utils/self_update.py`)**: Required `RELEASE_SIGNING_KEY` and `ULUM_REQUIRE_RELEASE_PUBKEY=1` (plus `fail_on_unmatched_files: true`) on stable tag releases; warned when `assets/release.pub` is missing during local builds; verified detached Ed25519 `.sig` files inside `ulum-helper deb-install` (gating `--allow-downgrades` to the user rollback dir unless signed) whenever `/usr/share/ulum/release.pub` is bundled; capped GitHub release API JSON responses at 4 MB.
+- **`repo-copy` APT Source Hardening (`src/ulum/utils/helper.py`)**: Removed `file:`, `copy:`, and `ftp:` URI schemes from `repo-copy` (retaining `mirror+file:` for Ubuntu mirrors) and rejected insecure `trusted`, `allow-insecure`, `allow-weak`, and `allow-downgrade-to-insecure` values (`yes`/`true`) in both DEB822 `.sources` and legacy `.list` entries.
+- **`sudo -n` Helper Routing (`src/ulum/utils/process.py`)**: Routed mapped privileged commands through `/usr/bin/ulum-helper` under `sudo` as well as `pkexec`, preserving lock-liveness checks (`fuser`), atomic `repo-copy`, and `.deb` staging guards.
+- **Webhook SSRF & Alert Deduplication (`src/ulum/core/automation.py`)**: Blocked link-local (`169.254.0.0/16`, `fe80::/10`) and unspecified IPs plus DNS resolution to blocked addresses on webhooks and redirects (unless `ULUM_ALLOW_LOOPBACK_WEBHOOK=1`); added SQLite `last_background_alert_fp` deduplication to prevent repeat hourly alert spam.
+- **Batch Phase-Marker State Machine (`src/ulum/core/orchestrator.py`)**: Validated `[ULUM_PHASE_DONE:<src>:<rc>]` against the currently active phase so package output cannot spoof completion for another source.
+
+### 🔧 Fixed
+
+- **Unattended Background Refresh (`src/ulum/core/automation.py`, `src/ulum/core/orchestrator.py`, `src/ulum/adapters/apt.py`, `src/ulum/adapters/fwupd.py`)**: Added `allow_root_refresh` gating so `ulum background-run` skips `apt-get update` and `fwupdmgr refresh --force` when non-interactive root is unavailable (avoiding Polkit prompts and timer failures), and surfaced refresh failures via `last_notice`.
+- **Cross-Process Locking & History Pruning (`src/ulum/core/automation.py`, `src/ulum/cli/app.py`, `src/ulum/core/orchestrator.py`, `src/ulum/db/repository.py`)**: Wired `OperationLock` into `run_background_cycle()` and `ulum update`, wired `Repository.prune_history(max_rows=1000)` into `run_background_cycle()` and `scan_all()`, and included `download_estimates` in `_HISTORY_TABLES`.
+- **AppImage Unverified Checksum Visibility (`src/ulum/adapters/appimage_update.py`)**: Added `checksum_verified` to `ResolvedAppImageUpdate`, tagged missing-hash updates with `[unverified checksum]`, added `require_sha256` option to `atomic_replace_appimage()`, and emitted an explicit warning on unverified swaps.
+- **Streaming Process Cleanup & Buffer Cap (`src/ulum/utils/process.py`)**: Spawned streaming subprocesses in a new POSIX session (`start_new_session=True`), terminated process groups on cancel/timeout, replaced blocking `readline()`/`readlines()` with non-blocking chunk reads handling `\r` progress lines, and capped retained stdout at 4 MB.
+- **GUI Cadence Sync & Leftover Self-Protection (`src/ulum/gui/views/settings.py`, `src/ulum/gui/window.py`, `src/ulum/removal/leftovers.py`)**: Re-rendered and reloaded `ulum-check.timer` when changing cadence while active, updated the schedule toast to match the active cadence, and protected `ulum` directories in `GENERIC_SYSTEM_DIRS` and `_LOCAL_SHARE_PROTECTED_DIRS`.
+- **Pre-Release Version Ordering (`src/ulum/utils/self_update.py`, `src/ulum/adapters/appimage_update.py`)**: Added `compare_versions()` handling `dev < alpha < beta < rc < final` while preserving `parse_version_tuple()`.
+- **Multi-Distro Defaults, Manifest Coverage & Cache Invalidation (`src/ulum/core/config.py`, `src/ulum/core/system.py`, `src/ulum/core/manifest.py`, `src/ulum/core/orchestrator.py`, `src/ulum/cli/app.py`)**: Stopped enabling `apt` by default on Fedora/Arch; expanded `SUPPORTED_DISTROS`/`DISTRO_TIERS` (Debian 12/13, Ubuntu 24.10–26.04, Fedora 43/44, and Debian derivatives); added `dnf`, `pacman`, and `devtools` to manifest export/diff; added RPM/Pacman DB mtime, `last_check_adapters`, and `download_summary` consistency to the update cache; added 10 MB manifest load cap, auto-scan on empty inventory for `export`/`import`, cross-distro warning on `import`, and atomic unit writes in `schedule_cmd`.
+- **Adapter & Repository Bugs (`src/ulum/adapters/apt.py`, `src/ulum/adapters/pacman.py`, `src/ulum/adapters/devtools.py`, `src/ulum/db/repository.py`, `src/ulum/core/orchestrator.py`)**: Tightened APT `-security` origin matching, batched `apt-cache policy` phasing lookups, surfaced Pacman partial-upgrade exclusion notices, skipped `pipx`/`uv` (`supports_outdated_check = False`) during blind bulk updates, updated `update_supported`/`remove_supported` on SQLite upsert conflict, prevented ambiguous dual-scope Flatpak `delete_update` wipes, and handled invalid source prefixes cleanly in `plan_removal()`.
+- **Config Validation, Redaction, XDG & Tray Lifecycle (`src/ulum/core/config.py`, `src/ulum/core/manifest.py`, `src/ulum/removal/safety.py`, `src/ulum/gui/tray.py`, `.github/workflows/ci.yml`)**: Type-validated `config.toml` list fields and warned on world-readable `webhook_url` configs; avoided corrupting words on short usernames/hostnames and redacted inline URL credentials in `redact_manifest()`; honored `XDG_*_HOME` in `SafetyValidator`; added `org.ulum.Tray` single-instance guard, `NameOwnerChanged` watcher re-registration, and routed tray **Check Now** to `ulum background-run`; added Polkit XML validation and `compileall` checks in CI.
+
+---
+
 ## [1.1.0] - 2026-12-25
 
 ### ✨ Added

@@ -27,7 +27,7 @@ from ulum.utils.self_update import (
     ALLOWED_DOWNLOAD_HOSTS,
     _is_allowed_https_url,
     _open_pinned_url,
-    parse_version_tuple,
+    compare_versions,
 )
 
 MAX_APPIMAGE_BYTES = 250 * 1024 * 1024  # 250 MB
@@ -240,6 +240,7 @@ class ResolvedAppImageUpdate:
     download_url: str
     asset_name: str
     sha256: Optional[str] = None
+    checksum_verified: bool = False
 
 
 def _is_valid_asset_pattern(pattern: str) -> bool:
@@ -432,7 +433,7 @@ def resolve_appimage_update(
     if not latest_version:
         return None
 
-    if parse_version_tuple(latest_version) <= parse_version_tuple(app.installed_version):
+    if compare_versions(latest_version, app.installed_version) <= 0:
         return None
 
     non_zsync_assets = [
@@ -449,10 +450,13 @@ def resolve_appimage_update(
     size_val = asset.get("size")
     download_size = size_val if isinstance(size_val, int) and size_val >= 0 else None
 
+    details_text = f"GitHub release {parsed['owner']}/{parsed['repo']} ({asset_name})"
+    if not sha256:
+        details_text += " [unverified checksum]"
     record = UpdateRecord(
         application=app,
         available_version=latest_version,
-        details=f"GitHub release {parsed['owner']}/{parsed['repo']} ({asset_name})",
+        details=details_text,
         urgency="Unknown",
         download_size_bytes=download_size,
     )
@@ -461,6 +465,7 @@ def resolve_appimage_update(
         download_url=download_url,
         asset_name=asset_name,
         sha256=sha256,
+        checksum_verified=bool(sha256),
     )
 
 
@@ -603,6 +608,7 @@ def atomic_replace_appimage(
     download_url: str,
     expected_sha256: Optional[str] = None,
     new_filename: Optional[str] = None,
+    require_sha256: bool = False,
 ) -> ExecutionResult:
     """Download, verify, and atomically swap an AppImage with 1-generation ``.bak`` rollback."""
     if not _is_allowed_https_url(download_url, ALLOWED_DOWNLOAD_HOSTS):
@@ -623,6 +629,13 @@ def atomic_replace_appimage(
                 stderr="Invalid expected SHA256 digest format.",
                 error_summary="Invalid SHA256 digest",
             )
+    if require_sha256 and not expected_sha:
+        return ExecutionResult(
+            success=False,
+            exit_code=1,
+            stderr="SHA256 checksum is required for AppImage replacement; refusing unverified binary.",
+            error_summary="Unverified AppImage: SHA256 missing",
+        )
 
     target = Path(target_path)
     if target.is_symlink() or not target.is_file():
@@ -718,6 +731,7 @@ def atomic_replace_appimage(
             )
 
         actual_sha = hasher.hexdigest().lower()
+        unverified_warning = ""
         if expected_sha and actual_sha != expected_sha:
             return ExecutionResult(
                 success=False,
@@ -725,6 +739,9 @@ def atomic_replace_appimage(
                 stderr=f"SHA256 checksum mismatch! Expected: {expected_sha}, Got: {actual_sha}.",
                 error_summary="Checksum mismatch: AppImage refused",
             )
+        if not expected_sha:
+            unverified_warning = "Warning: AppImage updated without a published SHA256 checksum."
+            logger.warning("%s (%s)", unverified_warning, target)
 
         orig_mode = stat.S_IMODE(target.stat().st_mode)
         new_mode = orig_mode | stat.S_IXUSR
@@ -759,6 +776,7 @@ def atomic_replace_appimage(
             success=True,
             exit_code=0,
             stdout=f"Updated AppImage to {dest_path} (backup: {backup_path.name}).",
+            stderr=unverified_warning,
         )
     except (urllib.error.URLError, OSError, ValueError) as exc:
         logger.error("AppImage atomic replacement failed for %s: %s", target, exc)

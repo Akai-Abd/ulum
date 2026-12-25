@@ -123,6 +123,26 @@ def _build_automation_group(win: "MainWindow") -> Adw.PreferencesGroup:
             win._suppress_automation_saves = True
             combo_row.set_selected(prev_idx)
             win._suppress_automation_saves = False
+        elif hasattr(win, "switch_schedule") and win.switch_schedule.get_active():
+            # Re-render and reload ulum-check.timer so active cadence changes take effect immediately.
+            import shutil
+            import subprocess
+            ulum_bin = shutil.which("ulum") or f"{Path.home()}/.local/bin/ulum"
+
+            def _sync_timer():
+                return subprocess.run(
+                    [ulum_bin, "schedule", "--install"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            def _sync_done(res, error):
+                if error or (res and res.returncode != 0):
+                    detail = str(error) if error else ((res.stderr or res.stdout or "Failed reloading timer").strip())
+                    show_error_dialog(win, "Background Timer Sync Error", detail)
+
+            win.run_in_background(_sync_timer, _sync_done)
 
     win.automation_cadence_row.connect("notify::selected", _on_cadence_changed)
     group.add(win.automation_cadence_row)

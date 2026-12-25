@@ -215,16 +215,16 @@ def test_orchestrator_registers_dnf_and_pacman_and_config_defaults(temp_db, tmp_
 
     with patch("ulum.core.backend.detect_backend", return_value=FedoraDnfBackend()):
         fedora_cfg = UlumConfig()
-        assert fedora_cfg.enabled_adapters == [*base_defaults, "dnf"]
+        assert fedora_cfg.enabled_adapters == ["dnf", "flatpak", "snap", "appimage", "fwupd"]
         cfg_file = tmp_path / "fedora.toml"
         cfg_file.write_text('require_confirmation = false\n', encoding="utf-8")
-        assert load_config(cfg_file).enabled_adapters == [*base_defaults, "dnf"]
+        assert load_config(cfg_file).enabled_adapters == ["dnf", "flatpak", "snap", "appimage", "fwupd"]
         cfg_file.write_text('enabled_adapters = ["flatpak"]\n', encoding="utf-8")
         assert load_config(cfg_file).enabled_adapters == ["flatpak"]
 
     with patch("ulum.core.backend.detect_backend", return_value=ArchPacmanBackend()):
         arch_cfg = UlumConfig()
-        assert arch_cfg.enabled_adapters == [*base_defaults, "pacman"]
+        assert arch_cfg.enabled_adapters == ["pacman", "flatpak", "snap", "appimage", "fwupd"]
 
     orc_ubuntu = Orchestrator(repo, ubuntu_cfg)
     assert isinstance(orc_ubuntu.adapters["dnf"], DnfAdapter)
