@@ -1,9 +1,11 @@
 import asyncio
 import datetime
+import errno
 import inspect
 import json
 import os
 import shlex
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,6 +35,51 @@ from ulum.utils.logging import logger
 
 _DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
 _APT_CACHE_DIR = Path("/var/cache/apt/archives")
+_BACKOFF_SETTING_KEY = "source_backoff_state"
+_BACKOFF_BASE_SECONDS = 60.0
+_BACKOFF_MAX_SECONDS = 3600.0
+_OFFLINE_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "network",
+    "offline",
+    "unreachable",
+    "temporary failure resolving",
+    "could not resolve",
+    "name or service not known",
+    "connection refused",
+    "connection reset",
+    "failed to fetch",
+    "no route to host",
+    "dial tcp",
+    "cannot resolve",
+    "unable to connect",
+    "unable to load summary from remote",
+    "cannot communicate with server",
+)
+_NETWORK_ERRNOS = frozenset(
+    err
+    for err in (
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ETIMEDOUT", None),
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ENETDOWN", None),
+        getattr(errno, "EAI_AGAIN", None),
+    )
+    if err is not None
+)
+
+
+def _is_offline_or_timeout_error(exc: BaseException) -> bool:
+    """Return True when an adapter exception represents a transient offline/timeout failure."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, subprocess.TimeoutExpired, ConnectionError)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _NETWORK_ERRNOS:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _OFFLINE_ERROR_MARKERS)
 
 
 def _normalize_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -147,6 +194,72 @@ class Orchestrator:
             self.repo.set_setting("last_scan_at", now_iso)
         return counts
 
+    def _load_backoff_state(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            raw = self.repo.get_setting(_BACKOFF_SETTING_KEY)
+            if not raw:
+                return {}
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return {}
+            return {
+                str(k): v
+                for k, v in parsed.items()
+                if isinstance(v, dict)
+            }
+        except Exception as e:
+            logger.debug("Failed loading source backoff state: %s", e)
+            return {}
+
+    def _save_backoff_state(self, state: Dict[str, Dict[str, Any]]) -> None:
+        try:
+            self.repo.set_setting(_BACKOFF_SETTING_KEY, json.dumps(state))
+        except Exception as e:
+            logger.debug("Failed saving source backoff state: %s", e)
+
+    @staticmethod
+    def _active_backoff_entry(
+        state: Dict[str, Dict[str, Any]],
+        source: str,
+        now: datetime.datetime,
+    ) -> Optional[Tuple[Dict[str, Any], int]]:
+        entry = state.get(source)
+        if not isinstance(entry, dict):
+            return None
+        next_retry_raw = entry.get("next_retry_at")
+        if not next_retry_raw:
+            return None
+        try:
+            next_retry_dt = _normalize_utc(datetime.datetime.fromisoformat(str(next_retry_raw)))
+        except Exception:
+            return None
+        if now < next_retry_dt:
+            remaining = max(1, int((next_retry_dt - now).total_seconds()))
+            return entry, remaining
+        return None
+
+    @staticmethod
+    def _record_source_offline_failure(
+        state: Dict[str, Dict[str, Any]],
+        source: str,
+        error: str,
+        now: datetime.datetime,
+    ) -> Dict[str, Any]:
+        prev = state.get(source)
+        prev_failures = int(prev.get("failures", 0)) if isinstance(prev, dict) else 0
+        failures = max(0, prev_failures) + 1
+        cooldown = min(_BACKOFF_BASE_SECONDS * (2 ** min(failures - 1, 10)), _BACKOFF_MAX_SECONDS)
+        next_retry_dt = now + datetime.timedelta(seconds=cooldown)
+        entry = {
+            "failures": failures,
+            "backoff_seconds": cooldown,
+            "last_failure_at": now.isoformat(),
+            "next_retry_at": next_retry_dt.isoformat(),
+            "last_error": error,
+        }
+        state[source] = entry
+        return entry
+
     async def _check_source_async(
         self,
         name: str,
@@ -154,7 +267,7 @@ class Orchestrator:
         refresh: bool,
         timeout: float,
         cached_apps: Optional[Any] = None,
-    ) -> Tuple[str, List[UpdateRecord], float, Optional[str]]:
+    ) -> Tuple[str, List[UpdateRecord], float, Optional[str], bool]:
         start_time = time.perf_counter()
         try:
             kwargs: Dict[str, Any] = {"refresh": refresh}
@@ -169,15 +282,15 @@ class Orchestrator:
                 u for u in upds
                 if u.application.qualified_id not in self.config.excluded_packages
             ]
-            return (name, filtered, elapsed, None)
+            return (name, filtered, elapsed, None, False)
         except asyncio.TimeoutError:
             elapsed = time.perf_counter() - start_time
             logger.error("Adapter '%s' timed out checking updates after %.1fs", name, timeout)
-            return (name, [], elapsed, f"Timed out after {int(timeout)}s")
+            return (name, [], elapsed, f"Timed out after {int(timeout)}s", True)
         except Exception as e:
             elapsed = time.perf_counter() - start_time
             logger.error("Failed checking updates for '%s': %s", name, e)
-            return (name, [], elapsed, str(e))
+            return (name, [], elapsed, str(e), _is_offline_or_timeout_error(e))
 
     async def _check_all_parallel(
         self,
@@ -203,6 +316,7 @@ class Orchestrator:
         refresh: bool = False,
         source: Optional[str] = None,
         timeout: float = 30.0,
+        now: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         active_adapters = self.get_available_adapters()
         if source:
@@ -213,13 +327,13 @@ class Orchestrator:
 
         # 1-hour cache check when not refreshing and inspecting all sources
         CACHE_TTL_SECONDS = 3600
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now_dt = _normalize_utc(now) if now is not None else datetime.datetime.now(datetime.timezone.utc)
         last_check_str = self.repo.get_setting("last_check_at")
 
         if not refresh and not source and last_check_str:
             try:
                 last_dt = _normalize_utc(datetime.datetime.fromisoformat(last_check_str))
-                age = (now - last_dt).total_seconds()
+                age = (now_dt - last_dt).total_seconds()
                 if age < CACHE_TTL_SECONDS and not _is_dpkg_status_newer(last_dt):
                     cached_data = self.repo.get_updates(include_deferred=True)
                     cached_updates: List[UpdateRecord] = []
@@ -261,9 +375,35 @@ class Orchestrator:
             except Exception as e:
                 logger.debug("Failed reading cached updates: %s", e)
 
+        backoff_state = self._load_backoff_state()
+        adapters_to_run: Dict[str, BaseAdapter] = {}
+        source_status: Dict[str, dict] = {}
+        for name, adapter in active_adapters.items():
+            active_backoff = self._active_backoff_entry(backoff_state, name, now_dt)
+            if active_backoff is not None:
+                entry, remaining_s = active_backoff
+                failures = int(entry.get("failures", 1))
+                logger.info(
+                    "Skipping '%s' update check during offline backoff (%ds remaining, %d failure(s)).",
+                    name,
+                    remaining_s,
+                    failures,
+                )
+                source_status[name] = {
+                    "status": "skipped",
+                    "elapsed": 0.0,
+                    "count": 0,
+                    "error": f"In offline backoff ({remaining_s}s remaining; {failures} consecutive failure(s))",
+                    "backoff_remaining_seconds": remaining_s,
+                    "consecutive_failures": failures,
+                    "next_retry_at": entry.get("next_retry_at"),
+                }
+            else:
+                adapters_to_run[name] = adapter
+
         # Pre-load cached DB applications per source to avoid redundant full inventory scans
         cached_by_source: Dict[str, Any] = {}
-        for src_name in active_adapters:
+        for src_name in adapters_to_run:
             try:
                 apps_for_src = self.repo.get_applications(source=src_name)
                 if apps_for_src:
@@ -274,22 +414,29 @@ class Orchestrator:
             except Exception as e:
                 logger.debug("Could not load cached apps for '%s': %s", src_name, e)
 
-        # Run concurrent parallel checks across all active adapters
-        results = _run_async(
-            self._check_all_parallel(
-                active_adapters,
-                refresh=refresh,
-                timeout=timeout,
-                cached_by_source=cached_by_source,
+        # Run concurrent parallel checks across non-backed-off active adapters
+        results = (
+            _run_async(
+                self._check_all_parallel(
+                    adapters_to_run,
+                    refresh=refresh,
+                    timeout=timeout,
+                    cached_by_source=cached_by_source,
+                )
             )
+            if adapters_to_run
+            else []
         )
 
         all_updates: List[UpdateRecord] = []
         actionable_updates: List[UpdateRecord] = []
         deferred_updates: List[UpdateRecord] = []
-        source_status: Dict[str, dict] = {}
-        for name, upds, elapsed, err in results:
+        backoff_changed = False
+        for name, upds, elapsed, err, is_offline in results:
             if err is None:
+                if name in backoff_state:
+                    backoff_state.pop(name, None)
+                    backoff_changed = True
                 all_updates.extend(upds)
                 src_actionable = [
                     u for u in upds
@@ -308,24 +455,33 @@ class Orchestrator:
                     "error": None,
                 }
             else:
-                source_status[name] = {
+                st_entry: Dict[str, Any] = {
                     "status": "failed",
                     "elapsed": elapsed,
                     "count": 0,
                     "error": err,
                 }
+                if is_offline:
+                    bf_entry = self._record_source_offline_failure(backoff_state, name, err, now_dt)
+                    backoff_changed = True
+                    st_entry["consecutive_failures"] = bf_entry["failures"]
+                    st_entry["next_retry_at"] = bf_entry["next_retry_at"]
+                source_status[name] = st_entry
+
+        if backoff_changed:
+            self._save_backoff_state(backoff_state)
 
         all_succeeded = bool(source_status) and all(st["status"] == "success" for st in source_status.values())
         if source is None and all_succeeded:
             self.repo.save_updates(all_updates, clear_previous=True)
-            self.repo.set_setting("last_check_at", now.isoformat())
+            self.repo.set_setting("last_check_at", now_dt.isoformat())
         else:
             for name, st in source_status.items():
                 if st["status"] == "success":
                     self.repo.delete_updates_by_source(name)
             self.repo.save_updates(all_updates, clear_previous=False)
 
-        dl_summary = self._compute_download_summary(active_adapters, use_cached=True)
+        dl_summary = self._compute_download_summary(adapters_to_run, use_cached=True)
         if source is None and all_succeeded:
             self._last_download_summary = dl_summary
 
@@ -339,9 +495,13 @@ class Orchestrator:
         }
 
     def check_updates(
-        self, refresh: bool = False, source: Optional[str] = None, timeout: float = 30.0
+        self,
+        refresh: bool = False,
+        source: Optional[str] = None,
+        timeout: float = 30.0,
+        now: Optional[datetime.datetime] = None,
     ) -> List[UpdateRecord]:
-        return self.check_updates_detailed(refresh=refresh, source=source, timeout=timeout)["updates"]
+        return self.check_updates_detailed(refresh=refresh, source=source, timeout=timeout, now=now)["updates"]
 
     def _compute_download_summary(
         self, adapters: Dict[str, BaseAdapter], use_cached: bool = False

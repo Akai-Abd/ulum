@@ -265,8 +265,10 @@ def check_cmd(
         for src, st in source_status.items():
             if st["status"] == "success":
                 console.print(f"  • [cyan]{src.upper()}:[/cyan] {st['count']} updates found [dim]({st['elapsed']:.2f}s)[/dim]")
+            elif st["status"] == "skipped":
+                console.print(f"  • [yellow]{src.upper()}:[/yellow] Skipped: {rich_escape(str(st.get('error') or 'in offline backoff'))}")
             else:
-                console.print(f"  • [red]{src.upper()}:[/red] Failed: {st['error']} [dim]({st['elapsed']:.2f}s)[/dim]")
+                console.print(f"  • [red]{src.upper()}:[/red] Failed: {rich_escape(str(st.get('error') or 'error'))} [dim]({st['elapsed']:.2f}s)[/dim]")
         console.print("")
 
     print_updates_table(updates)
@@ -963,6 +965,264 @@ def removal_history_cmd(limit: int = typer.Option(20, "--limit", "-l", help="Num
     orc = get_orchestrator()
     hist = orc.repo.get_removal_history(limit=limit)
     print_history_table(hist, kind="removal")
+
+def _build_repair_plan(repo: Repository, limit: int = 10) -> dict:
+    """Inspect recent operation_history and system snapshot tools to build a read-only recovery plan."""
+    history = repo.get_operation_history(limit=limit)
+    snapshot_tool = KernelCleaner.detect_snapshot_tool()
+
+    recorded_snapshots: list[str] = []
+    recent_snaps: list[str] = []
+    for row in history:
+        snap_id = str(row.get("snapshot_id") or "").strip()
+        if snap_id and snap_id not in recorded_snapshots:
+            recorded_snapshots.append(snap_id)
+        if row.get("source") == "snap":
+            target = str(row.get("target_id") or "")
+            pkg = target.split(":", 1)[1] if ":" in target else target
+            if pkg and pkg != "<bulk>" and pkg not in recent_snaps:
+                recent_snaps.append(pkg)
+
+    recovery_commands: list[dict] = [
+        {
+            "label": "Configure interrupted dpkg packages",
+            "command": "sudo dpkg --configure -a",
+            "action": "dpkg-configure",
+        },
+        {
+            "label": "Repair broken APT dependencies",
+            "command": "sudo apt-get install -f -y",
+            "action": "apt-fix-broken",
+        },
+    ]
+
+    if recent_snaps:
+        for pkg in recent_snaps[:5]:
+            recovery_commands.append(
+                {
+                    "label": f"Revert Snap package ({pkg})",
+                    "command": f"sudo snap revert {shlex.quote(pkg)}",
+                    "action": "snap-revert",
+                    "target": pkg,
+                }
+            )
+    else:
+        recovery_commands.append(
+            {
+                "label": "Revert a Snap package",
+                "command": "sudo snap revert <package>",
+                "action": "snap-revert",
+            }
+        )
+
+    snapshot_guidance: Optional[str] = None
+    if snapshot_tool == "timeshift":
+        recovery_commands.append(
+            {
+                "label": "List Timeshift snapshots",
+                "command": "sudo timeshift --list",
+                "action": "snapshot-list",
+            }
+        )
+        if recorded_snapshots:
+            for snap_id in recorded_snapshots[:5]:
+                recovery_commands.append(
+                    {
+                        "label": f"Restore Timeshift snapshot ({snap_id})",
+                        "command": f"sudo timeshift --restore --snapshot {shlex.quote(snap_id)}",
+                        "action": "snapshot-restore",
+                        "snapshot_id": snap_id,
+                    }
+                )
+        else:
+            recovery_commands.append(
+                {
+                    "label": "Restore Timeshift snapshot",
+                    "command": "sudo timeshift --restore --snapshot <SNAPSHOT_NAME>",
+                    "action": "snapshot-restore",
+                }
+            )
+    elif snapshot_tool == "snapper":
+        recovery_commands.append(
+            {
+                "label": "List Snapper snapshots",
+                "command": "sudo snapper list",
+                "action": "snapshot-list",
+            }
+        )
+        if recorded_snapshots:
+            for snap_id in recorded_snapshots[:5]:
+                recovery_commands.append(
+                    {
+                        "label": f"Rollback Snapper snapshot ({snap_id})",
+                        "command": f"sudo snapper rollback {shlex.quote(snap_id)}",
+                        "action": "snapshot-restore",
+                        "snapshot_id": snap_id,
+                    }
+                )
+        else:
+            recovery_commands.append(
+                {
+                    "label": "Rollback Snapper snapshot",
+                    "command": "sudo snapper rollback <SNAPSHOT_NUMBER>",
+                    "action": "snapshot-restore",
+                }
+            )
+    elif snapshot_tool == "btrfs":
+        recovery_commands.append(
+            {
+                "label": "List Btrfs subvolume snapshots",
+                "command": "sudo btrfs subvolume list /",
+                "action": "snapshot-guidance",
+            }
+        )
+        snapshot_guidance = "Btrfs detected: restore a pre-update subvolume snapshot manually from a live session or TTY."
+    else:
+        snapshot_guidance = (
+            "No snapshot tool (Timeshift or Snapper) detected. "
+            "Use dpkg/apt-get/snap revert commands above for package-level recovery, "
+            "or install Timeshift/Snapper for full-system rollback snapshots."
+        )
+
+    return {
+        "operation_history": history,
+        "snapshot_tool": snapshot_tool,
+        "recorded_snapshots": recorded_snapshots,
+        "recent_snap_packages": recent_snaps,
+        "recovery_commands": recovery_commands,
+        "snapshot_guidance": snapshot_guidance,
+    }
+
+
+@app.command("repair")
+def repair_cmd(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show last operation history and recovery commands without making changes"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm running allow-listed dpkg/apt repair commands without prompting"),
+    json_output: bool = typer.Option(False, "--json", help="Output emergency recovery summary and commands as JSON"),
+    limit: int = typer.Option(10, "--limit", "-l", help="Number of recent operation_history entries to inspect"),
+):
+    """Emergency TTY recovery summarizing recent operations and offering safe repair steps."""
+    orc = get_orchestrator()
+    plan = _build_repair_plan(orc.repo, limit=max(1, limit))
+
+    if json_output and (dry_run or not yes):
+        payload = dict(plan)
+        payload["dry_run"] = dry_run
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
+    if not json_output:
+        console.print("[bold cyan]ULUM Emergency Recovery & Repair[/bold cyan]\n")
+        history = plan["operation_history"]
+        console.print("[bold]Recent Operation History:[/bold]")
+        if not history:
+            console.print("  [dim]No previous operations recorded in history.[/dim]")
+        else:
+            for row in history:
+                ts = str(row.get("started_at") or "unknown")
+                op_type = str(row.get("operation_type") or "op")
+                target = str(row.get("target_id") or row.get("source") or "system")
+                status = str(row.get("status") or "unknown")
+                status_style = "green" if status == "success" else "red"
+                line = f"  • [{status_style}]{status.upper()}[/{status_style}] {rich_escape(op_type)} {rich_escape(target)} [dim]({rich_escape(ts)})[/dim]"
+                if row.get("snapshot_id"):
+                    line += f" [cyan][snapshot: {rich_escape(str(row['snapshot_id']))}][/cyan]"
+                if row.get("error_summary"):
+                    line += f" — [red]{rich_escape(str(row['error_summary']))}[/red]"
+                console.print(line)
+
+        console.print("\n[bold]Recovery Commands:[/bold]")
+        for item in plan["recovery_commands"]:
+            console.print(f"  • {rich_escape(item['label'])}: [cyan]{rich_escape(item['command'])}[/cyan]")
+        if plan["snapshot_guidance"]:
+            console.print(f"\n[yellow]{rich_escape(plan['snapshot_guidance'])}[/yellow]")
+
+    if dry_run:
+        console.print("\n[bold yellow]Dry-run mode: No privileged repair commands were executed.[/bold yellow]")
+        return
+
+    from ulum.utils.process import command_exists, run_cmd
+
+    executed_actions: list[dict] = []
+    any_failed = False
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    def _run_allowlisted_repair(label: str, cmd: list[str]) -> None:
+        nonlocal any_failed
+        if not command_exists(cmd[0]):
+            msg = f"Command '{cmd[0]}' not found on system."
+            executed_actions.append({"label": label, "command": " ".join(cmd), "success": False, "exit_code": 127, "error": msg})
+            any_failed = True
+            if not json_output:
+                console.print(f"[red]✗ {rich_escape(msg)}[/red]")
+            return
+        res = run_cmd(cmd, require_root=True, timeout=600)
+        ok = (res.returncode == 0)
+        err_msg = (res.stderr or res.stdout or "").strip() if not ok else None
+        if not ok:
+            any_failed = True
+        executed_actions.append(
+            {
+                "label": label,
+                "command": " ".join(cmd),
+                "success": ok,
+                "exit_code": res.returncode,
+                "error": err_msg,
+            }
+        )
+        if not json_output:
+            if ok:
+                console.print(f"[bold green]✓ Completed:[/bold green] {rich_escape(' '.join(cmd))}")
+            else:
+                console.print(f"[bold red]✗ Failed ({res.returncode}):[/bold red] {rich_escape(err_msg or 'unknown error')}")
+
+    def _confirm_step(prompt_text: str) -> bool:
+        try:
+            return bool(Confirm.ask(prompt_text, default=False))
+        except (EOFError, KeyboardInterrupt, typer.Abort):
+            return False
+
+    if yes or _confirm_step("Run 'dpkg --configure -a' to finish interrupted package configuration?"):
+        _run_allowlisted_repair("dpkg-configure", ["dpkg", "--configure", "-a"])
+
+    if yes or _confirm_step("Run 'apt-get install -f -y' to repair broken dependencies?"):
+        _run_allowlisted_repair("apt-fix-broken", ["apt-get", "install", "-f", "-y"])
+
+    if not yes and plan["recent_snap_packages"] and command_exists("snap"):
+        for pkg in plan["recent_snap_packages"][:3]:
+            if _confirm_step(f"Revert Snap package '{pkg}' via 'snap revert {pkg}'?"):
+                _run_allowlisted_repair(f"snap-revert:{pkg}", ["snap", "revert", pkg])
+
+    if executed_actions:
+        finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        summary = ", ".join(a["label"] for a in executed_actions)
+        errors = [a["error"] for a in executed_actions if a.get("error")]
+        orc.repo.record_operation_history(
+            operation_type="repair",
+            target_id="system:repair",
+            source="apt",
+            status="failed" if any_failed else "success",
+            exit_code=1 if any_failed else 0,
+            approved_plan_summary=f"Emergency repair ({summary})",
+            started_at=started,
+            finished_at=finished,
+            error_summary="; ".join(errors) if errors else None,
+        )
+    elif not json_output:
+        console.print("[dim]No repair actions confirmed or executed.[/dim]")
+
+    if json_output:
+        payload = dict(plan)
+        payload["dry_run"] = False
+        payload["executed_actions"] = executed_actions
+        payload["success"] = not any_failed
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+
+    if any_failed:
+        raise typer.Exit(code=1)
+
 
 @app.command("doctor")
 def doctor_cmd(
