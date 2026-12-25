@@ -384,6 +384,54 @@ class TestRedactManifest:
         assert snap_user_redacted["host"]["username"] == "<user>"
         assert snap_user_redacted["host"]["hostname"] == "<hostname>"
 
+    def test_redact_preserves_package_and_remote_ids_matching_username_or_hostname(self):
+        from ulum.core.manifest import redact_manifest
+
+        raw = {
+            "schema_version": 1,
+            "host": {
+                "username": "git",
+                "home_dir": "/home/git",
+                "hostname": "code",
+            },
+            "excluded_packages": ["apt:git"],
+            "ignored_leftovers": [
+                "/home/git/.config/old-app",
+                "/home/git/code-cache",
+            ],
+            "automation": {
+                "cadence": "daily",
+                "webhook_url": "https://hooks.example.com/secret-token",
+            },
+            "packages": {
+                "apt_manual": ["git"],
+                "flatpak": [
+                    {"package_id": "org.git.Client", "scope": "system", "remote": "code"},
+                    {"package_id": "com.visualstudio.code", "scope": "user", "remote": "git"},
+                ],
+                "snap": ["code"],
+                "appimage": [],
+            },
+        }
+
+        redacted = redact_manifest(raw, username="git", home_dir="/home/git", hostname="code")
+
+        assert redacted["packages"]["apt_manual"] == ["git"]
+        assert redacted["packages"]["snap"] == ["code"]
+        assert redacted["packages"]["flatpak"] == [
+            {"package_id": "org.git.Client", "scope": "system", "remote": "code"},
+            {"package_id": "com.visualstudio.code", "scope": "user", "remote": "git"},
+        ]
+        assert redacted["excluded_packages"] == ["apt:git"]
+
+        assert redacted["host"]["username"] == "<user>"
+        assert redacted["host"]["home_dir"] == "~"
+        assert redacted["host"]["hostname"] == "<hostname>"
+        assert redacted["ignored_leftovers"] == ["~/.config/old-app", "~/<hostname>-cache"]
+        assert redacted["automation"]["webhook_url"] is None
+        assert "/home/git" not in json.dumps(redacted)
+        assert "secret-token" not in json.dumps(redacted)
+
 
 class TestDiffManifest:
     def test_diff_manifest_returns_only_missing_items(self):

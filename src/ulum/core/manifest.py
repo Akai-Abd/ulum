@@ -302,13 +302,21 @@ _ENUM_VALUE_PATHS = frozenset({
     ("doctor", "checks", "*", "name"),
     ("doctor", "checks", "*", "status"),
 })
+_PRESERVE_IDENTIFIER_PATHS = frozenset({
+    ("packages", "apt_manual", "*"),
+    ("packages", "snap", "*"),
+    ("packages", "flatpak", "*", "package_id"),
+    ("packages", "flatpak", "*", "remote"),
+    ("excluded_packages", "*"),
+})
+_NO_IDENTITY_SUB_PATHS = _ENUM_VALUE_PATHS | _PRESERVE_IDENTIFIER_PATHS
 _FREE_FORM_KEY_MAP_PATHS = frozenset({
     ("appimage_sources",),
 })
 
 
 def _matches_enum_path(path: Tuple[str, ...]) -> bool:
-    for pattern in _ENUM_VALUE_PATHS:
+    for pattern in _NO_IDENTITY_SUB_PATHS:
         if len(pattern) != len(path):
             continue
         if all(pat == "*" or pat == seg for pat, seg in zip(pattern, path)):
