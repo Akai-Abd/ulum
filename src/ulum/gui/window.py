@@ -304,6 +304,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._doctor_rows: List[Adw.ActionRow] = []
         self._doctor_has_online_report = False
         self._doctor_generation = 0
+        self._repo_rows: List[Gtk.Widget] = []
+        self._repo_switches: Dict[str, Any] = {}
+        self._repo_states: Dict[str, bool] = {}
+        self._suppress_repo_toggles = False
+        self._repos_loaded = False
         self._syncing_upd_select_all = False
         self._ignored_leftover_rows: List[Gtk.Widget] = []
         self._active_fetches: set[str] = set()
@@ -704,6 +709,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._syncing_nav = False
         if show_content and self.split_view.get_collapsed():
             self.split_view.set_show_content(True)
+        if view_id == "doctor" and not getattr(self, "_repos_loaded", False):
+            self.reload_repos_data()
         if view_id == "settings":
             self._refresh_rollback_state_async()
             if not getattr(self, "_apt_holds_loaded", False):
@@ -2738,6 +2745,7 @@ class MainWindow(Adw.ApplicationWindow):
         if "doctor" in self._active_fetches:
             return
         self._set_fetch_busy("doctor", True)
+        self.reload_repos_data()
 
         def task():
             return SystemDoctor.run_all_checks()
@@ -2752,6 +2760,241 @@ class MainWindow(Adw.ApplicationWindow):
             self._apply_doctor_report(report)
             self.reload_home_data(doctor_rep=report)
             self.toast("System diagnostics completed.")
+
+        self.run_in_background(task, done)
+
+    def reload_repos_data(self) -> None:
+        if "repos" in self._active_fetches:
+            return
+        self._set_fetch_busy("repos", True)
+        if hasattr(self, "btn_refresh_repos"):
+            self.btn_refresh_repos.set_sensitive(False)
+
+        def task():
+            from ulum.doctor import keyring as keyring_mod
+
+            repos = AptRepoDoctor.list_repositories()
+            keyring_report: Dict[str, Any] = {
+                "deprecated_trusted_gpg": False,
+                "expired_keys": [],
+                "expiring_soon_keys": [],
+            }
+            keyring_error: Optional[str] = None
+            try:
+                extra_keyrings = keyring_mod.collect_signed_by_keyrings()
+                keyring_report = keyring_mod.inspect_keyrings(extra_keyrings=extra_keyrings)
+            except Exception as exc:
+                keyring_error = str(exc)
+            return {
+                "repos": repos,
+                "keyrings": keyring_report,
+                "keyring_error": keyring_error,
+            }
+
+        def done(data, error):
+            self._set_fetch_busy("repos", False)
+            if hasattr(self, "btn_refresh_repos"):
+                self.btn_refresh_repos.set_sensitive(True)
+            if error:
+                if hasattr(self, "repos_expander_row"):
+                    self.repos_expander_row.set_subtitle(f"Failed to load repositories: {error}")
+                show_error_dialog(self, "Repository Scan Failed", str(error))
+                return
+            payload = data or {}
+            self._repos_loaded = True
+            self._apply_repos_data(
+                payload.get("repos") or [],
+                payload.get("keyrings") or {},
+                keyring_error=payload.get("keyring_error"),
+            )
+
+        self.run_in_background(task, done)
+
+    @staticmethod
+    def _make_plain_row(row_cls: Any, title: str, subtitle: str = "") -> Any:
+        row = row_cls()
+        row.set_use_markup(False)
+        row.set_title(title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        return row
+
+    def _apply_repos_data(
+        self,
+        repos: List[Dict[str, Any]],
+        keyring_report: Dict[str, Any],
+        keyring_error: Optional[str] = None,
+    ) -> None:
+        if self._is_destroyed or not hasattr(self, "repos_expander_row"):
+            return
+
+        self._suppress_repo_toggles = True
+        try:
+            for old_row in self._repo_rows:
+                self.repos_expander_row.remove(old_row)
+            self._repo_rows.clear()
+            self._repo_switches.clear()
+            self._repo_states.clear()
+
+            expired_keys = list(keyring_report.get("expired_keys") or [])
+            expiring_soon_keys = list(keyring_report.get("expiring_soon_keys") or [])
+            deprecated_trusted = bool(keyring_report.get("deprecated_trusted_gpg", False))
+
+            enabled_count = sum(1 for r in repos if r.get("enabled", True))
+            summary_parts = [f"{len(repos)} source(s) ({enabled_count} enabled)"]
+            if expired_keys:
+                summary_parts.append(f"{len(expired_keys)} expired key(s)")
+            if expiring_soon_keys:
+                summary_parts.append(f"{len(expiring_soon_keys)} expiring key(s)")
+            if deprecated_trusted:
+                summary_parts.append("deprecated trusted.gpg")
+            if keyring_error:
+                summary_parts.append("keyring warning")
+
+            self.repos_expander_row.set_use_markup(False)
+            self.repos_expander_row.set_title("Repositories & Keyrings")
+            self.repos_expander_row.set_subtitle(" · ".join(summary_parts))
+
+            if keyring_error:
+                warn_row = self._make_plain_row(
+                    Adw.ActionRow,
+                    "Keyring inspection warning",
+                    str(keyring_error),
+                )
+                warn_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+                self.repos_expander_row.add_row(warn_row)
+                self._repo_rows.append(warn_row)
+
+            if deprecated_trusted:
+                dep_row = self._make_plain_row(
+                    Adw.ActionRow,
+                    "Deprecated /etc/apt/trusted.gpg detected",
+                    "Migrate keys to /etc/apt/trusted.gpg.d or per-repo Signed-By keyrings.",
+                )
+                dep_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+                self.repos_expander_row.add_row(dep_row)
+                self._repo_rows.append(dep_row)
+
+            for key in expired_keys:
+                label = str(key.get("uid") or key.get("key_id") or "Unknown key")
+                kr_path = str(key.get("keyring") or "")
+                exp_row = self._make_plain_row(
+                    Adw.ActionRow,
+                    f"Expired GPG key: {label}",
+                    f"Key {key.get('key_id', '?')} · {kr_path}",
+                )
+                exp_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-error-symbolic"))
+                self.repos_expander_row.add_row(exp_row)
+                self._repo_rows.append(exp_row)
+
+            for key in expiring_soon_keys:
+                label = str(key.get("uid") or key.get("key_id") or "Unknown key")
+                days = key.get("days_remaining")
+                days_txt = f"{days}d" if days is not None else "soon"
+                kr_path = str(key.get("keyring") or "")
+                soon_row = self._make_plain_row(
+                    Adw.ActionRow,
+                    f"Expiring GPG key ({days_txt}): {label}",
+                    f"Key {key.get('key_id', '?')} · {kr_path}",
+                )
+                soon_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+                self.repos_expander_row.add_row(soon_row)
+                self._repo_rows.append(soon_row)
+
+            if not repos:
+                empty_row = self._make_plain_row(
+                    Adw.ActionRow,
+                    "No APT repositories found",
+                    "No .list or .sources entries detected in /etc/apt.",
+                )
+                self.repos_expander_row.add_row(empty_row)
+                self._repo_rows.append(empty_row)
+                return
+
+            for repo in repos:
+                repo_id = str(repo.get("id") or "")
+                uris = repo.get("uris") or ([repo["uri"]] if repo.get("uri") else [])
+                title = ", ".join(str(u) for u in uris) if uris else "Unknown URI"
+
+                file_name = Path(str(repo.get("file") or "sources")).name
+                line_no = repo.get("line")
+                loc = f"{file_name}:{line_no}" if line_no else file_name
+                suites = " ".join(str(s) for s in (repo.get("suites") or []))
+                comps = " ".join(str(c) for c in (repo.get("components") or []))
+                meta_bits = [loc]
+                if suites:
+                    meta_bits.append(suites)
+                if comps:
+                    meta_bits.append(comps)
+                if repo.get("duplicate"):
+                    meta_bits.append("duplicate")
+                if repo.get("codename_mismatch"):
+                    meta_bits.append("codename mismatch")
+                if repo.get("signed_by_inline"):
+                    meta_bits.append("inline Signed-By")
+                last_fail = repo.get("last_failure")
+                if isinstance(last_fail, dict) and last_fail.get("error"):
+                    meta_bits.append(f"last failure: {last_fail['error']}")
+
+                is_enabled = bool(repo.get("enabled", True))
+                has_warn = bool(
+                    repo.get("duplicate")
+                    or repo.get("codename_mismatch")
+                    or (isinstance(last_fail, dict) and last_fail.get("error"))
+                )
+
+                row = self._make_plain_row(Adw.SwitchRow, title, " · ".join(meta_bits))
+                icon_name = (
+                    "dialog-warning-symbolic"
+                    if has_warn
+                    else ("emblem-ok-symbolic" if is_enabled else "action-unavailable-symbolic")
+                )
+                row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
+                row.set_active(is_enabled)
+                if repo_id:
+                    self._repo_states[repo_id] = is_enabled
+                    row.connect("notify::active", self._on_repo_toggled, repo_id)
+                    self._repo_switches[repo_id] = row
+                else:
+                    row.set_sensitive(False)
+                self.repos_expander_row.add_row(row)
+                self._repo_rows.append(row)
+        finally:
+            self._suppress_repo_toggles = False
+
+    def _on_repo_toggled(self, switch_row: Adw.SwitchRow, _param: Any, repo_id: str) -> None:
+        if getattr(self, "_suppress_repo_toggles", False):
+            return
+
+        target_enabled = bool(switch_row.get_active())
+        if repo_id in self._repo_states and self._repo_states[repo_id] == target_enabled:
+            return
+        switch_row.set_sensitive(False)
+
+        def task():
+            return AptRepoDoctor.set_repository_enabled(repo_id, target_enabled)
+
+        def done(res, error):
+            if self._is_destroyed:
+                return
+            switch_row.set_sensitive(True)
+            ok, msg = (
+                res
+                if isinstance(res, tuple) and len(res) == 2
+                else (False, str(error or "Repository update failed."))
+            )
+            if error is not None or not ok:
+                err_msg = str(error) if error is not None else str(msg)
+                self._suppress_repo_toggles = True
+                try:
+                    switch_row.set_active(not target_enabled)
+                finally:
+                    self._suppress_repo_toggles = False
+                show_error_dialog(self, "Repository Update Failed", err_msg)
+                return
+            self._repo_states[repo_id] = target_enabled
+            self.toast(str(msg))
+            self.reload_repos_data()
 
         self.run_in_background(task, done)
 

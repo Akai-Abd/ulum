@@ -386,3 +386,121 @@ def test_list_repositories_preserves_ulum_disabled_deb822_with_leading_comment(t
     assert "URIs: https://vendor.example.com/apt" in updated
 
 
+def test_repos_cli_json_emits_repos_and_keyrings_summary(tmp_path: Path, monkeypatch):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "cli.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    fake_repos = [
+        {
+            "id": "abc123def456",
+            "file": "/etc/apt/sources.list",
+            "line": 1,
+            "end_line": 1,
+            "stanza": None,
+            "format": "list",
+            "types": ["deb"],
+            "uris": ["https://example.com/apt"],
+            "uri": "https://example.com/apt",
+            "suites": ["noble"],
+            "components": ["main"],
+            "enabled": True,
+            "signed_by": "/usr/share/keyrings/example.gpg",
+            "signed_by_inline": False,
+            "duplicate": False,
+            "codename_mismatch": False,
+            "last_failure": None,
+            "raw": "deb https://example.com/apt noble main",
+        }
+    ]
+    fake_keyrings = {
+        "deprecated_trusted_gpg": True,
+        "expired_keys": [{"keyring": "/etc/apt/trusted.gpg.d/old.gpg", "key_id": "1111", "uid": "Old Key"}],
+        "expiring_soon_keys": [{"keyring": "/etc/apt/trusted.gpg.d/soon.gpg", "key_id": "2222", "uid": "Soon Key", "days_remaining": 12}],
+    }
+
+    with patch("ulum.doctor.repos.AptRepoDoctor.list_repositories", return_value=fake_repos), \
+         patch("ulum.doctor.keyring.collect_signed_by_keyrings", return_value=[Path("/usr/share/keyrings/example.gpg")]), \
+         patch("ulum.doctor.keyring.inspect_keyrings", return_value=fake_keyrings):
+        res = runner.invoke(app, ["repos", "--json"])
+
+    assert res.exit_code == 0, res.stdout
+    payload = json.loads(res.stdout)
+    assert payload["count"] == 1
+    assert payload["repos"][0]["id"] == "abc123def456"
+    assert payload["keyrings"]["deprecated_trusted_gpg"] is True
+    assert payload["keyrings"]["expired_count"] == 1
+    assert payload["keyrings"]["expiring_soon_count"] == 1
+    assert payload["keyrings"]["expired_keys"][0]["key_id"] == "1111"
+
+
+def test_repos_cli_disable_enable_and_mutual_exclusion(tmp_path: Path, monkeypatch):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "cli.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    # Mutually exclusive flags must exit with code 2
+    res_both = runner.invoke(app, ["repos", "--disable", "aaa", "--enable", "bbb"])
+    assert res_both.exit_code == 2
+
+    res_both_json = runner.invoke(app, ["repos", "--disable", "aaa", "--enable", "bbb", "--json"])
+    assert res_both_json.exit_code == 2
+    assert "error" in json.loads(res_both_json.stdout)
+
+    # Disable succeeds
+    with patch("ulum.doctor.repos.AptRepoDoctor.disable_repository", return_value=(True, "Disabled repository in sources.list")) as mock_dis:
+        res_dis = runner.invoke(app, ["repos", "--disable", "abc123", "--json"])
+    assert res_dis.exit_code == 0, res_dis.stdout
+    mock_dis.assert_called_once_with("abc123")
+    data_dis = json.loads(res_dis.stdout)
+    assert data_dis == {
+        "success": True,
+        "action": "disable",
+        "id": "abc123",
+        "message": "Disabled repository in sources.list",
+    }
+
+    # Enable succeeds
+    with patch("ulum.doctor.repos.AptRepoDoctor.enable_repository", return_value=(True, "Enabled repository in sources.list")) as mock_en:
+        res_en = runner.invoke(app, ["repos", "--enable", "abc123"])
+    assert res_en.exit_code == 0, res_en.stdout
+    mock_en.assert_called_once_with("abc123")
+    assert "Enabled repository" in res_en.stdout
+
+    # Failing disable returns exit code 1
+    with patch("ulum.doctor.repos.AptRepoDoctor.disable_repository", return_value=(False, "Repository 'missing' not found.")):
+        res_fail = runner.invoke(app, ["repos", "--disable", "missing", "--json"])
+    assert res_fail.exit_code == 1
+    assert json.loads(res_fail.stdout)["success"] is False
+
+
+def test_repos_cli_handles_malformed_or_unreadable_keyring_gracefully(tmp_path: Path, monkeypatch):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "cli.db"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    with patch("ulum.doctor.repos.AptRepoDoctor.list_repositories", return_value=[]), \
+         patch("ulum.doctor.keyring.collect_signed_by_keyrings", side_effect=PermissionError("denied")):
+        res = runner.invoke(app, ["repos", "--json"])
+
+    assert res.exit_code == 0, res.stdout
+    payload = json.loads(res.stdout)
+    assert payload["repos"] == []
+    assert payload["keyrings"]["expired_keys"] == []
+    assert payload["keyrings"]["expiring_soon_keys"] == []
+    assert "error" in payload["keyrings"]
+
+
+

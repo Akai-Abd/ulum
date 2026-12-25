@@ -1053,6 +1053,147 @@ def doctor_cmd(
         console.print(f"\n[bold red]✗ Diagnostic check failed ({len(report.failing_checks)} checks failed: {', '.join(report.failing_checks)}).[/bold red]")
         raise typer.Exit(code=1)
 
+
+@app.command("repos")
+def repos_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Output configured APT repositories and GPG keyring status as JSON"),
+    disable_id: Optional[str] = typer.Option(None, "--disable", help="Disable a repository entry by its ID"),
+    enable_id: Optional[str] = typer.Option(None, "--enable", help="Enable a repository entry by its ID"),
+):
+    """Inspect configured APT repositories (.list/.sources), GPG keyrings, and enable/disable entries."""
+    if disable_id is not None and enable_id is not None:
+        err_msg = "Cannot pass both --disable and --enable at the same time."
+        if json_output:
+            sys.stdout.write(json.dumps({"error": err_msg}, indent=2) + "\n")
+            sys.stdout.flush()
+        else:
+            console.print(f"[red]Error:[/red] {err_msg}")
+        raise typer.Exit(code=2)
+
+    if disable_id is not None or enable_id is not None:
+        is_enable = enable_id is not None
+        target_id = enable_id if is_enable else disable_id
+        action = "enable" if is_enable else "disable"
+        ok, msg = (
+            AptRepoDoctor.enable_repository(target_id)
+            if is_enable
+            else AptRepoDoctor.disable_repository(target_id)
+        )
+        if json_output:
+            payload = {
+                "success": bool(ok),
+                "action": action,
+                "id": target_id,
+                "message": msg,
+            }
+            sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+            sys.stdout.flush()
+        elif ok:
+            console.print(f"[bold green]✓[/bold green] {rich_escape(msg)}")
+        else:
+            console.print(f"[red]Error:[/red] {rich_escape(msg)}")
+        if not ok:
+            raise typer.Exit(code=1)
+        return
+
+    from ulum.doctor import keyring as keyring_mod
+
+    repos = AptRepoDoctor.list_repositories()
+    keyring_summary: dict = {
+        "deprecated_trusted_gpg": False,
+        "expired_keys": [],
+        "expired_count": 0,
+        "expiring_soon_keys": [],
+        "expiring_soon_count": 0,
+    }
+    try:
+        extra_keyrings = keyring_mod.collect_signed_by_keyrings()
+        kr_report = keyring_mod.inspect_keyrings(extra_keyrings=extra_keyrings)
+        expired_keys = list(kr_report.get("expired_keys") or [])
+        expiring_soon_keys = list(kr_report.get("expiring_soon_keys") or [])
+        keyring_summary = {
+            "deprecated_trusted_gpg": bool(kr_report.get("deprecated_trusted_gpg", False)),
+            "expired_keys": expired_keys,
+            "expired_count": len(expired_keys),
+            "expiring_soon_keys": expiring_soon_keys,
+            "expiring_soon_count": len(expiring_soon_keys),
+        }
+    except Exception as exc:
+        keyring_summary["error"] = str(exc)
+
+    if json_output:
+        payload = {
+            "repos": repos,
+            "count": len(repos),
+            "keyrings": keyring_summary,
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
+    if not repos:
+        console.print("[dim]No APT repositories found in /etc/apt.[/dim]")
+    else:
+        from rich.table import Table
+
+        table = Table(title=f"APT Repositories ({len(repos)})")
+        table.add_column("ID", style="magenta", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Source", style="dim")
+        table.add_column("URI", style="cyan")
+        table.add_column("Suites")
+        table.add_column("Flags")
+
+        for repo in repos:
+            is_enabled = bool(repo.get("enabled", True))
+            status_txt = "[green]enabled[/green]" if is_enabled else "[yellow]disabled[/yellow]"
+            loc = f"{Path(str(repo.get('file') or '')).name}:{repo.get('line', '?')}"
+            uris_txt = ", ".join(str(u) for u in (repo.get("uris") or [repo.get("uri") or ""]))
+            suites_txt = " ".join(str(s) for s in (repo.get("suites") or []))
+            flags: list[str] = []
+            if repo.get("duplicate"):
+                flags.append("[yellow]duplicate[/yellow]")
+            if repo.get("codename_mismatch"):
+                flags.append("[yellow]codename-mismatch[/yellow]")
+            if repo.get("signed_by_inline"):
+                flags.append("[dim]inline-key[/dim]")
+            if isinstance(repo.get("last_failure"), dict) and repo["last_failure"].get("error"):
+                flags.append("[red]failed[/red]")
+            table.add_row(
+                str(repo.get("id") or ""),
+                status_txt,
+                rich_escape(loc),
+                rich_escape(uris_txt),
+                rich_escape(suites_txt),
+                ", ".join(flags) if flags else "[dim]ok[/dim]",
+            )
+        console.print(table)
+
+    console.print("\n[bold]GPG Keyring Summary:[/bold]")
+    if "error" in keyring_summary:
+        console.print(f"  [yellow]! Could not inspect keyrings: {rich_escape(str(keyring_summary['error']))}[/yellow]")
+    else:
+        if keyring_summary["deprecated_trusted_gpg"]:
+            console.print("  [yellow]! Deprecated /etc/apt/trusted.gpg keyring file exists.[/yellow]")
+        for key in keyring_summary["expired_keys"]:
+            console.print(
+                f"  [red]✗ Expired key:[/red] {rich_escape(str(key.get('uid') or key.get('key_id') or 'Unknown'))} "
+                f"({rich_escape(str(key.get('key_id', '')))}) in {rich_escape(str(key.get('keyring', '')))}"
+            )
+        for key in keyring_summary["expiring_soon_keys"]:
+            days = key.get("days_remaining")
+            days_txt = f"{days}d" if days is not None else "soon"
+            console.print(
+                f"  [yellow]! Expiring in {days_txt}:[/yellow] {rich_escape(str(key.get('uid') or key.get('key_id') or 'Unknown'))} "
+                f"({rich_escape(str(key.get('key_id', '')))}) in {rich_escape(str(key.get('keyring', '')))}"
+            )
+        if (
+            not keyring_summary["deprecated_trusted_gpg"]
+            and not keyring_summary["expired_keys"]
+            and not keyring_summary["expiring_soon_keys"]
+        ):
+            console.print("  [green]✓ All inspected GPG keyrings are valid.[/green]")
+
 @app.command("schedule")
 def schedule_cmd(
     install: bool = typer.Option(False, "--install", "-i", help="Install daily background update notification timer via systemd"),

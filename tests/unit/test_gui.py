@@ -450,3 +450,94 @@ def test_gui_multiselect_bulk_updates_leftovers_and_per_row_status(temp_db, monk
         assert sorted(removed_targets) == ["/tmp/ulum-leftover-0", "/tmp/ulum-leftover-2"]
     finally:
         win.destroy()
+
+
+def test_gui_doctor_repositories_panel_populates_safely_and_reverts_on_failure(monkeypatch):
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    toggle_calls = []
+    monkeypatch.setattr(
+        "ulum.gui.window.AptRepoDoctor.set_repository_enabled",
+        lambda repo_id, enabled: toggle_calls.append((repo_id, enabled)) or (False, "Cancelled by user"),
+    )
+
+    with patch("ulum.doctor.keyring.inspect_keyrings") as mock_gpg:
+        try:
+            with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+                MainWindow, "_auto_check_updates_async"
+            ):
+                win = MainWindow()
+        except Exception as e:
+            pytest.skip(f"GTK4 display not available: {e}")
+
+        # MainWindow.__init__ must stay fast and never invoke gpg synchronously
+        mock_gpg.assert_not_called()
+
+    try:
+        assert hasattr(win, "repos_group")
+        assert hasattr(win, "repos_expander_row")
+        assert win.repos_expander_row.get_use_markup() is False
+
+        repos = [
+            {
+                "id": "repo-en",
+                "file": "/etc/apt/sources.list",
+                "line": 1,
+                "uris": ["https://example.com/apt?a=1&b=<tag>"],
+                "suites": ["noble"],
+                "components": ["main"],
+                "enabled": True,
+                "duplicate": False,
+                "codename_mismatch": False,
+                "signed_by_inline": False,
+                "last_failure": None,
+            },
+            {
+                "id": "repo-dis",
+                "file": "/etc/apt/sources.list.d/vendor.sources",
+                "line": 1,
+                "uris": ["https://vendor.example.com/apt"],
+                "suites": ["stable"],
+                "components": ["main"],
+                "enabled": False,
+                "duplicate": True,
+                "codename_mismatch": False,
+                "signed_by_inline": False,
+                "last_failure": {"error": "404 Not Found"},
+            },
+        ]
+        keyrings = {
+            "deprecated_trusted_gpg": True,
+            "expired_keys": [{"key_id": "AAA1", "uid": "Old <key@example.com>", "keyring": "/etc/apt/trusted.gpg"}],
+            "expiring_soon_keys": [],
+        }
+
+        win._apply_repos_data(repos, keyrings)
+
+        # Programmatic rebuild must NOT trigger set_repository_enabled()
+        assert toggle_calls == []
+        assert set(win._repo_switches.keys()) == {"repo-en", "repo-dis"}
+        assert win._repo_switches["repo-en"].get_active() is True
+        assert win._repo_switches["repo-dis"].get_active() is False
+        assert win._repo_switches["repo-en"].get_use_markup() is False
+
+        # Simulate user toggling repo-en off when helper/polkit fails or cancels
+        error_dialogs = []
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr("ulum.gui.window.show_error_dialog", lambda _p, title, msg: error_dialogs.append((title, msg)))
+
+        win._repo_switches["repo-en"].set_active(False)
+
+        # Should call set_repository_enabled exactly once, show error, and revert without recursive toggle
+        assert toggle_calls == [("repo-en", False)]
+        assert win._repo_switches["repo-en"].get_active() is True
+        assert win._repo_switches["repo-en"].get_sensitive() is True
+        assert len(error_dialogs) == 1
+    finally:
+        win.destroy()

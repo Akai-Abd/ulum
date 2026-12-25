@@ -61,4 +61,19 @@ def build_doctor_view(win: "MainWindow") -> None:
     dup_group.add(win.doctor_duplicates_row)
     page.add(dup_group)
 
+    win.repos_group = Adw.PreferencesGroup()
+    win.repos_group.set_title("APT Repositories and Keyrings")
+    win.repos_group.set_description("Inspect configured APT sources, GPG key status, and enable or disable entries.")
+    win.btn_refresh_repos = _make_button("Refresh", "view-refresh-symbolic")
+    win.btn_refresh_repos.set_tooltip_text("Inspect APT repositories and GPG keyrings")
+    win.btn_refresh_repos.connect("clicked", lambda _b: win.reload_repos_data())
+    win.repos_group.set_header_suffix(win.btn_refresh_repos)
+
+    win.repos_expander_row = Adw.ExpanderRow()
+    win.repos_expander_row.set_use_markup(False)
+    win.repos_expander_row.set_title("Repositories & Keyrings")
+    win.repos_expander_row.set_subtitle("Click 'Run Diagnostics' or Refresh to inspect APT sources and GPG keyrings")
+    win.repos_group.add(win.repos_expander_row)
+    page.add(win.repos_group)
+
     win.view_stack.add_named(page, "doctor")
