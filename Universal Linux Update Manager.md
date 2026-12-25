@@ -1067,7 +1067,7 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests
-│   └── unit/                      # 38 unit modules, 619 tests
+│   └── unit/                      # 38 unit modules, 623 tests
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── LICENSE
