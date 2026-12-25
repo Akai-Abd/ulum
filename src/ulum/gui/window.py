@@ -1635,6 +1635,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
         item = items[0]
         qid = item.qualified_id
+        pkg_id = getattr(item, "package_id", "") or qid
         scope = item.source_scope
 
         def task():
@@ -1644,7 +1645,12 @@ class MainWindow(Adw.ApplicationWindow):
             if error:
                 show_error_dialog(self, "Changelog Error", str(error))
             else:
-                show_changelog_dialog(self, qid, str(text or "No changelog available."))
+                show_changelog_dialog(
+                    self,
+                    qid,
+                    str(text or "No changelog available."),
+                    package_id=pkg_id,
+                )
 
         self.run_in_background(task, done)
 
@@ -2247,18 +2253,27 @@ class MainWindow(Adw.ApplicationWindow):
             return
         qualified_id = item.qualified_id
         src, pkg = qualified_id.split(":", 1) if ":" in qualified_id else ("apt", qualified_id)
+        scope = getattr(item, "source_scope", "system") or "system"
         adapter = self.orchestrator.adapters.get(src)
         if not adapter:
             return
 
         def task():
-            return adapter.get_dependencies(pkg)
+            deps = adapter.get_dependencies(pkg)
+            perms = None
+            if src == "flatpak" and hasattr(adapter, "get_permissions"):
+                perms = adapter.get_permissions(pkg, scope=scope)
+            return deps, perms
 
-        def done(deps, error):
+        def done(result, error):
             if error:
                 show_error_dialog(self, "Dependency Lookup Failed", str(error))
                 return
-            show_dependencies_dialog(self, qualified_id, deps)
+            deps, perms = result
+            if perms is not None:
+                show_dependencies_dialog(self, qualified_id, deps, permissions=perms)
+            else:
+                show_dependencies_dialog(self, qualified_id, deps)
 
         self.run_in_background(task, done)
 

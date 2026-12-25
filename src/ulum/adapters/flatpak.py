@@ -1,7 +1,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
 from ulum.core.config import get_user_home
 from ulum.core.models import (
@@ -479,6 +479,100 @@ class FlatpakAdapter(BaseAdapter):
         if res.returncode == 0 and res.stdout.strip():
             deps.append(res.stdout.strip())
         return {"runtime": deps}
+
+    @staticmethod
+    def _is_valid_flatpak_ref(package_id: object) -> bool:
+        if not isinstance(package_id, str):
+            return False
+        if not package_id or package_id != package_id.strip():
+            return False
+        if (
+            package_id.startswith("-")
+            or ".." in package_id
+            or any(ch.isspace() for ch in package_id)
+            or "\x00" in package_id
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _parse_permissions_ini(text: str) -> Dict[str, Any]:
+        sections: Dict[str, Dict[str, str]] = {}
+        current_section: Optional[str] = None
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                sec_name = line[1:-1].strip()
+                if sec_name:
+                    current_section = sec_name
+                    sections.setdefault(current_section, {})
+                continue
+            if "=" in line and current_section is not None:
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key:
+                    sections[current_section][key] = value.strip()
+
+        broad: List[str] = []
+
+        def _add_broad(label: str) -> None:
+            if label not in broad:
+                broad.append(label)
+
+        context = sections.get("Context", {})
+        # Map lowercase Context keys to handle minor formatting variations safely
+        ctx_lower = {k.lower(): v for k, v in context.items()}
+
+        def _tokens(val: str) -> List[str]:
+            return [tok.strip() for tok in val.split(";") if tok.strip()]
+
+        for tok in _tokens(ctx_lower.get("shared", "") or ctx_lower.get("share", "")):
+            if not tok.startswith("!") and tok.lower() == "network":
+                _add_broad("network")
+
+        for tok in _tokens(ctx_lower.get("sockets", "") or ctx_lower.get("socket", "")):
+            if not tok.startswith("!") and tok.lower() == "x11":
+                _add_broad("socket=x11")
+
+        for tok in _tokens(ctx_lower.get("devices", "") or ctx_lower.get("device", "")):
+            if not tok.startswith("!") and tok.lower() == "all":
+                _add_broad("devices=all")
+
+        for tok in _tokens(ctx_lower.get("filesystems", "") or ctx_lower.get("filesystem", "")):
+            if tok.startswith("!"):
+                continue
+            base = tok.split(":", 1)[0].strip().lower()
+            if base == "home":
+                _add_broad("home")
+            elif base == "host":
+                _add_broad("host")
+
+        return {"broad": broad, "sections": sections}
+
+    def get_permissions(self, package_id: str, scope: str = "system") -> Dict[str, Any]:
+        """Inspect Flatpak sandbox permissions via 'flatpak info --show-permissions'."""
+        empty: Dict[str, Any] = {"broad": [], "sections": {}}
+        if not self.is_available() or not self._is_valid_flatpak_ref(package_id):
+            return empty
+        is_user = (scope or "").lower() == "user"
+        scope_flag = "--user" if is_user else "--system"
+        cmd = ["flatpak", "info", scope_flag, "--show-permissions", package_id]
+        try:
+            res = (
+                self._run_user_flatpak(cmd, timeout=15)
+                if is_user
+                else run_cmd(cmd, env=self._flatpak_env(), timeout=15)
+            )
+        except Exception:
+            return empty
+        if getattr(res, "returncode", 1) != 0:
+            return empty
+        stdout = getattr(res, "stdout", None)
+        if not isinstance(stdout, str) or not stdout.strip():
+            return empty
+        return self._parse_permissions_ini(stdout)
 
     def get_active_commit(self, package_id: str, scope: str = "system") -> Optional[str]:
         """Return the active OSTree commit hash for a Flatpak ref, or None."""

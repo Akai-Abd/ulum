@@ -1,5 +1,6 @@
 """Async Libadwaita 1.5 dialog helpers (no blocking dialog.run())."""
-from typing import Callable, Dict, List, Optional
+import re
+from typing import Any, Callable, Dict, List, Optional
 
 import gi
 
@@ -10,6 +11,122 @@ from gi.repository import Adw, Gdk, Gtk
 
 from ulum.cli.display import format_bytes
 from ulum.core.models import RemovalPlan
+
+_SECURITY_REF_RE = re.compile(r"\b(CVE-\d{4}-\d+|USN-\d+-\d+)\b", re.IGNORECASE)
+
+_BADGE_ORDER: List[tuple[str, tuple[str, ...], re.Pattern[str]]] = [
+    (
+        "Kernel",
+        (
+            "linux-image",
+            "linux-headers",
+            "linux-modules",
+            "linux-generic",
+            "linux-firmware",
+            "linux-base",
+            "initramfs-tools",
+            "dkms",
+        ),
+        re.compile(r"\b(?:kernel|vmlinuz|initramfs|drm/(?:i915|amdgpu)|syscall)\b", re.IGNORECASE),
+    ),
+    (
+        "Mesa/GPU",
+        (
+            "mesa",
+            "libgl",
+            "libegl",
+            "libgbm",
+            "libvulkan",
+            "vulkan-",
+            "nvidia-",
+            "libdrm",
+            "xserver-xorg-video",
+            "intel-media",
+            "va-driver",
+            "libva",
+            "org.freedesktop.platform.gl",
+            "org.freedesktop.platform.vaapi",
+        ),
+        re.compile(r"\b(?:mesa|vulkan|opengl|amdgpu|nvidia|gpu|graphics driver|shader)\b", re.IGNORECASE),
+    ),
+    (
+        "Browser",
+        (
+            "firefox",
+            "chromium",
+            "google-chrome",
+            "brave",
+            "vivaldi",
+            "edge",
+            "epiphany",
+            "libwebkit",
+            "webkit2gtk",
+            "org.mozilla.firefox",
+            "org.chromium.chromium",
+            "com.brave.browser",
+            "com.google.chrome",
+        ),
+        re.compile(r"\b(?:firefox|chromium|browser|webkit|gecko)\b", re.IGNORECASE),
+    ),
+    (
+        "ABI/Runtime",
+        (
+            "libc6",
+            "glibc",
+            "libstdc++",
+            "libgcc",
+            "libssl",
+            "openssl",
+            "libglib",
+            "libgtk",
+            "python3",
+            "systemd",
+            "zlib",
+            "org.freedesktop.platform",
+            "org.gnome.platform",
+            "org.kde.platform",
+            "core22",
+            "core24",
+        ),
+        re.compile(r"\b(?:abi|soname|shared library|runtime|glibc|libc6)\b", re.IGNORECASE),
+    ),
+]
+
+
+def extract_security_refs(changelog_text: str) -> List[Dict[str, str]]:
+    """Extract deduplicated CVE/USN security advisory links in order of appearance."""
+    if not changelog_text:
+        return []
+    seen: set[str] = set()
+    refs: List[Dict[str, str]] = []
+    for match in _SECURITY_REF_RE.finditer(changelog_text):
+        ref_id = match.group(1).upper()
+        if ref_id in seen:
+            continue
+        seen.add(ref_id)
+        if ref_id.startswith("CVE-"):
+            url = f"https://ubuntu.com/security/{ref_id}"
+        else:
+            url = f"https://ubuntu.com/security/notices/{ref_id}"
+        refs.append({"id": ref_id, "url": url})
+    return refs
+
+
+def classify_change_badges(package_id: str, changelog_text: str = "") -> List[str]:
+    """Classify package updates into ordered deduplicated 'What changed' badges."""
+    raw_pkg = (package_id or "").lower()
+    bare_pkg = raw_pkg.split(":", 1)[-1].split("//", 1)[0]
+    text = changelog_text or ""
+    badges: List[str] = []
+    for label, pkg_tokens, text_re in _BADGE_ORDER:
+        pkg_match = any(tok in raw_pkg or tok in bare_pkg for tok in pkg_tokens)
+        if label == "Kernel" and bare_pkg.startswith("linux-"):
+            pkg_match = True
+        if label == "ABI/Runtime" and (".platform" in bare_pkg or bare_pkg.endswith(".platform")):
+            pkg_match = True
+        if pkg_match or (text and text_re.search(text)):
+            badges.append(label)
+    return badges
 
 
 def _copy_text_to_clipboard(text: str) -> bool:
@@ -275,72 +392,203 @@ def show_removal_confirm_dialog(
     return dlg
 
 
+def _build_dependencies_content(
+    qualified_id: str,
+    deps: Optional[Dict[str, List[str]]],
+) -> Gtk.Widget:
+    if not deps:
+        return Adw.StatusPage(
+            icon_name="package-x-generic-symbolic",
+            title="No Dependencies Reported",
+            description=f"{qualified_id} reported no dependencies or reverse dependencies.",
+        )
+    page = Adw.PreferencesPage()
+    for dtype, items in deps.items():
+        group = Adw.PreferencesGroup(title=f"{dtype.capitalize()} ({len(items)})")
+        if not items:
+            empty_row = Adw.ActionRow(use_markup=False, title="None")
+            group.add(empty_row)
+        else:
+            for entry in items[:40]:
+                row = Adw.ActionRow(use_markup=False, title=str(entry))
+                group.add(row)
+            if len(items) > 40:
+                more_row = Adw.ActionRow(use_markup=False, title=f"… and {len(items) - 40} more")
+                group.add(more_row)
+        page.add(group)
+    return page
+
+
+def _build_permissions_content(
+    qualified_id: str,
+    permissions: Dict[str, Any],
+) -> Gtk.Widget:
+    broad = list(permissions.get("broad") or [])
+    sections = permissions.get("sections") or {}
+    if not broad and not sections:
+        return Adw.StatusPage(
+            icon_name="security-low-symbolic",
+            title="No Permissions Reported",
+            description=f"{qualified_id} reported no sandbox permission overrides.",
+        )
+
+    page = Adw.PreferencesPage()
+    if broad:
+        broad_group = Adw.PreferencesGroup(title=f"Broad Grants ({len(broad)})")
+        broad_group.set_description("Permissions granting wide host, network, or device access.")
+        for grant in broad:
+            row = Adw.ActionRow(
+                use_markup=False,
+                title=str(grant),
+                subtitle="Broad sandbox access",
+            )
+            icon = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+            icon.add_css_class("cell-warning")
+            row.add_prefix(icon)
+            broad_group.add(row)
+        page.add(broad_group)
+
+    for sec_name, entries in sections.items():
+        sec_group = Adw.PreferencesGroup()
+        sec_group.set_title(str(sec_name))
+        if isinstance(entries, dict) and entries:
+            for key, val in entries.items():
+                row = Adw.ActionRow(
+                    use_markup=False,
+                    title=str(key),
+                    subtitle=str(val) if val else "(empty)",
+                )
+                _apply_monospace_subtitle(row)
+                sec_group.add(row)
+        else:
+            sec_group.add(Adw.ActionRow(use_markup=False, title="None"))
+        page.add(sec_group)
+
+    return page
+
+
 def show_dependencies_dialog(
     parent: Gtk.Window,
     qualified_id: str,
     deps: Optional[Dict[str, List[str]]],
+    permissions: Optional[Dict[str, Any]] = None,
 ) -> Adw.Dialog:
-    """Shows native dependencies and reverse dependencies in an Adw.Dialog."""
-    dlg = Adw.Dialog(title=f"Dependencies — {qualified_id}")
-    dlg.set_content_width(480)
-    dlg.set_content_height(420)
+    """Shows native dependencies (and Flatpak Permissions tab when supplied) in an Adw.Dialog."""
+    has_perms_tab = permissions is not None
+    title_prefix = "Dependencies & Permissions" if has_perms_tab else "Dependencies"
+    dlg = Adw.Dialog(title=f"{title_prefix} — {qualified_id}")
+    dlg.set_content_width(520 if has_perms_tab else 480)
+    dlg.set_content_height(460 if has_perms_tab else 420)
 
     toolbar_view = Adw.ToolbarView()
     header = Adw.HeaderBar()
     toolbar_view.add_top_bar(header)
 
-    page = Adw.PreferencesPage()
-    if not deps:
-        status = Adw.StatusPage(
-            icon_name="package-x-generic-symbolic",
-            title="No Dependencies Reported",
-            description=f"{qualified_id} reported no dependencies or reverse dependencies.",
-        )
-        toolbar_view.set_content(status)
+    deps_widget = _build_dependencies_content(qualified_id, deps)
+    if not has_perms_tab:
+        toolbar_view.set_content(deps_widget)
     else:
-        for dtype, items in deps.items():
-            group = Adw.PreferencesGroup(title=f"{dtype.capitalize()} ({len(items)})")
-            if not items:
-                empty_row = Adw.ActionRow(use_markup=False, title="None")
-                group.add(empty_row)
-            else:
-                for entry in items[:40]:
-                    row = Adw.ActionRow(use_markup=False, title=str(entry))
-                    group.add(row)
-                if len(items) > 40:
-                    more_row = Adw.ActionRow(use_markup=False, title=f"… and {len(items) - 40} more")
-                    group.add(more_row)
-            page.add(group)
-        toolbar_view.set_content(page)
+        view_stack = Adw.ViewStack()
+        deps_page = view_stack.add_titled(deps_widget, "dependencies", "Dependencies")
+        deps_page.set_icon_name("package-x-generic-symbolic")
+
+        perms_widget = _build_permissions_content(qualified_id, permissions)
+        perms_page = view_stack.add_titled(perms_widget, "permissions", "Permissions")
+        perms_page.set_icon_name("security-medium-symbolic")
+
+        switcher = Adw.ViewSwitcher(stack=view_stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+        toolbar_view.set_content(view_stack)
 
     dlg.set_child(toolbar_view)
     dlg.present(parent)
     return dlg
 
 
+def _make_wrapping_flowbox() -> Gtk.FlowBox:
+    fb = Gtk.FlowBox()
+    fb.add_css_class("action-flowbox")
+    fb.set_selection_mode(Gtk.SelectionMode.NONE)
+    fb.set_homogeneous(False)
+    fb.set_column_spacing(6)
+    fb.set_row_spacing(6)
+    fb.set_min_children_per_line(1)
+    fb.set_max_children_per_line(10)
+    return fb
+
+
 def show_changelog_dialog(
     parent: Gtk.Window,
     qualified_id: str,
     changelog_text: str,
+    package_id: str = "",
 ) -> Adw.Dialog:
-    """Shows package changelog or release notes in a scrollable monospace Adw.Dialog."""
+    """Shows package changelog, 'What changed' badges, and clickable CVE/USN links."""
     text = changelog_text or "No changelog available."
     dlg = Adw.Dialog(title=f"Changelog — {qualified_id}")
     dlg.set_content_width(640)
-    dlg.set_content_height(480)
+    dlg.set_content_height(500)
 
     toolbar_view = Adw.ToolbarView()
     header = Adw.HeaderBar()
     header.pack_end(_make_copy_button(text, "Copy changelog"))
     toolbar_view.add_top_bar(header)
 
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    content.set_margin_top(12)
+    content.set_margin_bottom(12)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+
+    badges = classify_change_badges(package_id or qualified_id, text)
+    if badges:
+        badge_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_title = Gtk.Label(label="What changed:")
+        lbl_title.set_use_markup(False)
+        lbl_title.add_css_class("caption")
+        lbl_title.add_css_class("dim-label")
+        lbl_title.set_valign(Gtk.Align.CENTER)
+        badge_row.append(lbl_title)
+
+        badge_box = _make_wrapping_flowbox()
+        badge_box.set_hexpand(True)
+        for badge in badges:
+            pill = Gtk.Label(label=badge)
+            pill.set_use_markup(False)
+            pill.add_css_class("deduction-chip")
+            pill.add_css_class("pill-warning" if badge == "Kernel" else "pill-info")
+            badge_box.append(pill)
+        badge_row.append(badge_box)
+        content.append(badge_row)
+
+    refs = extract_security_refs(text)
+    if refs:
+        refs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_refs = Gtk.Label(label="Security:")
+        lbl_refs.set_use_markup(False)
+        lbl_refs.add_css_class("caption")
+        lbl_refs.add_css_class("dim-label")
+        lbl_refs.set_valign(Gtk.Align.CENTER)
+        refs_row.append(lbl_refs)
+
+        links_box = _make_wrapping_flowbox()
+        links_box.set_hexpand(True)
+        for ref in refs[:24]:
+            link_btn = Gtk.LinkButton.new_with_label(ref["url"], ref["id"])
+            link_btn.set_tooltip_text(ref["url"])
+            links_box.append(link_btn)
+        if len(refs) > 24:
+            more_lbl = Gtk.Label(label=f"+{len(refs) - 24} more")
+            more_lbl.set_use_markup(False)
+            more_lbl.add_css_class("dim-label")
+            links_box.append(more_lbl)
+        refs_row.append(links_box)
+        content.append(refs_row)
+
     scroller = Gtk.ScrolledWindow()
     scroller.set_vexpand(True)
     scroller.set_hexpand(True)
-    scroller.set_margin_top(12)
-    scroller.set_margin_bottom(12)
-    scroller.set_margin_start(12)
-    scroller.set_margin_end(12)
+    scroller.add_css_class("card")
 
     tv = Gtk.TextView()
     tv.set_editable(False)
@@ -354,7 +602,8 @@ def show_changelog_dialog(
     tv.get_buffer().set_text(text)
     scroller.set_child(tv)
 
-    toolbar_view.set_content(scroller)
+    content.append(scroller)
+    toolbar_view.set_content(content)
     dlg.set_child(toolbar_view)
     dlg.present(parent)
     return dlg
