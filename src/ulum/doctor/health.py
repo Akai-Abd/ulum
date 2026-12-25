@@ -584,9 +584,11 @@ class SystemDoctor:
     @classmethod
     def repair_stale_locks(cls) -> Dict[str, Any]:
         """Safely cleans stale locks where holding PID is dead and configures broken dpkg states."""
-        lock_files = [Path(p) for p in detect_backend().get_lock_files()]
+        backend = detect_backend()
+        lock_files = [Path(p) for p in backend.get_lock_files()]
 
         removed_locks: List[str] = []
+        lock_remove_failed = False
         for lock in lock_files:
             if not lock.exists():
                 continue
@@ -607,10 +609,22 @@ class SystemDoctor:
                     pass
             if is_stale and (is_root() or command_exists("sudo") or command_exists("pkexec")):
                 try:
-                    run_cmd(["rm", "-f", str(lock)], require_root=True)
-                    removed_locks.append(str(lock))
+                    res_rm = run_cmd(["rm", "-f", str(lock)], require_root=True)
+                    if res_rm is None or res_rm.returncode == 0:
+                        removed_locks.append(str(lock))
+                    else:
+                        lock_remove_failed = True
                 except Exception as e:
+                    lock_remove_failed = True
                     logger.error("Failed to remove stale lock %s: %s", lock, e)
+
+        if backend.name != "debian":
+            return {
+                "removed_stale_locks": removed_locks,
+                "dpkg_configured": False,
+                "apt_fixed": False,
+                "success": not lock_remove_failed,
+            }
 
         # Interrupted dpkg state recovery
         dpkg_configured = False

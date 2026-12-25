@@ -19,6 +19,7 @@ _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]
 _PKG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_/~-]*\Z")
 _APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _DNF_PKG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_-]*\Z")
+_PACMAN_PKG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9@._+-]*\Z")
 _SNAP_REV_RE = re.compile(r"^\d+$")
 _FWUPD_DEVICE_ID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[A-Za-z0-9][A-Za-z0-9._-]*)\Z")
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
@@ -75,6 +76,7 @@ _ALLOWED_LOCK_FILES = frozenset({
     "/var/lib/dpkg/lock",
     "/var/lib/apt/lists/lock",
     "/var/cache/apt/archives/lock",
+    "/var/lib/pacman/db.lck",
 })
 _ALLOWED_JOURNAL_VACUUM_SIZES = frozenset({"100M", "200M", "500M", "1G"})
 _SNAP_CACHE_DIR = Path("/var/lib/snapd/cache")
@@ -328,6 +330,20 @@ def _resolve_dnf_prog() -> str:
     return "dnf5" if shutil.which("dnf5") else "dnf"
 
 
+def _validate_pacman_pkg_tokens(tokens: Sequence[str], require_non_empty: bool = False) -> Tuple[bool, str]:
+    if require_non_empty and not tokens:
+        return False, "At least one package argument is required."
+    for tok in tokens:
+        if (
+            not tok
+            or tok.startswith("-")
+            or ".pkg.tar" in tok.lower()
+            or not _PACMAN_PKG_RE.match(tok)
+        ):
+            return False, f"Invalid Pacman package argument: {tok!r}"
+    return True, ""
+
+
 def _validate_deb_ancestors(p: Path) -> Tuple[bool, str]:
     for idx, ancestor in enumerate(p.parents):
         try:
@@ -571,6 +587,20 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, err
         return [_resolve_dnf_prog(), "remove", "-y", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
 
+    if action == "pacman-upgrade":
+        ok, err = _validate_pacman_pkg_tokens(rest, require_non_empty=False)
+        if not ok:
+            return None, {}, err
+        return ["pacman", "-Syu", "--noconfirm"] + rest, {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "pacman-remove":
+        if len(rest) != 1:
+            return None, {}, "pacman-remove expects exactly one package ID."
+        ok, err = _validate_pacman_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        return ["pacman", "-Rns", "--noconfirm", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "rm-stale-lock":
         if len(rest) != 1 or rest[0] not in _ALLOWED_LOCK_FILES:
             return None, {}, f"Refusing unsupported lock path: {rest!r}"
@@ -777,6 +807,17 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             ok, _ = _validate_dnf_pkg_tokens([args[2]], require_non_empty=True)
             if ok:
                 return ["dnf-remove", args[2]]
+
+    if prog == "pacman":
+        if args and args[0] == "-Syu":
+            pkgs = [a for a in args[1:] if a != "--noconfirm"]
+            ok, _ = _validate_pacman_pkg_tokens(pkgs, require_non_empty=False)
+            if ok:
+                return ["pacman-upgrade"] + pkgs
+        if args[:2] == ["-Rns", "--noconfirm"] and len(args) == 3:
+            ok, _ = _validate_pacman_pkg_tokens([args[2]], require_non_empty=True)
+            if ok:
+                return ["pacman-remove", args[2]]
 
     if prog == "dpkg" and args[:1] == ["--purge"]:
         pkgs = args[1:]

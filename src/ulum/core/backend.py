@@ -1,6 +1,7 @@
 """Distribution backend protocol and distro-specific implementations."""
 from __future__ import annotations
 
+import platform
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
@@ -39,6 +40,20 @@ _FEDORA_LOCK_FILES: tuple[Path, ...] = (
 _FEDORA_DISTRO_IDS = frozenset({
     "fedora",
 })
+
+_ARCH_LOCK_FILES: tuple[Path, ...] = (
+    Path("/var/lib/pacman/db.lck"),
+)
+
+_ARCH_DISTRO_IDS = frozenset({
+    "arch",
+    "endeavouros",
+    "manjaro",
+    "cachyos",
+})
+
+_DEFAULT_MODULES_DIR = Path("/usr/lib/modules")
+_DEFAULT_PACMAN_CONF = Path("/etc/pacman.conf")
 
 _VERSIONLOCK_SKIP_PREFIXES = (
     "#",
@@ -238,6 +253,87 @@ class FedoraDnfBackend:
         return False
 
 
+class ArchPacmanBackend:
+    """Backend for Arch Linux, EndeavourOS, Manjaro, and CachyOS hosts using Pacman."""
+
+    name: str = "arch"
+    primary_source: str = "pacman"
+
+    def __init__(
+        self,
+        modules_dir: Path = _DEFAULT_MODULES_DIR,
+        pacman_conf_path: Path = _DEFAULT_PACMAN_CONF,
+    ) -> None:
+        self._modules_dir = modules_dir
+        self._pacman_conf_path = pacman_conf_path
+
+    def get_reboot_status(self) -> Dict[str, Any]:
+        """Detect pending reboot by checking whether running kernel modules still exist."""
+        running = platform.release().strip()
+        if not running or "/" in running or running in (".", ".."):
+            return {"required": False, "packages": []}
+
+        try:
+            if not self._modules_dir.exists() or not self._modules_dir.is_dir():
+                return {"required": False, "packages": []}
+            if (self._modules_dir / running).exists():
+                return {"required": False, "packages": []}
+            sibling_dirs = [entry for entry in self._modules_dir.iterdir() if entry.is_dir()]
+        except OSError:
+            return {"required": False, "packages": []}
+
+        if not sibling_dirs:
+            return {"required": False, "packages": []}
+
+        packages = set()
+        for kdir in sibling_dirs:
+            pkgbase_file = kdir / "pkgbase"
+            try:
+                if pkgbase_file.is_file():
+                    pkg = pkgbase_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if pkg:
+                        packages.add(pkg)
+            except OSError:
+                continue
+
+        return {
+            "required": True,
+            "packages": sorted(packages) if packages else ["linux"],
+        }
+
+    def get_native_holds(self) -> List[str]:
+        """Return packages pinned via IgnorePkg in pacman.conf (read-only)."""
+        try:
+            if not self._pacman_conf_path.exists():
+                return []
+            content = self._pacman_conf_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+
+        holds = set()
+        for raw_line in content.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip().lower() != "ignorepkg":
+                continue
+            for pkg in value.split():
+                if pkg:
+                    holds.add(pkg)
+        return sorted(holds)
+
+    def get_lock_files(self) -> List[Path]:
+        """Return Pacman database lock file path."""
+        return list(_ARCH_LOCK_FILES)
+
+    def supports_kernel_cleanup(self) -> bool:
+        return False
+
+    def supports_repo_doctor(self) -> bool:
+        return False
+
+
 def detect_backend(distro_id: Optional[str] = None) -> DistroBackend:
     """Resolve the DistroBackend for a distro ID, falling back to DebianAptBackend."""
     if distro_id is None:
@@ -248,6 +344,8 @@ def detect_backend(distro_id: Optional[str] = None) -> DistroBackend:
     norm_id = str(distro_id).strip().lower()
     if norm_id in _FEDORA_DISTRO_IDS:
         return FedoraDnfBackend()
+    if norm_id in _ARCH_DISTRO_IDS:
+        return ArchPacmanBackend()
     if norm_id in _DEBIAN_DISTRO_IDS:
         return DebianAptBackend()
 

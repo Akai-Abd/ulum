@@ -10,16 +10,26 @@ SUPPORTED_DISTROS = {
     "linuxmint": ["22*"],
     "ubuntu": ["24.04*"],
     "fedora": ["41*", "42*"],
+    "arch": ["*"],
+    "endeavouros": ["*"],
+    "manjaro": ["*"],
+    "cachyos": ["*"],
 }
 
 DISTRO_TIERS = {
     "linuxmint": "tier1",
     "ubuntu": "tier1",
     "fedora": "tier2",
+    "arch": "tier2",
+    "endeavouros": "tier2",
+    "manjaro": "tier2",
+    "cachyos": "tier2",
 }
 
 
 def _matches_version_family(version: str, family: str) -> bool:
+    if family == "*":
+        return True
     prefix = family.rstrip("*")
     return version == prefix or version.startswith(f"{prefix}.")
 
@@ -60,6 +70,7 @@ def detect_package_managers() -> Dict[str, bool]:
     return {
         "apt": command_exists("apt-get") and command_exists("dpkg-query"),
         "dnf": command_exists("dnf5") or command_exists("dnf"),
+        "pacman": command_exists("pacman"),
         "flatpak": command_exists("flatpak"),
         "snap": command_exists("snap"),
         "appimage": True,
