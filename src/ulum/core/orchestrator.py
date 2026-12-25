@@ -32,8 +32,14 @@ from ulum.db.repository import Repository
 from ulum.removal.executor import RemovalExecutor
 from ulum.removal.kernels import KernelCleaner
 from ulum.removal.planner import RemovalPlanner
-from ulum.utils.helper import _COMMIT_SHA_RE
+from ulum.utils.helper import (
+    _COMMIT_SHA_RE,
+    map_command_to_helper_args,
+    parse_phase_marker,
+    validate_batch_manifest,
+)
 from ulum.utils.logging import logger
+from ulum.utils.process import HELPER_BIN_PATH, run_cmd_stream
 
 _DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
 _APT_CACHE_DIR = Path("/var/cache/apt/archives")
@@ -1041,6 +1047,338 @@ class Orchestrator:
                                 error_summary=res.error_summary,
                             )
                         results.append((src, res))
+        finally:
+            if ran_any_live and baseline is not None:
+                self._last_health_diff = compute_health_diff(baseline, capture_system_baseline())
+
+        return results
+
+    def execute_updates_batch(
+        self,
+        targets: Optional[List[str]] = None,
+        source: Optional[str] = None,
+        security_only: bool = False,
+        dry_run: bool = False,
+        on_line=None,
+        cancel_event=None,
+        target_scopes: Optional[Dict[str, str]] = None,
+        unattended: bool = False,
+    ) -> List[Tuple[str, ExecutionResult]]:
+        """Execute privileged root updates in one ulum-helper batch-update session."""
+        from ulum.core.preflight import check_power_state
+
+        privileged_sources = frozenset({"apt", "dnf", "pacman", "snap", "flatpak", "fwupd"})
+        active_adapters = self.get_available_adapters()
+        resolved_scopes: Dict[str, str] = dict(target_scopes or {})
+        results: List[Tuple[str, ExecutionResult]] = []
+
+        if security_only:
+            excluded = set(self.config.excluded_packages)
+            pending_upds = self.repo.get_updates(source=source)
+            if not pending_upds and not dry_run and self.repo.get_setting("last_check_at") is None:
+                self.check_updates_detailed(refresh=True, source=source)
+                pending_upds = self.repo.get_updates(source=source)
+            sec_targets: List[str] = []
+            seen_sec: set[str] = set()
+            scopes_by_qid: Dict[str, set[str]] = {}
+            for u in pending_upds:
+                if not is_security_only(u.get("urgency", "Unknown")):
+                    continue
+                qid = f"{u['source']}:{u['package_id']}"
+                if qid in excluded:
+                    continue
+                if u.get("source_scope"):
+                    scopes_by_qid.setdefault(qid, set()).add(u["source_scope"])
+                if qid not in seen_sec:
+                    seen_sec.add(qid)
+                    sec_targets.append(qid)
+            for qid, qscopes in scopes_by_qid.items():
+                if len(qscopes) == 1 and qid not in resolved_scopes:
+                    resolved_scopes[qid] = next(iter(qscopes))
+            if not sec_targets:
+                logger.info("No security updates found.")
+                return []
+            if targets:
+                sec_set = set(sec_targets)
+                filtered_targets: List[str] = []
+                for t in targets:
+                    if ":" in t:
+                        norm = t
+                    else:
+                        app = self.repo.get_application_by_id(t)
+                        norm = f"{app.source.value}:{app.package_id}" if app else f"apt:{t}"
+                    if norm in sec_set:
+                        filtered_targets.append(norm)
+                if not filtered_targets:
+                    logger.info("None of the requested targets are security updates.")
+                    return []
+                targets = filtered_targets
+            else:
+                targets = sec_targets
+
+        def _resolve_scope(src: str, pkg: str) -> Optional[str]:
+            qid = f"{src}:{pkg}"
+            if qid in resolved_scopes:
+                return resolved_scopes[qid]
+            try:
+                matches = [
+                    u.get("source_scope")
+                    for u in self.repo.get_updates(source=src)
+                    if u.get("package_id") == pkg and u.get("source_scope")
+                ]
+                unique = set(matches)
+                if len(unique) == 1:
+                    return next(iter(unique))
+            except Exception:
+                pass
+            return None
+
+        work_items: List[Tuple[str, Optional[List[str]]]] = []
+        if targets:
+            grouped: Dict[str, List[str]] = {}
+            for t in targets:
+                if ":" in t:
+                    src, pkg = t.split(":", 1)
+                else:
+                    app = self.repo.get_application_by_id(t)
+                    src, pkg = (app.source.value, app.package_id) if app else ("apt", t)
+                grouped.setdefault(src, []).append(pkg)
+            for src, pkgs in grouped.items():
+                if unattended and src == "fwupd":
+                    reason = "Firmware updates (fwupd) are never allowed in unattended mode."
+                    results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
+                    continue
+                adapter = self.adapters.get(src)
+                if not adapter or not adapter.is_available():
+                    reason = (
+                        f"Unknown package source '{src}'"
+                        if not adapter
+                        else f"Adapter '{src}' is not available on this system"
+                    )
+                    results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
+                    continue
+                work_items.append((src, pkgs))
+        else:
+            sources_to_run = [source] if source else list(active_adapters.keys())
+            if unattended:
+                sources_to_run = [s for s in sources_to_run if s != "fwupd"]
+            cache_stale = self._is_update_cache_stale()
+            for src in sources_to_run:
+                adapter = self.adapters.get(src)
+                if not adapter or not adapter.is_available():
+                    if source is not None:
+                        reason = (
+                            f"Unknown package source '{src}'"
+                            if not adapter
+                            else f"Adapter '{src}' is not available on this system"
+                        )
+                        results.append((src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason)))
+                    continue
+                src_excluded = {p for p in self.config.excluded_packages if p.startswith(f"{src}:")}
+                if src_excluded:
+                    cached_src = [] if cache_stale else self.repo.get_updates(source=src)
+                    if cached_src:
+                        pkgs = [
+                            u["package_id"]
+                            for u in cached_src
+                            if f"{src}:{u['package_id']}" not in src_excluded
+                        ]
+                    else:
+                        pkgs = [
+                            u.application.package_id
+                            for u in adapter.check_updates(refresh=False)
+                            if (getattr(u, "update_status", "available") or "available") == "available"
+                            and u.application.qualified_id not in src_excluded
+                        ]
+                    if not pkgs:
+                        continue
+                    work_items.append((src, pkgs))
+                else:
+                    work_items.append((src, None))
+
+        manifest: List[List[str]] = []
+        batch_items: List[Tuple[str, Optional[List[str]]]] = []
+        unprivileged_items: List[Tuple[str, Optional[List[str]]]] = []
+
+        for src, pkgs in work_items:
+            adapter = self.adapters[src]
+            if src not in privileged_sources:
+                unprivileged_items.append((src, pkgs))
+                continue
+
+            batch_pkgs = pkgs
+            if src == "apt":
+                src_steps = [["apt-upgrade"] + list(pkgs)] if pkgs else [["apt-update"], ["apt-upgrade"]]
+            elif src == "flatpak":
+                if pkgs:
+                    sys_pkgs = [p for p in pkgs if (_resolve_scope("flatpak", p) or "system") == "system"]
+                    user_pkgs = [p for p in pkgs if _resolve_scope("flatpak", p) == "user"]
+                    if user_pkgs:
+                        unprivileged_items.append(("flatpak", user_pkgs))
+                    batch_pkgs = sys_pkgs
+                    src_steps = [["flatpak-system-update"] + sys_pkgs] if sys_pkgs else []
+                else:
+                    src_steps = [["flatpak-system-update"]]
+            elif src == "fwupd":
+                if not dry_run and hasattr(adapter, "check_power_guard"):
+                    allowed, guard_msg = adapter.check_power_guard(check_power_state())
+                    if not allowed:
+                        results.append(
+                            (src, ExecutionResult(success=False, exit_code=1, stderr=guard_msg, error_summary=guard_msg))
+                        )
+                        continue
+                    if guard_msg and on_line is not None:
+                        on_line(guard_msg)
+                if pkgs is None:
+                    try:
+                        dev_ids = [u.application.package_id for u in adapter.check_updates(refresh=False)]
+                    except Exception as exc:
+                        msg = str(exc)
+                        results.append((src, ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)))
+                        continue
+                else:
+                    dev_ids = list(pkgs)
+                src_steps = [["fwupd-update", dev_id] for dev_id in dev_ids]
+            else:
+                native_cmd = adapter.build_update_command(pkgs)
+                mapped = map_command_to_helper_args(native_cmd) if native_cmd else None
+                src_steps = [mapped] if mapped else []
+
+            if src_steps:
+                manifest.extend(src_steps)
+                batch_items.append((src, batch_pkgs))
+            elif src != "flatpak":
+                unprivileged_items.append((src, pkgs))
+
+        self._last_health_diff = None
+        baseline: Optional[Dict[str, Any]] = None
+        ran_any_live = False
+
+        try:
+            if batch_items and manifest:
+                manifest_json = json.dumps(manifest)
+                validated, manifest_err = validate_batch_manifest(manifest_json)
+                if validated is None:
+                    for src, _ in batch_items:
+                        results.append(
+                            (src, ExecutionResult(success=False, exit_code=2, stderr=manifest_err, error_summary=manifest_err))
+                        )
+                elif dry_run:
+                    dry_stdout = f"Dry-run command: {HELPER_BIN_PATH} batch-update {manifest_json}"
+                    for src, _ in batch_items:
+                        results.append((src, ExecutionResult(success=True, exit_code=0, stdout=dry_stdout)))
+                else:
+                    baseline = capture_system_baseline()
+                    ran_any_live = True
+                    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    phase_exits: Dict[str, int] = {}
+
+                    def _on_batch_line(line: str) -> None:
+                        marker = parse_phase_marker(line)
+                        if marker is not None and marker[0] == "phase_done" and marker[2] is not None:
+                            phase_src = marker[1]
+                            if phase_exits.get(phase_src, 0) == 0:
+                                phase_exits[phase_src] = marker[2]
+                        if on_line is not None:
+                            on_line(line)
+
+                    try:
+                        proc = run_cmd_stream(
+                            [str(HELPER_BIN_PATH), "batch-update", manifest_json],
+                            require_root=True,
+                            timeout=3600,
+                            on_line=_on_batch_line,
+                            cancel_event=cancel_event,
+                        )
+                    except FileNotFoundError:
+                        logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
+                        for src, pkgs in batch_items:
+                            fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
+                            results.extend(
+                                self.execute_updates(
+                                    targets=fb_targets,
+                                    source=None if fb_targets else src,
+                                    dry_run=False,
+                                    on_line=on_line,
+                                    cancel_event=cancel_event,
+                                    target_scopes=resolved_scopes,
+                                    unattended=unattended,
+                                )
+                            )
+                        proc = None
+                    except PermissionError as exc:
+                        err_msg = str(exc)
+                        for src, _ in batch_items:
+                            results.append(
+                                (src, ExecutionResult(success=False, exit_code=1, stderr=err_msg, error_summary=err_msg))
+                            )
+                        proc = None
+
+                    if proc is not None:
+                        finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        for src, pkgs in batch_items:
+                            if src in phase_exits:
+                                rc = phase_exits[src]
+                                err_sum = None if rc == 0 else ((proc.stderr or "").strip() or f"{src} failed (exit {rc})")
+                            elif proc.returncode == 0:
+                                rc = 0
+                                err_sum = None
+                            else:
+                                rc = proc.returncode
+                                err_sum = f"Aborted before '{src}' ran (batch exited {proc.returncode})"
+                            res = ExecutionResult(
+                                success=(rc == 0),
+                                exit_code=rc,
+                                stdout=proc.stdout,
+                                stderr=proc.stderr,
+                                error_summary=err_sum,
+                            )
+                            if res.success:
+                                if pkgs:
+                                    for pkg in pkgs:
+                                        self.repo.delete_update(src, pkg, scope=_resolve_scope(src, pkg))
+                                else:
+                                    self.repo.delete_updates_by_source(src, update_status="available")
+                            target_id = f"{src}:{','.join(pkgs)}" if pkgs else f"{src}:<bulk>"
+                            self.repo.record_operation_history(
+                                operation_type="update",
+                                target_id=target_id,
+                                source=src,
+                                status="success" if res.success else "failed",
+                                exit_code=res.exit_code,
+                                approved_plan_summary=f"Batch update {src}",
+                                started_at=started,
+                                finished_at=finished,
+                                error_summary=res.error_summary,
+                            )
+                            results.append((src, res))
+
+            for src, pkgs in unprivileged_items:
+                adapter = self.adapters[src]
+                if dry_run:
+                    cmd = adapter.build_update_command(pkgs)
+                    if cmd:
+                        res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                    else:
+                        notice = (
+                            getattr(adapter, "last_notice", None)
+                            or f"No automated update command for '{src}' (read-only or unsupported)."
+                        )
+                        res = ExecutionResult(success=True, exit_code=0, stdout=f"Skipped ({src}): {notice}")
+                    results.append((src, res))
+                    continue
+
+                if baseline is None:
+                    baseline = capture_system_baseline()
+                ran_any_live = True
+                sig = inspect.signature(adapter.execute_update)
+                kwargs: Dict[str, Any] = {}
+                if "on_line" in sig.parameters and on_line is not None:
+                    kwargs["on_line"] = on_line
+                if "cancel_event" in sig.parameters and cancel_event is not None:
+                    kwargs["cancel_event"] = cancel_event
+                res = adapter.execute_update(pkgs, **kwargs)
+                results.append((src, res))
         finally:
             if ran_any_live and baseline is not None:
                 self._last_health_diff = compute_health_diff(baseline, capture_system_baseline())

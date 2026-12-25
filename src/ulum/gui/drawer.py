@@ -7,6 +7,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gtk, Pango
 
+from ulum.utils.helper import parse_phase_marker
+
 
 def _copy_text_to_clipboard(text: str) -> bool:
     """Safely copy text to the default clipboard, tolerating headless environments."""
@@ -27,6 +29,7 @@ class OperationDrawer:
     """Encapsulates the non-blocking Gtk.Revealer drawer for streaming commands."""
 
     def __init__(self, on_cancel: Callable[[], None]) -> None:
+        self.current_phase: Optional[str] = None
         self.revealer = Gtk.Revealer()
         self.revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
         self.revealer.set_reveal_child(False)
@@ -108,6 +111,7 @@ class OperationDrawer:
         return (adj.get_value() + adj.get_page_size()) >= (adj.get_upper() - 24)
 
     def start(self, title: str) -> None:
+        self.current_phase = None
         self.log_buffer.set_text("")
         self.lbl_title.set_text(title)
         self.progress.remove_css_class("error")
@@ -124,6 +128,18 @@ class OperationDrawer:
         self.log_buffer.insert(end_iter, line + "\n")
         if should_scroll:
             self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0.0, 1.0)
+        marker = parse_phase_marker(line)
+        if marker is not None:
+            kind, src, code = marker
+            label = src.upper()
+            if kind == "phase":
+                self.current_phase = src
+                self.progress.set_text(f"Updating {label}...")
+            elif code == 0:
+                self.progress.set_text(f"{label} complete")
+            else:
+                self.progress.set_text(f"{label} failed (exit {code})")
+            return
         stripped = line.strip()
         if stripped:
             short = stripped[:90] + ("…" if len(stripped) > 90 else "")

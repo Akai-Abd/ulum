@@ -4,6 +4,7 @@ Only fixed package-management, kernel-purge, lock-repair, and verified self-upda
 actions are accepted. No arbitrary shell or flag injection is permitted.
 """
 import errno
+import json
 import os
 import pwd
 import re
@@ -69,6 +70,45 @@ _DEB822_MULTILINE_KEYS = frozenset({
 _FUSER_PID_RE = re.compile(r"^(\d+)[cefrumF]*$")
 _MAX_APT_SOURCE_BYTES = 1024 * 1024
 _MAX_DEB_BYTES = 100 * 1024 * 1024
+_MAX_BATCH_MANIFEST_BYTES = 65536
+_MAX_BATCH_STEPS = 32
+_BATCH_DISALLOWED_ACTIONS = frozenset({
+    "batch-update",
+    "repo-copy",
+    "deb-install",
+    "rm-stale-lock",
+    "snap-clean-cache",
+    "clear-crash-reports",
+})
+_BATCH_PHASE_SOURCES = {
+    "apt-update": "apt",
+    "apt-upgrade": "apt",
+    "apt-remove": "apt",
+    "apt-purge": "apt",
+    "apt-fix-broken": "apt",
+    "apt-autoremove": "apt",
+    "apt-autoclean": "apt",
+    "apt-purge-rc": "apt",
+    "apt-mark-auto": "apt",
+    "dpkg-configure": "apt",
+    "kernel-purge": "apt",
+    "dnf-upgrade": "dnf",
+    "dnf-remove": "dnf",
+    "pacman-upgrade": "pacman",
+    "pacman-remove": "pacman",
+    "snap-refresh": "snap",
+    "snap-remove": "snap",
+    "snap-remove-revision": "snap",
+    "snap-revert": "snap",
+    "flatpak-system-update": "flatpak",
+    "flatpak-system-update-commit": "flatpak",
+    "flatpak-system-uninstall": "flatpak",
+    "flatpak-system-uninstall-unused": "flatpak",
+    "fwupd-refresh": "fwupd",
+    "fwupd-update": "fwupd",
+}
+_PHASE_START_RE = re.compile(r"^\[ULUM_PHASE:([A-Za-z0-9_-]+)\]$")
+_PHASE_DONE_RE = re.compile(r"^\[ULUM_PHASE_DONE:([A-Za-z0-9_-]+):(-?\d+)\]$")
 _DPKG_FORCE_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 _ENV_SAFE = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}
 _ALLOWED_LOCK_FILES = frozenset({
@@ -506,6 +546,9 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
     action = argv[0]
     rest = list(argv[1:])
 
+    if action == "batch-update":
+        return None, {}, "batch-update cannot be nested or resolved as a direct sub-command."
+
     if action == "apt-update":
         if rest:
             return None, {}, "apt-update accepts no extra arguments."
@@ -914,7 +957,105 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             if len(refs) == 1 and _PKG_ID_RE.match(refs[0]) and not refs[0].startswith("-"):
                 return ["flatpak-system-uninstall", refs[0]]
 
+    if prog == "ulum-helper" and cmd[0] in ("ulum-helper", "/usr/bin/ulum-helper"):
+        if len(args) == 2 and args[0] == "batch-update":
+            steps, _ = validate_batch_manifest(args[1])
+            if steps is not None:
+                return ["batch-update", args[1]]
+
     return None
+
+
+def _batch_phase_name(action: str) -> str:
+    return _BATCH_PHASE_SOURCES.get(action) or action.split("-", 1)[0]
+
+
+def parse_phase_marker(line: str) -> Optional[Tuple[str, str, Optional[int]]]:
+    """Parse [ULUM_PHASE:<src>] or [ULUM_PHASE_DONE:<src>:<exit_code>].
+
+    Returns ('phase', source, None), ('phase_done', source, exit_code), or None.
+    """
+    stripped = line.strip()
+    m_start = _PHASE_START_RE.match(stripped)
+    if m_start:
+        return ("phase", m_start.group(1), None)
+    m_done = _PHASE_DONE_RE.match(stripped)
+    if m_done:
+        return ("phase_done", m_done.group(1), int(m_done.group(2)))
+    return None
+
+
+def validate_batch_manifest(raw_json: str) -> Tuple[Optional[List[List[str]]], str]:
+    """Validate a batch-update JSON manifest against size, count, and allow-list rules."""
+    if not isinstance(raw_json, str):
+        return None, "Batch manifest must be a JSON string."
+    if len(raw_json) > _MAX_BATCH_MANIFEST_BYTES or len(raw_json.encode("utf-8")) > _MAX_BATCH_MANIFEST_BYTES:
+        return None, "Batch manifest exceeds maximum allowed size of 64 KB."
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError, RecursionError) as exc:
+        return None, f"Invalid batch manifest JSON: {exc}"
+    if not isinstance(parsed, list):
+        return None, "Batch manifest root must be a JSON array."
+    if not parsed:
+        return None, "Batch manifest must contain at least one action."
+    if len(parsed) > _MAX_BATCH_STEPS:
+        return None, f"Batch manifest exceeds maximum of {_MAX_BATCH_STEPS} steps."
+
+    validated: List[List[str]] = []
+    for idx, step in enumerate(parsed):
+        if not isinstance(step, list) or not step:
+            return None, f"Batch step {idx} must be a non-empty array."
+        if not all(isinstance(tok, str) and tok != "" and "\x00" not in tok for tok in step):
+            return None, f"Batch step {idx} contains an invalid token."
+        action = step[0]
+        if action in _BATCH_DISALLOWED_ACTIONS:
+            if action == "batch-update":
+                return None, f"Batch step {idx} rejected: nested batch-update is not allowed."
+            return None, f"Batch step {idx} rejected: action {action!r} is not allowed in batch-update."
+        cmd, _env, err = resolve_helper_command(step)
+        if cmd is None:
+            return None, f"Batch step {idx} rejected: {err}"
+        if not cmd or cmd[0] == "__internal__":
+            return None, f"Batch step {idx} rejected: internal action {action!r} is not allowed in batch-update."
+        validated.append(list(step))
+
+    return validated, ""
+
+
+def _exec_batch_update(rest: Sequence[str]) -> int:
+    if len(rest) != 1:
+        sys.stderr.write("ulum-helper rejected request: batch-update expects exactly one JSON manifest argument.\n")
+        return 2
+    steps, err = validate_batch_manifest(rest[0])
+    if steps is None:
+        sys.stderr.write(f"ulum-helper rejected request: {err}\n")
+        return 2
+
+    for step in steps:
+        phase = _batch_phase_name(step[0])
+        cmd, extra_env, step_err = resolve_helper_command(step)
+        if cmd is None or not cmd or cmd[0] == "__internal__":
+            sys.stderr.write(f"ulum-helper rejected request: {step_err or 'disallowed batch action'}\n")
+            print(f"[ULUM_PHASE:{phase}]", flush=True)
+            print(f"[ULUM_PHASE_DONE:{phase}:2]", flush=True)
+            return 2
+
+        print(f"[ULUM_PHASE:{phase}]", flush=True)
+        if not shutil.which(cmd[0]):
+            sys.stderr.write(f"ulum-helper error: binary not found: {cmd[0]}\n")
+            print(f"[ULUM_PHASE_DONE:{phase}:127]", flush=True)
+            return 127
+
+        # Fresh env copy per step so one action's extra_env cannot leak into another.
+        full_env = os.environ.copy()
+        full_env.update(extra_env)
+        proc = subprocess.run(cmd, env=full_env)
+        print(f"[ULUM_PHASE_DONE:{phase}:{proc.returncode}]", flush=True)
+        if proc.returncode != 0:
+            return proc.returncode
+
+    return 0
 
 
 def _exec_repo_copy(rest: Sequence[str]) -> int:
@@ -1052,6 +1193,8 @@ def _exec_clear_crash_reports(rest: Sequence[str]) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "batch-update":
+        return _exec_batch_update(raw_args[1:])
     if raw_args and raw_args[0] == "repo-copy":
         return _exec_repo_copy(raw_args[1:])
     if raw_args and raw_args[0] == "deb-install":
