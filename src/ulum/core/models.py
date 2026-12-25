@@ -11,6 +11,10 @@ class SourceType(str, Enum):
     SNAP = "snap"
     APPIMAGE = "appimage"
     FWUPD = "fwupd"
+    PIPX = "pipx"
+    UV = "uv"
+    NPM = "npm"
+    CARGO = "cargo"
 
 class ScopeType(str, Enum):
     SYSTEM = "system"

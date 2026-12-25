@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ulum.adapters.apt import AptAdapter
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.base import BaseAdapter
+from ulum.adapters.devtools import CargoAdapter, NpmGlobalAdapter, PipxAdapter, UvToolAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
 from ulum.adapters.fwupd import FwupdAdapter
 from ulum.adapters.snap import SnapAdapter
@@ -126,6 +127,10 @@ class Orchestrator:
             "snap": SnapAdapter(),
             "appimage": AppImageAdapter(),
             "fwupd": FwupdAdapter(),
+            "pipx": PipxAdapter(),
+            "uv": UvToolAdapter(),
+            "npm": NpmGlobalAdapter(),
+            "cargo": CargoAdapter(),
         }
         self._last_download_summary: Optional[Dict[str, Any]] = None
         self._last_health_diff: Optional[Dict[str, Any]] = None

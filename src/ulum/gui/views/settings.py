@@ -27,6 +27,7 @@ def build_settings_view(win: "MainWindow") -> None:
         description="Choose which package managers are included in scans and updates.",
     )
     enabled = set(win.config.enabled_adapters)
+    win._suppress_adapter_saves = True
     win._adapter_switches: Dict[str, Adw.SwitchRow] = {}
     for key in ("apt", "flatpak", "snap", "appimage", "fwupd"):
         title = {
@@ -42,6 +43,24 @@ def build_settings_view(win: "MainWindow") -> None:
         row.connect("notify::active", win._on_adapter_toggled, key)
         sources_group.add(row)
         win._adapter_switches[key] = row
+
+    win.devtools_expander_row = Adw.ExpanderRow(
+        use_markup=False,
+        title="Developer Tools",
+        subtitle="Optional user-space toolchains (no administrator password required)",
+    )
+    win.devtools_expander_row.set_expanded(False)
+    for key in ("pipx", "uv", "npm", "cargo"):
+        row = Adw.SwitchRow(
+            use_markup=False,
+            title=key,
+            subtitle=ADAPTER_DESCRIPTIONS[key],
+        )
+        row.set_active(key in enabled)
+        row.connect("notify::active", win._on_adapter_toggled, key)
+        win.devtools_expander_row.add_row(row)
+        win._adapter_switches[key] = row
+    sources_group.add(win.devtools_expander_row)
     win._suppress_adapter_saves = False
     page.add(sources_group)
 

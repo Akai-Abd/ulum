@@ -77,6 +77,10 @@ ADAPTER_DESCRIPTIONS = {
     "snap": "Containerized Snap packages managed by snapd",
     "appimage": "Standalone AppImage binaries in ~/Applications and ~/Downloads",
     "fwupd": "System and peripheral firmware via LVFS/fwupd (AC power and reboot required)",
+    "pipx": "Isolated Python CLI applications installed via pipx (user-space)",
+    "uv": "Python CLI tools installed via uv tool (user-space)",
+    "npm": "Global Node.js packages installed via npm -g (user-space)",
+    "cargo": "Rust binaries installed via cargo install (read-only without cargo-update)",
 }
 
 
