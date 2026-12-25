@@ -1,12 +1,12 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.10.0  
-**Status:** Release v0.10.0 (Complete Desktop Maintenance: `fwupd` firmware adapter with AC/battery guard, expanded system cleanup & Flatpak runtime attribution, cross-source duplicate detection, GPG keyring & APT repo manager, CVE/USN links & Flatpak permissions tab, offline source backoff & emergency TTY `ulum repair` — **464/464 tests passing, 4 warnings**)  
-**Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
-**Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
+**Document version:** 1.0.0  
+**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **625/625 tests passing, 4 warnings**)  
+**Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
+**Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
-**Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI)
+**Proposed command:** `ulum` (CLI) / `ulum-gui` (GUI) / `ulum-tray` (Tray)
 
 ---
 
@@ -75,14 +75,14 @@ The initial product will not:
 
 ### 5.2 Distribution support plan
 
-| Distribution | Priority | Initial support expectation |
+| Distribution | Tier / Priority | Support expectation |
 |---|---|---|
-| Linux Mint 22–22.x | Primary | Supported in `SUPPORTED_DISTROS` via family pattern (`"22*"`) |
-| Ubuntu 24.04–24.04.x LTS | Primary | Supported in `SUPPORTED_DISTROS` via family pattern (`"24.04*"`) |
+| Linux Mint `22*` | Tier 1 (`tier1`) | Full support (`DebianAptBackend`: APT, kernel cleanup, repo doctor, `reboot-required`) |
+| Ubuntu `24.04*` LTS | Tier 1 (`tier1`) | Full support (`DebianAptBackend`: APT, kernel cleanup, repo doctor, `reboot-required`) |
+| Fedora `41*` / `42*` | Tier 2 (`tier2`) | Supported (`FedoraDnfBackend` / `DnfAdapter`: `dnf5` preferred, `dnf` fallback, `needs-restarting -r`, `versionlock` holds) |
+| Arch, EndeavourOS, Manjaro, CachyOS | Tier 2 (`tier2`) | Supported (`ArchPacmanBackend` / `PacmanAdapter`: `checkupdates` safe checks, read-only AUR `pacman -Qm`, `IgnorePkg` holds, `/usr/lib/modules` reboot check) |
 | Ubuntu 26.04 LTS | Later validation | Compatibility testing before claiming support |
-| Debian 12/13 | Secondary | APT adapter validation |
-| Fedora | Future | DNF adapter |
-| Arch Linux | Future | Pacman adapter |
+| Debian 12/13 | Secondary | Mapped to `DebianAptBackend` (not listed in `SUPPORTED_DISTROS` yet) |
 | openSUSE | Future | Zypper adapter |
 
 ULUM must detect unsupported distributions and explain which features are unavailable. It must not assume that every Debian-derived distribution has identical package-manager behavior.
@@ -181,9 +181,9 @@ Limitations:
 - Do not recursively delete `/opt`, `/usr/local`, home directories, or other broad paths.
 - Do not overwrite or remove unknown binaries automatically.
 
-### 6.6 Future adapters
+### 6.6 Additional v1.0.0 & future adapters
 
-Potential future adapters include DNF, Pacman, Zypper, Homebrew on Linux, language-specific package tools, and other distribution-specific systems. Each requires independent compatibility and safety testing before being marked supported.
+Fedora (`DnfAdapter` / `dnf5`/`dnf`), Arch (`PacmanAdapter` / `pacman`/`checkupdates`, with read-only AUR `pacman -Qm` listing), and opt-in user-space developer tool adapters (`pipx`, `uv`, `npm`, `cargo` — disabled by default, zero `pkexec`) shipped in **v1.0.0** (see §7.28). Remaining future candidates include Zypper (openSUSE) and Homebrew on Linux, each requiring independent compatibility and safety testing before being marked supported.
 
 ## 7. Core product features
 
@@ -532,15 +532,42 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Added persistent exponential backoff (`60s` base, `3600s` max) stored under `source_backoff_state` in SQLite `settings` for transient offline/timeout adapter errors (`_is_offline_or_timeout_error()`), skipping backed-off sources in `check_updates_detailed()` and clearing state on success.
   - Added `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` for emergency TTY recovery, summarizing recent `operation_history` entries, snapshot guidance, and interactive allow-listed repair steps (`dpkg --configure -a`, `apt-get install -f -y`, `snap revert`) with exception handling and audit logging.
 
+### 7.28 Universal platform architecture, batch updates, tray & canonical identity (v1.0.0)
+
+- **`DistroBackend` Protocol & Multi-Distro Support Tiers (`src/ulum/core/backend.py`, `src/ulum/core/system.py`, `src/ulum/core/orchestrator.py`, `src/ulum/doctor/health.py`)**:
+  - Added `@runtime_checkable` `DistroBackend` Protocol (`name`, `primary_source`, `get_reboot_status()`, `get_native_holds()`, `get_lock_files()`, `supports_kernel_cleanup()`, `supports_repo_doctor()`) with `detect_backend()` fallback to `DebianAptBackend`.
+  - Formalized `SUPPORTED_DISTROS` and `DISTRO_TIERS`: **Tier 1** (`linuxmint 22*`, `ubuntu 24.04*`) and **Tier 2** (`fedora 41*/42*`, `arch *`, `endeavouros *`, `manjaro *`, `cachyos *`).
+  - Extended `detect_package_managers()` with `dnf` (`dnf5`/`dnf`) and `pacman` detection.
+- **Fedora DNF5 / DNF Backend & Adapter (`src/ulum/adapters/dnf.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**:
+  - Prefers `dnf5` on Fedora 41+ with `dnf` fallback, handles `check-update` exit code `100` (updates available) cleanly, parses update advisories and RPM NEVRA names/arches, and exposes `needs-restarting -r` reboot status plus read-only `versionlock` holds in `FedoraDnfBackend`.
+  - Added allow-listed `ulum-helper` actions `dnf-upgrade` and `dnf-remove` (validated via `_DNF_PKG_RE`).
+- **Arch Pacman Backend & Adapter (`src/ulum/adapters/pacman.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**:
+  - Checks updates strictly via `checkupdates` (`pacman-contrib`); never runs `pacman -Sy` as a side effect of checking (emits an informative notice when `checkupdates` is missing to prevent partial upgrades).
+  - Lists installed packages via `pacman -Q`, detects foreign/AUR packages via `pacman -Qm` as read-only (`update_supported=False`), validates `package_id` before CLI calls, reads `IgnorePkg` holds from `/etc/pacman.conf`, detects pending reboots when `/usr/lib/modules/<uname -r>` is absent, and adds `/var/lib/pacman/db.lck` to `_ALLOWED_LOCK_FILES`.
+  - Added allow-listed `ulum-helper` actions `pacman-upgrade` and `pacman-remove` (validated via `_PACMAN_PKG_RE`).
+- **Opt-In User-Space Developer Tool Adapters (`src/ulum/adapters/devtools.py`, `src/ulum/core/models.py`, `src/ulum/core/orchestrator.py`, `src/ulum/gui/views/settings.py`, `src/ulum/gui/widgets.py`)**:
+  - Added `SourceType.PIPX`, `SourceType.UV`, `SourceType.NPM`, and `SourceType.CARGO` (`PipxAdapter`, `UvToolAdapter`, `NpmGlobalAdapter`, `CargoAdapter`), strictly unprivileged (`require_root=False`, zero `pkexec`) and disabled by default in `UlumConfig.enabled_adapters`.
+  - `CargoAdapter` lists installed crates read-only and skips upgrades when `cargo-install-update` (`cargo-update`) is absent. `UvToolAdapter` exposes inventory/upgrade/uninstall while returning `[]` on `check_updates()` because `uv` lacks a non-mutating outdated check.
+  - Added a collapsible **Developer Tools** `Adw.ExpanderRow` (collapsed by default) inside GUI Settings.
+- **Single-Session `ulum-helper batch-update` & Phase Streaming (`src/ulum/utils/helper.py`, `src/ulum/core/orchestrator.py`, `src/ulum/gui/drawer.py`)**:
+  - Added `validate_batch_manifest()` and `_exec_batch_update()` enforcing a 64 KB UTF-8 cap (`_MAX_BATCH_MANIFEST_BYTES = 65536`), max 32 steps (`_MAX_BATCH_STEPS = 32`), rejection of nested `batch-update` and disallowed actions (`repo-copy`, `deb-install`, `rm-stale-lock`, `snap-clean-cache`, `clear-crash-reports`), and per-step `resolve_helper_command()` validation (failing with exit code `2` before running any sub-command).
+  - Emits `[ULUM_PHASE:<src>]` and `[ULUM_PHASE_DONE:<src>:<exit_code>]` markers with a fresh environment copy per step; `Orchestrator.execute_updates_batch()` routes privileged updates (`apt`, `dnf`, `pacman`, `snap`, `flatpak`, `fwupd`) through one Polkit session while keeping user-scope Flatpak/dev tools unprivileged, and `OperationDrawer.append_line()` updates live phase status text (`Updating <SRC>...` / `<SRC> complete` / `<SRC> failed (exit N)`).
+- **Pure `Gio.DBus` `StatusNotifierItem` Tray Indicator (`src/ulum/gui/tray.py`, `pyproject.toml`, `scripts/build_deb.sh`)**:
+  - Implemented `ulum-tray` (`ulum.gui.tray:run_tray`) directly over `Gio.DBus` (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`) with zero `libayatana-appindicator` runtime dependency.
+  - Exposes **Check Now**, **Install Security Updates** (launches `ulum-gui` so confirmation dialogs stay intact), **Open ULUM**, **Reboot Required**, and **Quit**, refreshes asynchronously every 300 s and on `AboutToShow`, reaps child processes via `child_watch`, tracks reboot attention icons, and exits `0` cleanly when D-Bus or `org.kde.StatusNotifierWatcher` is absent.
+- **Canonical Multi-Arch Flatpak Identity & Optional `python3-apt` Fast Path (`src/ulum/adapters/flatpak.py`, `src/ulum/adapters/apt.py`, `src/ulum/removal/leftovers.py`, `src/ulum/core/duplicates.py`, `src/ulum/db/repository.py`)**:
+  - Added optional `arch` and `branch` fields to `ApplicationRecord`, qualifying multi-arch Flatpak installs as `app_id/arch/branch` (keeping single-arch stable installs unchanged and non-stable single-arch as `app_id//branch`) and normalizing refs across `leftovers.py` and `duplicates.py`.
+  - Added optional `AptAdapter(use_python_apt=True)` fast path inspecting security origins (`_is_security_version`) and phasing percentages (`_extract_phasing_note`) with transparent fallback to CLI subprocesses when `python3-apt` is unavailable or fails.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
+Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` and `ulum-tray` launchers):
 
 | Command | Purpose |
 |---|---|
-| `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.10.0`) |
-| `ulum sources` | Show detected package managers and availability |
+| `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (optional tray via `ulum-tray`) |
+| `ulum version` | Show ULUM version (`1.0.0`) |
+| `ulum sources` | Show detected package managers (`apt`, `dnf`, `pacman`, `flatpak`, `snap`, `appimage`, `fwupd`, plus opt-in `pipx`, `uv`, `npm`, `cargo`) and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, offline source backoff, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
 | `ulum list [--updates] [--source <src>] [--security-only] [--json]` | List installed application records or pending updates (table or JSON) |
@@ -688,7 +715,7 @@ Never manually delete shared libraries or assume a dependency is unused based on
 Security is a release-blocking requirement.
 
 1. Run discovery and read-only operations without root whenever possible.
-2. Run the desktop GUI unprivileged as the normal user (native Wayland and theme compatibility) and request elevated privileges through PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary (`org.ulum.pkexec.policy`, strictly validated allow-listed actions including `apt-*`, `dpkg-configure`, `snap-*`, `flatpak-system-*`, `fwupd-*`, `journal-vacuum`, `clear-crash-reports`, `rm-stale-lock`, `repo-copy`, `kernel-purge`, `snapshot-create`, `deb-install`) — no root GUI or `xhost +SI:localuser:root`.
+2. Run the desktop GUI unprivileged as the normal user (native Wayland and theme compatibility) and request elevated privileges through PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary (`org.ulum.pkexec.policy`, strictly validated allow-listed actions including `batch-update`, `apt-*`, `dnf-*`, `pacman-*`, `dpkg-configure`, `snap-*`, `flatpak-system-*`, `fwupd-*`, `journal-vacuum`, `clear-crash-reports`, `rm-stale-lock`, `repo-copy`, `kernel-purge`, `snapshot-create`, `deb-install`) — no root GUI or `xhost +SI:localuser:root`.
 3. Automatically resolve invoking user context (`PKEXEC_UID` / `SUDO_USER`) when CLI commands are elevated so processes preserve and update the user's local inventory database (`~/.local/share/ulum/ulum.db`) and configuration rather than isolating state to `/root`.
 4. Never collect or store the user's sudo password.
 5. Use subprocess argument arrays; do not construct shell commands from untrusted input.
@@ -780,7 +807,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (464 tests across 32 modules) |
+| Testing | Pytest (625 tests across 39 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -1026,21 +1053,21 @@ The TUI is optional. Every core operation must remain available from the CLI.
 ├── scripts/
 │   └── build_deb.sh
 ├── src/ulum/
-│   ├── __init__.py                # Package version (__version__ = "0.10.0")
+│   ├── __init__.py                # Package version (__version__ = "1.0.0")
 │   ├── main.py
-│   ├── adapters/                  # base.py, apt.py, flatpak.py, snap.py, appimage.py, fwupd.py
+│   ├── adapters/                  # base.py, apt.py, dnf.py, pacman.py, flatpak.py, snap.py, appimage.py, fwupd.py, devtools.py
 │   ├── cli/                       # app.py (24 commands), display.py
-│   ├── core/                      # config.py, duplicates.py, health_diff.py, models.py, orchestrator.py, preflight.py, system.py
+│   ├── core/                      # backend.py, config.py, duplicates.py, health_diff.py, models.py, orchestrator.py, preflight.py, system.py
 │   ├── db/                        # database.py, migrations.py (v5), repository.py
 │   ├── doctor/                    # __init__.py, health.py, keyring.py, repos.py
-│   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, widgets.py, window.py, views/
+│   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, tray.py, widgets.py, window.py, views/
 │   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py, system_cleanup.py
 │   └── utils/                     # fs.py, helper.py, logging.py, oplock.py, process.py, self_update.py
-├── tests/                         # Automated test suite (464 tests)
+├── tests/                         # Automated test suite (625 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests
-│   └── unit/                      # 31 unit modules, 457 tests
+│   └── unit/                      # 38 unit modules, 619 tests
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── LICENSE
@@ -1217,9 +1244,11 @@ All destructive logic must be tested with temporary directories and mocked packa
 - [x] Security update prioritization (`--security-only`, APT-only in v0.4+).
 - [x] Self-update rollback assistance (`dpkg-repack` `.deb` archives via `ulum self-update --rollback`).
 - [ ] Optional filesystem snapshot integration (decoupled from default update workflow).
-- [ ] Fedora, Arch, and openSUSE adapters (DNF, Pacman, Zypper).
-- [ ] More application-specific updater integrations.
-- [ ] System tray notifications.
+- [x] Fedora and Arch adapters (`DnfAdapter` / `dnf5`/`dnf`, `PacmanAdapter` / `pacman`/`checkupdates`).
+- [ ] openSUSE adapter (Zypper).
+- [x] Opt-in user-space developer tool adapters (`pipx`, `uv`, `npm`, `cargo`).
+- [ ] Additional application-specific updater integrations.
+- [x] System tray indicator (`ulum-tray` via pure `Gio.DBus` `StatusNotifierItem`).
 - [ ] Exportable inventory, update, and removal reports.
 - [ ] Repository/source management with separate safety and trust requirements.
 

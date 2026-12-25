@@ -9,10 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.0.0] - 2026-12-25
+
+### ✨ Added
+
+- **`DistroBackend` Protocol & Multi-Distro Support Tiers (`src/ulum/core/backend.py`, `src/ulum/core/system.py`, `src/ulum/core/orchestrator.py`, `src/ulum/doctor/health.py`)**: Added `@runtime_checkable` `DistroBackend` with `DebianAptBackend` (Tier 1: `linuxmint 22*`, `ubuntu 24.04*`), `FedoraDnfBackend` (Tier 2: `fedora 41*/42*`), and `ArchPacmanBackend` (Tier 2: `arch`, `endeavouros`, `manjaro`, `cachyos`), delegating reboot checks, native package holds, lock paths, and diagnostic capabilities through `detect_backend()`. Exposed `DISTRO_TIERS` and added `dnf`/`pacman` to `detect_package_managers()`.
+- **Fedora DNF5 / DNF Adapter (`src/ulum/adapters/dnf.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**: Added `DnfAdapter` preferring `dnf5` with `dnf` fallback, exit-code-`100` `check-update` parsing, advisory/RPM NEVRA handling, `needs-restarting -r` reboot detection, read-only `versionlock` holds, and allow-listed `ulum-helper` actions `dnf-upgrade` and `dnf-remove` (`_DNF_PKG_RE`).
+- **Arch Pacman Adapter with Safe `checkupdates` & Read-Only AUR (`src/ulum/adapters/pacman.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**: Added `PacmanAdapter` using `checkupdates` (`pacman-contrib`) without ever running `pacman -Sy` as a side effect of checking, flagging foreign/AUR packages from `pacman -Qm` as read-only (`update_supported=False`), reading `IgnorePkg` holds from `/etc/pacman.conf`, detecting pending reboots when `/usr/lib/modules/<uname -r>` is missing, adding `/var/lib/pacman/db.lck` to `_ALLOWED_LOCK_FILES`, and adding allow-listed `ulum-helper` actions `pacman-upgrade` and `pacman-remove` (`_PACMAN_PKG_RE`).
+- **Opt-In User-Space Developer Tool Adapters (`src/ulum/adapters/devtools.py`, `src/ulum/core/models.py`, `src/ulum/core/orchestrator.py`, `src/ulum/gui/views/settings.py`, `src/ulum/gui/widgets.py`)**: Added `SourceType.{PIPX,UV,NPM,CARGO}` with strictly unprivileged (`require_root=False`, zero `pkexec`) `PipxAdapter`, `UvToolAdapter`, `NpmGlobalAdapter`, and `CargoAdapter` (disabled by default; `CargoAdapter` stays read-only and is skipped in bulk updates when `cargo-install-update` is absent), plus a collapsed-by-default **Developer Tools** `Adw.ExpanderRow` in GUI Settings.
+- **Single-Session `ulum-helper batch-update` & Phase Streaming (`src/ulum/utils/helper.py`, `src/ulum/core/orchestrator.py`, `src/ulum/gui/drawer.py`)**: Added `validate_batch_manifest()` and `_exec_batch_update()` enforcing a 64 KB UTF-8 cap, max 32 steps, rejection of nested `batch-update`, disallowed actions (`repo-copy`, `deb-install`, `rm-stale-lock`, `snap-clean-cache`, `clear-crash-reports`), and non-allow-listed sub-actions before execution, emitting `[ULUM_PHASE:<src>]` / `[ULUM_PHASE_DONE:<src>:<exit_code>]` markers. Added `Orchestrator.execute_updates_batch()` and `OperationDrawer` phase progress tracking.
+- **Pure `Gio.DBus` `StatusNotifierItem` Tray Indicator (`src/ulum/gui/tray.py`, `pyproject.toml`, `scripts/build_deb.sh`)**: Added `ulum-tray` (`ulum.gui.tray:run_tray`) with zero `libayatana-appindicator` runtime dependency, `com.canonical.dbusmenu` menu (**Check Now**, **Install Security Updates** opening `ulum-gui` so confirmation dialogs stay intact, **Open ULUM**, **Reboot Required**, **Quit**), 300 s async refresh + `AboutToShow` deduplication, child reaping, reboot attention icon tracking, and graceful exit `0` when D-Bus or `org.kde.StatusNotifierWatcher` is absent.
+- **Canonical Multi-Arch Flatpak Identity & Optional `python3-apt` Fast Path (`src/ulum/adapters/flatpak.py`, `src/ulum/adapters/apt.py`, `src/ulum/removal/leftovers.py`, `src/ulum/core/duplicates.py`, `src/ulum/db/repository.py`)**: Added `arch` and `branch` fields to `ApplicationRecord`, qualifying multi-arch Flatpak installs as `app_id/arch/branch` (keeping single-arch stable unchanged), normalizing multi-arch refs in `leftovers.py` and `duplicates.py`, and adding `AptAdapter(use_python_apt=True)` with transparent CLI fallback when `python3-apt` is unavailable or fails.
+
+### 🔄 Changed
+
+- **Version Bump (`pyproject.toml`, `src/ulum/__init__.py`, `tests/unit/test_v100_tray.py`)**: Bumped package version from `0.10.0` to `1.0.0`.
+
 ### 🔧 Fixed
 
 - **Concurrent SQLite Init/Migration Race & Lingering GUI Test Threads (`src/ulum/db/database.py`, `src/ulum/db/migrations.py`, `src/ulum/gui/window.py`, `tests/unit/test_db.py`, `tests/unit/test_audit_fixes_9_to_18.py`, `tests/unit/test_review_regressions.py`, `tests/unit/test_v090_foundations.py`, `tests/unit/test_ux_polkit_and_notifications.py`, `tests/unit/test_uninstall_and_db_fixes.py`)**: Serialized `run_migrations()` with `_MIGRATION_LOCK` + `BEGIN IMMEDIATE` (re-checking `PRAGMA user_version` after locking), replaced `conn.executescript()` with transactional `conn.execute()` calls, backed up via a separate read-only connection when inside `BEGIN IMMEDIATE` to prevent self-deadlock, retried transient `PRAGMA journal_mode=WAL` lock races in `init_db()` (closing `conn` on failure), guarded `MainWindow._refresh_home_async()` with `self._is_destroyed`, and isolated 5 GUI tests that previously left background `MainWindow` threads running.
-- **Test Suite**: Expanded from **463** to **464 passed, 4 warnings** (added `test_run_migrations_is_safe_under_concurrent_init_db` in `tests/unit/test_db.py`).
+- **Review Hardening Across v1.0.0 Subsystems (`src/ulum/adapters/{pacman,devtools,apt,flatpak}.py`, `src/ulum/core/{orchestrator,duplicates}.py`, `src/ulum/removal/leftovers.py`, `src/ulum/utils/helper.py`, `src/ulum/gui/tray.py`)**: Validated `package_id` before `pacman` CLI calls, skipped read-only `cargo` during bulk updates, hardened batch-update manifest/scope enforcement (user-only Flatpak unprivileged batch items and fallback), normalized multi-arch Flatpak IDs in leftovers/duplicates, improved `python3-apt` parity, and resolved tray D-Bus race, icon, child reaping, async refresh, and safety prompt findings.
+- **Test Suite**: Expanded from **463** (`v0.10.0`) / **464** (post-SQLite-fix) to **625 passed, 4 warnings** across **39** test modules (added 161 new tests: 10 in `test_v100_backend.py`, 15 in `test_v100_dnf.py`, 17 in `test_v100_pacman.py`, 13 in `test_v100_devtools.py`, 73 in `test_v100_batch_helper.py`, 19 in `test_v100_tray.py`, 12 in `test_v100_identity_and_pyapt.py`, plus 1 in `test_leftovers.py` and 1 in `test_v0100_duplicates.py`).
+
+### 🔒 Security
+
+- **Minimal Privilege Surface in `batch-update` & `ulum-tray`**: `batch-update` enforces strict JSON UTF-8 size/step bounds, per-step fresh environments, and zero nested or unallow-listed actions; developer tool adapters never invoke `pkexec`; and `ulum-tray` routes **Install Security Updates** to `ulum-gui` so confirmation dialogs and safety warnings cannot be bypassed.
 
 ---
 
