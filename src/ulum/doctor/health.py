@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ulum import __version__
+from ulum.core.backend import detect_backend
 from ulum.core.config import load_config
-from ulum.core.system import detect_package_managers, get_reboot_status, get_system_info
+from ulum.core.system import detect_package_managers, get_system_info
 from ulum.db.database import get_db_path, init_db
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.db.repository import Repository
@@ -86,14 +87,16 @@ class SystemDoctor:
 
     @classmethod
     def check_package_managers(cls) -> HealthCheckResult:
+        backend = detect_backend()
+        primary = backend.primary_source
         mgrs = detect_package_managers()
         avail = [name.upper() for name, ok in mgrs.items() if ok]
         if not avail:
             status = "fail"
             msg = "No package managers detected on this system"
-        elif not mgrs.get("apt", False):
+        elif not mgrs.get(primary, False):
             status = "warn"
-            msg = f"Available: {', '.join(avail)} (APT missing on Debian/Ubuntu base)"
+            msg = f"Available: {', '.join(avail)} ({primary.upper()} missing on {backend.name} base)"
         else:
             status = "ok"
             msg = f"Available: {', '.join(avail)}"
@@ -108,6 +111,16 @@ class SystemDoctor:
 
     @classmethod
     def check_repositories(cls, live_network: bool = False) -> HealthCheckResult:
+        backend = detect_backend()
+        if not backend.supports_repo_doctor():
+            return HealthCheckResult(
+                name="repositories",
+                title="Repository Health",
+                status="ok",
+                message=f"Repository diagnostics not applicable for {backend.name} backend",
+                details={"supported": False, "backend": backend.name},
+            )
+
         sources_list = Path("/etc/apt/sources.list")
         sources_dir = Path("/etc/apt/sources.list.d")
 
@@ -246,8 +259,9 @@ class SystemDoctor:
             total_mb = 0.0
             free_pct = 0.0
 
+        backend = detect_backend()
         booted_kernel = KernelCleaner.get_running_kernel()
-        kernels = KernelCleaner.list_kernel_packages()
+        kernels = KernelCleaner.list_kernel_packages() if backend.supports_kernel_cleanup() else []
         installed_images = [
             k for k in kernels
             if k.get("package", "").startswith("linux-image-")
@@ -255,7 +269,7 @@ class SystemDoctor:
         ]
         kernel_count = len(installed_images) if installed_images else len(kernels)
 
-        reboot_info = get_reboot_status()
+        reboot_info = backend.get_reboot_status()
         reboot_note = ""
         if reboot_info["required"]:
             pkg_hint = f" ({', '.join(reboot_info['packages'][:4])})" if reboot_info["packages"] else ""
@@ -378,12 +392,7 @@ class SystemDoctor:
 
     @classmethod
     def check_locks(cls) -> HealthCheckResult:
-        lock_files = [
-            Path("/var/lib/dpkg/lock-frontend"),
-            Path("/var/lib/dpkg/lock"),
-            Path("/var/lib/apt/lists/lock"),
-            Path("/var/cache/apt/archives/lock"),
-        ]
+        lock_files = [Path(p) for p in detect_backend().get_lock_files()]
 
         active_holders: List[Dict[str, Any]] = []
         stale_locks: List[Dict[str, Any]] = []
@@ -575,12 +584,7 @@ class SystemDoctor:
     @classmethod
     def repair_stale_locks(cls) -> Dict[str, Any]:
         """Safely cleans stale locks where holding PID is dead and configures broken dpkg states."""
-        lock_files = [
-            Path("/var/lib/dpkg/lock-frontend"),
-            Path("/var/lib/dpkg/lock"),
-            Path("/var/lib/apt/lists/lock"),
-            Path("/var/cache/apt/archives/lock"),
-        ]
+        lock_files = [Path(p) for p in detect_backend().get_lock_files()]
 
         removed_locks: List[str] = []
         for lock in lock_files:

@@ -15,6 +15,7 @@ from ulum.adapters.base import BaseAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
 from ulum.adapters.fwupd import FwupdAdapter
 from ulum.adapters.snap import SnapAdapter
+from ulum.core.backend import detect_backend
 from ulum.core.config import UlumConfig, normalize_qualified_id, save_config
 from ulum.core.health_diff import capture_system_baseline, compute_health_diff
 from ulum.core.models import (
@@ -560,17 +561,8 @@ class Orchestrator:
         return self._compute_download_summary(self.get_available_adapters(), use_cached=use_cached)
 
     def get_apt_holds(self) -> List[str]:
-        """Return packages natively held via apt-mark showhold (read-only)."""
-        from ulum.utils.process import command_exists, run_cmd
-        if not command_exists("apt-mark"):
-            return []
-        try:
-            res = run_cmd(["apt-mark", "showhold"], env={"LC_ALL": "C.UTF-8"}, timeout=10)
-            if res.returncode == 0 and res.stdout:
-                return sorted({line.strip() for line in res.stdout.splitlines() if line.strip()})
-        except Exception as e:
-            logger.debug("Failed reading apt-mark holds: %s", e)
-        return []
+        """Return packages natively held via the active distro backend (read-only)."""
+        return detect_backend().get_native_holds()
 
     def get_changelog(self, identifier: str, scope: Optional[str] = None) -> str:
         """Fetch changelog / release notes text for a qualified package ID."""

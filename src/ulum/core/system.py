@@ -1,7 +1,8 @@
 import os
 import platform
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
+from ulum.core.backend import DebianAptBackend, detect_backend
 from ulum.core.models import SystemInfo
 from ulum.utils.process import command_exists
 
@@ -62,26 +63,15 @@ def get_reboot_status(
     reboot_flag_path: Path = Path("/var/run/reboot-required"),
     reboot_pkgs_path: Path = Path("/var/run/reboot-required.pkgs"),
 ) -> Dict[str, Any]:
-    """Detect pending reboot requirement and triggering packages on Debian/Ubuntu/Mint."""
-    required = False
-    packages: List[str] = []
-    try:
-        required = reboot_flag_path.exists()
-    except OSError:
-        return {"required": False, "packages": []}
-
-    if required:
-        try:
-            if reboot_pkgs_path.exists():
-                seen = set()
-                for line in reboot_pkgs_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    pkg = line.strip()
-                    if pkg and pkg not in seen:
-                        seen.add(pkg)
-                        packages.append(pkg)
-        except OSError:
-            pass
-
-    return {"required": required, "packages": packages}
+    """Detect pending reboot requirement and triggering packages."""
+    if (
+        reboot_flag_path == Path("/var/run/reboot-required")
+        and reboot_pkgs_path == Path("/var/run/reboot-required.pkgs")
+    ):
+        return detect_backend().get_reboot_status()
+    return DebianAptBackend(
+        reboot_flag_path=reboot_flag_path,
+        reboot_pkgs_path=reboot_pkgs_path,
+    ).get_reboot_status()
 
 
