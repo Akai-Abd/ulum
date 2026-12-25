@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 1.0.0  
-**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **629/629 tests passing, 4 warnings**)  
+**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **630/630 tests passing, 0 warnings**)  
 **Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
 **Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
@@ -463,7 +463,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **Unified Filter Strips & Contextual Bottom `SelectionBar` (`widgets.py`, `views/{updates,installed,leftovers}.py`, `window.py`)**: Consolidated filtering controls into wrapping filter bars and moved multi-row bulk actions into a revealable bottom `SelectionBar` driven by current checkbox selections (with per-row checkbox accessible labels).
 - **View States, Failure Banner, Ignored Leftovers & Rollback Guard (`views/{updates,installed,leftovers,doctor,settings}.py`, `window.py`)**: Added `Gtk.Stack` state handling (`loading` / `empty` / `filtered_empty` / `list` on Updates and Installed; `loading` / `empty` / `list` on Leftovers; `empty` / `filtered_empty` / `list` on History), a source-failure `Adw.Banner` on Updates (switching the empty state to **Check Incomplete** on partial failure), an **Ignored Leftovers** `Adw.PreferencesGroup` with 1-click restore, and a rollback availability guard disabling **Restore Previous Rollback** when no rollback `.deb` archive exists.
 - **Balanced Responsive Home Dashboard (`views/home.py`, `window.py`)**: Replaced the Home layout with a balanced 2×2 `Gtk.Grid` collapsing cleanly to 1 column at the `max-width: 720sp` `Adw.Breakpoint`, plus busy-guard sync on the Home Check button and narrow-screen hardening across views.
-- **Keyboard Accelerators & Native Shortcuts Window (`src/ulum/gui/shortcuts.py`, `window.py`)**: Added `APP_ACCELERATORS` (`F5`/`<Control>r`, `<Control>f`, `<Control>1..7`, `<Control>question`, `<Control>q`, plus `Escape` handling) and a modal `Gtk.ShortcutsWindow` accessible from the primary menu and `Ctrl+?`.
+- **Keyboard Accelerators & Native Shortcuts Dialog/Window (`src/ulum/gui/shortcuts.py`, `window.py`)**: Added `APP_ACCELERATORS` (`F5`/`<Control>r`, `<Control>f`, `<Control>1..7`, `<Control>question`, `<Control>q`, plus `Escape` handling) and a modal shortcuts view accessible from the primary menu and `Ctrl+?` — building `Adw.ShortcutsDialog` (`Adw.ShortcutsSection` + `Adw.ShortcutsItem`) on libadwaita ≥ 1.8 and falling back to `Gtk.ShortcutsWindow` on libadwaita < 1.8, with `MainWindow` handling both `Adw.Dialog` (`present(self)` + `"closed"`) and `Gtk.Window` (`present()` + `"destroy"`).
 - **Operation Drawer, Changelog Copy & History Ergonomics (`drawer.py`, `dialogs.py`, `models.py`, `views/history.py`, `window.py`)**: Added **Copy Log**, `.error` progress bar styling, `.destructive-action` Cancel styling, smart scroll lock, and preserved last log (**View Last Log**) in `OperationDrawer`; added a **Copy** button in `show_changelog_dialog()`; and added History search, refresh, color-coded status column, and `show_history_error_dialog()` with **Copy**.
 - **Contrast, Dialog Layout & Markup Safety (`dialogs.py`, `window.py`)**: Refined semantic status contrast, restricted `.monospace` styling to `Adw.ActionRow` subtitles via `_apply_monospace_subtitle()`, converted the orphan autoremove checkbox to an `Adw.ActionRow` prefix widget, enabled `set_use_markup(False)` on `Adw.Toast`, and updated stale schema copy.
 
@@ -807,7 +807,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (629 tests across 39 modules) |
+| Testing | Pytest (630 tests across 39 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -1063,11 +1063,11 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, tray.py, widgets.py, window.py, views/
 │   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py, system_cleanup.py
 │   └── utils/                     # fs.py, helper.py, logging.py, oplock.py, process.py, self_update.py
-├── tests/                         # Automated test suite (629 tests)
+├── tests/                         # Automated test suite (630 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests
-│   └── unit/                      # 38 unit modules, 623 tests
+│   └── unit/                      # 38 unit modules, 624 tests
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── LICENSE

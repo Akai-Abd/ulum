@@ -24,3 +24,14 @@ name = "ulum"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+filterwarnings = [
+    # Upstream PyGObject 3.56.2 bug: importing gi.repository.Gtk triggers
+    # gi/overrides/__init__.py:159 getattr(proxy, "unix_signal_add_full")
+    # (module __name__ is "gi.overrides"). ULUM does not call GLib.unix_signal_add_full.
+    "ignore:^GLib\\.unix_signal_add_full is deprecated; use GLibUnix\\.signal_add_full instead$:gi.PyGIDeprecationWarning:^gi\\.overrides$",
+    # Upstream PyGObject 3.56.2 on Python 3.14: GLib.MainContext.iteration()
+    # initializes gi.events, which references asyncio's deprecated event loop
+    # policy APIs slated for removal in Python 3.16 (lines 803 and 890).
+    "ignore:^'asyncio\\.AbstractEventLoopPolicy' is deprecated and slated for removal in Python 3\\.16$:DeprecationWarning:^gi\\.events$",
+    "ignore:^'asyncio\\.get_event_loop_policy' is deprecated and slated for removal in Python 3\\.16$:DeprecationWarning:^gi\\.events$",
+]

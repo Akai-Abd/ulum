@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 🔄 Changed
+
+- **Native `Adw.ShortcutsDialog` Migration with Libadwaita `< 1.8` Fallback (`src/ulum/gui/shortcuts.py`, `src/ulum/gui/window.py`, `tests/unit/test_ui_ux_overhaul.py`)**: Migrated `build_shortcuts_window()` to build `Adw.ShortcutsDialog` (`Adw.ShortcutsSection` + `Adw.ShortcutsItem`) when `getattr(Adw, "ShortcutsDialog", None) is not None` (libadwaita ≥ 1.8), while retaining `Gtk.ShortcutsWindow` as a fallback for Tier 1 GTK 4.14 / libadwaita < 1.8 systems. Updated `MainWindow` to handle both `Adw.Dialog` (`present(self)` + `"closed"` signal) and `Gtk.Window` (`present()` + `"destroy"` signal) cleanly, eliminating `Gtk.ShortcutsWindow` / `Gtk.ShortcutsSection` / `Gtk.ShortcutsShortcut` deprecation warnings on GTK 4.22 / libadwaita 1.9.
+
+### 🔧 Fixed
+
+- **Narrow Pytest Filters for Upstream PyGObject 3.56.2 Warnings (`pyproject.toml`)**: Added strictly module-scoped `filterwarnings` entries under `[tool.pytest.ini_options]` for two upstream PyGObject 3.56.2 deprecation warnings that ULUM cannot avoid without monkey-patching `gi`:
+  - `^gi\.overrides$` (`gi/overrides/__init__.py:159`): `PyGIDeprecationWarning` for `GLib.unix_signal_add_full` emitted during `import gi.repository.Gtk` via `getattr(proxy, attr)` (ULUM does not call `GLib.unix_signal_add_full`).
+  - `^gi\.events$` (`gi/events.py:803` and `gi/events.py:890`): Python 3.14 `DeprecationWarning`s for `asyncio.AbstractEventLoopPolicy` and `asyncio.get_event_loop_policy` emitted when `GLib.MainContext.iteration()` initializes `gi.events`.
+- **Test Suite**: **630 passed, 0 warnings** across **39** test modules (**624** unit tests across 38 modules + **6** integration tests in `tests/integration/test_cli.py`).
+
 ---
 
 ## [1.0.0] - 2026-12-25
