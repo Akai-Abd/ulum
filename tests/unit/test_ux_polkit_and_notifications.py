@@ -33,10 +33,14 @@ def test_schedule_service_guards_notify_send_and_reports_security_count(tmp_path
     monkeypatch.setattr("subprocess.run", lambda cmd, **kw: DummyProc())
     res = runner.invoke(app, ["schedule", "--install"])
     assert res.exit_code == 0
-    svc = (tmp_path / ".config" / "systemd" / "user" / "ulum-check.service").read_text(encoding="utf-8")
-    assert "command -v notify-send" in svc
-    assert "security" in svc.lower()
-    assert 'COUNT=${COUNT:-0}' in svc
+    systemd_dir = tmp_path / ".config" / "systemd" / "user"
+    svc = (systemd_dir / "ulum-check.service").read_text(encoding="utf-8")
+    timer = (systemd_dir / "ulum-check.timer").read_text(encoding="utf-8")
+    assert "Type=oneshot" in svc
+    assert "ExecStart=" in svc
+    assert svc.strip().endswith("background-run")
+    assert "command -v" not in svc
+    assert "OnCalendar=" in timer
 
 
 def test_gui_drawer_error_state_auto_close_completion_popup_and_auto_notify(temp_db, monkeypatch):

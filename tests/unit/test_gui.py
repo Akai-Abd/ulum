@@ -150,28 +150,69 @@ def test_configure_gsk_renderer_legacy_nvidia(tmp_path):
         "NVRM version: NVIDIA UNIX x86_64 Kernel Module  470.256.02  Thu May  2 14:37:44 UTC 2024\n",
         encoding="utf-8",
     )
-    env = {}
-    assert _configure_gsk_renderer(environ=env, nvidia_version_path=legacy_file) == "gl"
-    assert env["GSK_RENDERER"] == "gl"
 
-    # Respect explicit user override
-    env_override = {"GSK_RENDERER": "cairo"}
-    assert _configure_gsk_renderer(environ=env_override, nvidia_version_path=legacy_file) is None
-    assert env_override["GSK_RENDERER"] == "cairo"
+    # GTK < 4.18 (e.g. Ubuntu 24.04 / Mint 22 GTK 4.14): legacy 'gl' still exists
+    env_414 = {}
+    assert (
+        _configure_gsk_renderer(environ=env_414, nvidia_version_path=legacy_file, gtk_version=(4, 14))
+        == "gl"
+    )
+    assert env_414["GSK_RENDERER"] == "gl"
 
-    # Leave newer NVIDIA drivers (>=500) untouched
+    # GTK < 4.18 with Linux Mint 01mint's GSK_RENDERER=ngl: override to legacy 'gl'
+    env_414_ngl = {"GSK_RENDERER": "ngl"}
+    assert (
+        _configure_gsk_renderer(environ=env_414_ngl, nvidia_version_path=legacy_file, gtk_version=(4, 14))
+        == "gl"
+    )
+    assert env_414_ngl["GSK_RENDERER"] == "gl"
+
+    # GTK < 4.18 with GSK_RENDERER=gl already set: no-op
+    env_414_gl = {"GSK_RENDERER": "gl"}
+    assert (
+        _configure_gsk_renderer(environ=env_414_gl, nvidia_version_path=legacy_file, gtk_version=(4, 14))
+        is None
+    )
+    assert env_414_gl["GSK_RENDERER"] == "gl"
+
+    # GTK >= 4.18 (e.g. GTK 4.22): old 'gl' was removed and 'ngl' was renamed to 'gl', so use 'cairo'
+    for preset in ({}, {"GSK_RENDERER": "ngl"}, {"GSK_RENDERER": "gl"}, {"GSK_RENDERER": "opengl"}):
+        env_422 = dict(preset)
+        assert (
+            _configure_gsk_renderer(environ=env_422, nvidia_version_path=legacy_file, gtk_version=(4, 22))
+            == "cairo"
+        )
+        assert env_422["GSK_RENDERER"] == "cairo"
+
+    # Respect explicit non-GL user overrides
+    for explicit in ("cairo", "vulkan"):
+        env_override = {"GSK_RENDERER": explicit}
+        assert (
+            _configure_gsk_renderer(environ=env_override, nvidia_version_path=legacy_file, gtk_version=(4, 22))
+            is None
+        )
+        assert env_override["GSK_RENDERER"] == explicit
+
+    # Leave newer NVIDIA drivers (>=500) untouched even when ngl is set
     modern_file = tmp_path / "nvidia_modern"
     modern_file.write_text(
         "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.107.02  Wed Jul 24 23:07:37 UTC 2024\n",
         encoding="utf-8",
     )
-    env_modern = {}
-    assert _configure_gsk_renderer(environ=env_modern, nvidia_version_path=modern_file) is None
-    assert "GSK_RENDERER" not in env_modern
+    for preset in ({}, {"GSK_RENDERER": "ngl"}):
+        env_modern = dict(preset)
+        assert (
+            _configure_gsk_renderer(environ=env_modern, nvidia_version_path=modern_file, gtk_version=(4, 22))
+            is None
+        )
+        assert env_modern == preset
 
     # Missing file (non-NVIDIA systems) is a clean no-op
     env_none = {}
-    assert _configure_gsk_renderer(environ=env_none, nvidia_version_path=tmp_path / "missing") is None
+    assert (
+        _configure_gsk_renderer(environ=env_none, nvidia_version_path=tmp_path / "missing", gtk_version=(4, 22))
+        is None
+    )
     assert "GSK_RENDERER" not in env_none
 
 

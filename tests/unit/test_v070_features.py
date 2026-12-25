@@ -157,5 +157,6 @@ def test_cli_schedule_unit_uses_json(tmp_path, monkeypatch):
     res = runner.invoke(app, ["schedule", "--install"])
     assert res.exit_code == 0
     svc = (tmp_path / ".config" / "systemd" / "user" / "ulum-check.service").read_text(encoding="utf-8")
-    assert "check --json" in svc
+    assert "background-run" in svc
     assert "grep -E" not in svc
+    assert "check --json" not in svc

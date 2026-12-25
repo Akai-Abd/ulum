@@ -479,7 +479,9 @@ def test_orchestrator_registers_devtools_but_excludes_unless_opted_in(temp_db):
             assert tool in avail_opted
 
 
-def test_settings_view_renders_collapsed_developer_tools_expander(monkeypatch):
+def test_settings_view_renders_collapsed_developer_tools_expander(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "test.db"))
     gi = pytest.importorskip("gi")
     try:
         gi.require_version("Gtk", "4.0")

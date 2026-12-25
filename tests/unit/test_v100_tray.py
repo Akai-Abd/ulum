@@ -557,7 +557,7 @@ def test_build_dbusmenu_layout_variant_structure():
 
 def test_packaging_and_zero_appindicator_dependency():
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.0"
+    assert pyproject["project"]["version"] == "1.1.0"
     assert pyproject["project"]["scripts"]["ulum-tray"] == "ulum.gui.tray:run_tray"
     deps_text = " ".join(pyproject["project"]["dependencies"]).lower()
     assert "appindicator" not in deps_text

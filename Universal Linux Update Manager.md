@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 1.0.0  
-**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **630/630 tests passing, 0 warnings**)  
+**Document version:** 1.1.0  
+**Status:** Release v1.1.0 (Automation & Portability: ELF64 `.upd_info`/GitHub AppImage updates with verified atomic swaps, Python-backed `ulum background-run` automation with quiet hours/pre-staging/HTTPS webhooks, Settings Automation & Export controls, portable manifest `export`/`import` with recursive redaction & allow-listed install helpers, and Ed25519 signed self-update verification — **764/764 tests passing, 0 warnings**)  
 **Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
 **Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
@@ -421,7 +421,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
 - **GTK 4.14 + Libadwaita 1.5 Shell**: Adopts `Adw.NavigationSplitView` (7 sidebar views with live update and leftover count badges), responsive `Adw.Breakpoint` (`max-width: 720sp`), `Adw.ViewStack`, `Adw.ToastOverlay`, `Adw.PreferencesPage`/`PreferencesGroup`/`ActionRow`/`SwitchRow` (persisting enabled adapters to `config.toml`), `Gtk.ColumnView` + `Gio.ListStore` + `Gtk.CustomFilter` + `Gtk.DropDown`, and markup-safe `set_use_markup(False)` on dynamic rows. Uses GTK4/Adw 1.5-safe widgets (`Gtk.Spinner`, `Gtk.Revealer`) for compatibility with Ubuntu 24.04 and Linux Mint 22.
 - **Clean Cutover (Option A)**: Removed legacy `WebDashboardWindow`, `src/ulum/gui/server.py`, `src/ulum/gui/web/index.html`, and `tests/unit/test_server.py`. Updated Debian packaging (`scripts/build_deb.sh`) and CI (`.github/workflows/release.yml`) from `gir1.2-gtk-3.0` / `gir1.2-webkit2-4.1` to `gir1.2-gtk-4.0` / `gir1.2-adw-1`, removing the strict `|| pytest -v` fallback in CI so GUI test failures fail loudly.
 - **Startup & List Performance (`v0.6.1`)**: Removed eager `set_tooltip_text()` calls inside `Gtk.ColumnView`'s `on_bind` handler (cutting real-display startup from ~4.9 s to ~0.30 s across 2,382 installed apps, 77 leftovers, and 50 history rows), switched `reload_updates_data`, `reload_installed_data`, `reload_leftovers_from_db`, and `reload_history_data` from `remove_all()` + `append()` loops to batched `Gio.ListStore.splice()`, and added `set_size_request(360, 294)` to eliminate Libadwaita minimum-size breakpoint warnings.
-- **Legacy NVIDIA Renderer Compatibility (`v0.6.2`)**: `_configure_gsk_renderer()` detects proprietary NVIDIA kernel module versions `< 500` (via `/proc/driver/nvidia/version`) and sets `GSK_RENDERER=gl` when unset before GTK4 creates a display surface, preventing GTK 4.14 `ngl` missing-text rendering bugs until pointer hover while respecting explicit user overrides and leaving newer drivers untouched.
+- **Legacy NVIDIA Renderer Compatibility (`v0.6.2`, updated in `[Unreleased]`)**: `_configure_gsk_renderer()` detects proprietary NVIDIA kernel module versions `< 500` (via `/proc/driver/nvidia/version`) after importing `Gtk` (before display initialization) and selects `cairo` on GTK ≥ 4.18 (where the legacy OpenGL renderer was removed and `ngl` was renamed to `gl`) or `gl` on GTK < 4.18. Overrides unset values, `ngl` (exported unconditionally by Linux Mint's `/etc/X11/Xsession.d/01mint` when `eglinfo -B -p surfaceless` reports `llvmpipe`), and `gl`/`opengl` on GTK ≥ 4.18 while respecting explicit non-GL user overrides (`cairo`, `vulkan`) and leaving newer/non-NVIDIA drivers untouched.
 
 ### 7.22 Reboot detection, pre-flight confirmation, JSON CLI, holds, system cleanup & selective leftovers (v0.7.0)
 
@@ -559,14 +559,35 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Added optional `arch` and `branch` fields to `ApplicationRecord`, qualifying multi-arch Flatpak installs as `app_id/arch/branch` (keeping single-arch stable installs unchanged and non-stable single-arch as `app_id//branch`) and normalizing refs across `leftovers.py` and `duplicates.py`.
   - Added optional `AptAdapter(use_python_apt=True)` fast path inspecting security origins (`_is_security_version`) and phasing percentages (`_extract_phasing_note`) with transparent fallback to CLI subprocesses when `python3-apt` is unavailable or fails.
 
+### 7.29 Automation, AppImage updates, portable manifests & signed self-updates (v1.1.0)
+
+- **AppImage ELF `.upd_info` Parser, GitHub Release Check & Atomic Swap (`src/ulum/adapters/appimage_update.py`, `src/ulum/adapters/appimage.py`, `src/ulum/core/config.py`)**:
+  - Added bounded ELF64 `.upd_info` section reader (`read_upd_info()`, little/big-endian safe, rejecting non-ELF/ELF32/truncated/`NOBITS` files cleanly without raising `struct.error`) and strict `parse_upd_info()` supporting `gh-releases-zsync` and `zsync` HTTPS metadata with tag validation.
+  - Added `appimage_sources: dict[str, str]` in `UlumConfig` (`config.toml`) for manual GitHub repo specs, delegating `AppImageAdapter.check_updates()` and `execute_update()` to `check_appimage_update()` / `atomic_replace_appimage()`.
+  - Enforced HTTPS host allow-listing, ELF magic `\x7fELF`, SHA256 digest matching (skipping generic fallback digests on multi-asset releases), and a `250 MB` size cap. Performs atomic swaps with `.bak` backup, updates matching `.desktop` `Exec=` paths, and preserves the original binary and launcher on checksum mismatch, symlink/unsafe filename, or `.desktop` update failure.
+- **Background Automation Engine, Pre-Staging & HTTPS Webhooks (`src/ulum/core/automation.py`, `src/ulum/core/config.py`, `src/ulum/cli/app.py`, `src/ulum/utils/helper.py`, `src/ulum/gui/views/settings.py`)**:
+  - Added `AutomationConfig` (`cadence` in `hourly`/`daily`/`weekly`, `quiet_hours`, `prestage_downloads`, `webhook_url`) persisted under `[automation]` in `config.toml`.
+  - Replaced the inline bash notification script in `ulum schedule --install` with `render_systemd_units()` invoking `ulum background-run` (`Type=oneshot`, `OnCalendar=<cadence>`, `RandomizedDelaySec=15m`, `Persistent=true`).
+  - `run_background_cycle()` implements quiet-hours window checking (`is_in_quiet_hours()`, half-open `HH:MM-HH:MM` with midnight wrap-around; security updates, reboot alerts, and errors bypass quiet hours), optional download pre-staging (`apt-prestage` via `ulum-helper` plus Flatpak download-only — skipped on metered connections, skipped for APT when non-interactive root is unavailable, and never installing unattended), desktop notifications, and HTTPS-only webhooks (`send_webhook()`, `generic`/`ntfy`/`gotify` formats, loopback blocked unless `ULUM_ALLOW_LOOPBACK_WEBHOOK=1`, redirect target re-validation, secret URL redaction in logs).
+  - Added the **Automation** `Adw.PreferencesGroup` in GUI Settings with live-persisted **Check Cadence**, **Pre-stage Downloads**, **Quiet Hours**, and **Webhook URL** controls plus inline validation warnings and config save error revert handling.
+- **Portable Manifest Export / Import, Recursive Redaction & Install Helpers (`src/ulum/core/manifest.py`, `src/ulum/cli/app.py`, `src/ulum/utils/fs.py`, `src/ulum/utils/helper.py`, `src/ulum/gui/views/settings.py`)**:
+  - Added `build_manifest()` capturing host metadata, `config.toml`, installed packages (including APT manual marks, Flatpak remotes, and AppImage sources), optional System Doctor summary (`--include-doctor`), and optional update/removal history (`--include-history`).
+  - Added `redact_manifest()` recursively stripping username, home directory path, hostname, `webhook_url`, and secret keys across strings, lists, and nested dicts while preserving schema keys and enum values even for common usernames.
+  - Added `format_manifest()` (`json`, `toml` round-trippable via `tomllib`, `md`, `csv`), `diff_manifest()`, `atomic_write_text()`, `ulum export`, `ulum import` (validating package tokens before running any command), and the **Export Manifest / Diagnostic Bundle** `Adw.PreferencesGroup` in GUI Settings (**Redact Personal Info** defaulting on).
+  - Added allow-listed `ulum-helper` actions `apt-install`, `flatpak-system-install`, and `snap-install` (all explicitly excluded from `batch-update`), and fixed `map_command_to_helper_args()` to route plain `apt-get install` to `apt-install` while rejecting trailing-newline package tokens.
+- **Signed Ed25519 Release Verification for Self-Updates (`src/ulum/utils/self_update.py`, `src/ulum/cli/app.py`, `src/ulum/gui/window.py`, `scripts/build_deb.sh`, `.github/workflows/release.yml`)**:
+  - Added detached Ed25519 signature discovery (`signature_url`) and `openssl pkeyutl` verification (`MAX_SIGNATURE_BYTES = 64 KB`, regular non-symlink file checks, re-verified post-rollback-archive) when `/usr/share/ulum/release.pub` exists (`require_signature` auto-enabled when bundled, failing closed on missing/untrusted/invalid signatures or missing `openssl`).
+  - Forwarded `signature_url` in both `self_update_cmd()` (`src/ulum/cli/app.py`) and `on_upgrade_self_clicked()` (`src/ulum/gui/window.py`).
+  - Updated `scripts/build_deb.sh` to bundle `assets/release.pub` to `/usr/share/ulum/release.pub` when present, and updated `.github/workflows/release.yml` to publish `.deb.sha256` and (when `RELEASE_SIGNING_KEY` is configured) `.deb.sig`.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` and `ulum-tray` launchers):
+Executable: `ulum` (**27** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` and `ulum-tray` launchers):
 
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (optional tray via `ulum-tray`) |
-| `ulum version` | Show ULUM version (`1.0.0`) |
+| `ulum version` | Show ULUM version (`1.1.0`) |
 | `ulum sources` | Show detected package managers (`apt`, `dnf`, `pacman`, `flatpak`, `snap`, `appimage`, `fwupd`) and availability; opt-in developer tools (`pipx`, `uv`, `npm`, `cargo`) are configured in Settings / `config.toml` |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, offline source backoff, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
@@ -586,7 +607,10 @@ Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `
 | `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` | Emergency TTY recovery summarizing recent operations, snapshot guidance, and interactive allow-listed `dpkg`/`apt`/`snap` repair steps |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health (including GPG keyrings and repo duplicates/codename mismatches), repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
 | `ulum repos [--json] [--disable <id>] [--enable <id>]` | Inspect configured APT `.list` / DEB822 `.sources` repositories and GPG keyrings, or enable/disable entries by ID |
-| `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications (JSON-backed) |
+| `ulum background-run [--json]` | Run one background update check cycle with quiet-hours gating, optional download pre-staging, desktop notifications, and HTTPS webhooks |
+| `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer (`ulum-check.timer`) executing `ulum background-run` at the configured cadence (`hourly`/`daily`/`weekly`) |
+| `ulum export [--format <json\|toml\|md\|csv>] [--include-doctor] [--include-history] [--redact] [--output <path>]` | Export system configuration, installed packages, and optional diagnostics/history as a portable manifest (with recursive PII/secret redaction) |
+| `ulum import <file> [--dry-run] [--yes]` | Compare a JSON/TOML manifest against installed software, validate package tokens, and optionally install missing packages via allow-listed helper actions |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or remove launchers |
 | `ulum self-update [--check] [--channel <stable\|nightly>] [--rollback] [--yes]` | Check for new ULUM releases on GitHub (`stable` or rolling `nightly` channel), apply SHA256-verified updates, or roll back to an archived `.deb` |
 

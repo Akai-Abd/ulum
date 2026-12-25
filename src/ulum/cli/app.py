@@ -2012,6 +2012,7 @@ def self_update_cmd(
             deb_url,
             expected_sha256=res.get("sha256"),
             require_sha256=True,
+            signature_url=res.get("signature_url"),
         )
     finished_su = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:

@@ -7,33 +7,49 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
 
-def _configure_gsk_renderer(
-    environ: Optional[Dict[str, str]] = None,
-    nvidia_version_path: Path = Path("/proc/driver/nvidia/version"),
-) -> Optional[str]:
-    """Use GTK4 legacy GL renderer on proprietary NVIDIA (<500) drivers to prevent blank ngl text."""
-    env = os.environ if environ is None else environ
-    if env.get("GSK_RENDERER"):
-        return None
-    try:
-        text = nvidia_version_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return None
-    match = re.search(r"Kernel Module\s+(\d+)\.", text)
-    if match and int(match.group(1)) < 500:
-        env["GSK_RENDERER"] = "gl"
-        return "gl"
-    return None
-
-
-_configure_gsk_renderer()
-
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+
+def _configure_gsk_renderer(
+    environ: Optional[Dict[str, str]] = None,
+    nvidia_version_path: Path = Path("/proc/driver/nvidia/version"),
+    gtk_version: Optional[tuple[int, int]] = None,
+) -> Optional[str]:
+    """Select a stable GTK4 GSK renderer on legacy proprietary NVIDIA (<500) drivers.
+
+    - On GTK >= 4.18, the legacy GL renderer was removed and ``ngl`` was renamed to ``gl``,
+      so only ``cairo`` avoids missing text/progress bars and blinking while scrolling.
+    - On GTK < 4.18 (e.g. 4.14), the legacy ``gl`` renderer still exists and is safe.
+    - Overrides unset values, ``ngl`` (exported by Linux Mint's ``/etc/X11/Xsession.d/01mint``
+      when ``eglinfo -B -p surfaceless`` reports llvmpipe), and ``gl``/``opengl`` on GTK >= 4.18.
+    - Respects explicit non-GL user overrides (e.g. ``cairo``, ``vulkan``).
+    """
+    env = os.environ if environ is None else environ
+    current = (env.get("GSK_RENDERER") or "").strip().lower()
+    if current and current not in ("ngl", "gl", "opengl"):
+        return None
+    try:
+        text = nvidia_version_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r"Kernel Module\s+(\d+)\.", text)
+    if not match or int(match.group(1)) >= 500:
+        return None
+    if gtk_version is None:
+        gtk_version = (int(Gtk.get_major_version()), int(Gtk.get_minor_version()))
+    target = "cairo" if gtk_version >= (4, 18) else "gl"
+    if current == target:
+        return None
+    env["GSK_RENDERER"] = target
+    return target
+
+
+_configure_gsk_renderer()
 
 from ulum import __version__
 from ulum.adapters.appimage import AppImageAdapter
@@ -3582,6 +3598,7 @@ class MainWindow(Adw.ApplicationWindow):
                     download_url=rel["download_url"],
                     expected_sha256=rel.get("sha256"),
                     require_sha256=True,
+                    signature_url=rel.get("signature_url"),
                     on_line=on_line,
                     cancel_event=cancel_event,
                 )
