@@ -99,6 +99,46 @@ def test_helper_resolve_allowlist_and_rejections(tmp_path: Path):
     assert map_command_to_helper_args(["bash", "-c", "id"]) is None
 
 
+def test_map_apt_install_vs_upgrade_and_trailing_newline_rejection():
+    from ulum.utils.helper import _validate_apt_upgrade_tokens
+
+    # Plain install routes to apt-install (no injected Dpkg::Options)
+    assert map_command_to_helper_args(["apt-get", "install", "-y", "curl"]) == ["apt-install", "curl"]
+    assert map_command_to_helper_args(["apt-get", "install", "-y", "curl", "git"]) == [
+        "apt-install", "curl", "git"
+    ]
+    assert map_command_to_helper_args(["apt-get", "install", "-y", "curl\n"]) is None
+    assert map_command_to_helper_args(["apt-get", "install", "-y", "../evil"]) is None
+
+    # Upgrade invocations keep routing to apt-upgrade
+    assert map_command_to_helper_args(
+        [
+            "apt-get",
+            "install",
+            "-y",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+            "curl",
+        ]
+    ) == ["apt-upgrade", "curl"]
+    assert map_command_to_helper_args(["apt-get", "install", "-y", "--only-upgrade", "curl"]) == [
+        "apt-upgrade", "curl"
+    ]
+    assert map_command_to_helper_args(
+        ["apt-get", "install", "-y", "-oDpkg::Options::=--force-confold", "curl"]
+    ) == ["apt-upgrade", "curl"]
+
+    # _validate_apt_upgrade_tokens uses fullmatch (rejects trailing newline)
+    ok, err = _validate_apt_upgrade_tokens(["curl\n"])
+    assert ok is False and err
+    assert resolve_helper_command(["apt-upgrade", "curl\n"])[0] is None
+    assert map_command_to_helper_args(
+        ["apt-get", "install", "-y", "--only-upgrade", "curl\n"]
+    ) is None
+
+
 def test_self_updater_rollback_archive_and_validation(tmp_path: Path):
     rb_dir = tmp_path / "rollback"
     rb_dir.mkdir()

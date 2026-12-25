@@ -386,7 +386,7 @@ def _validate_flatpak_install_pair(tokens: Sequence[str]) -> Tuple[bool, str]:
 
 def _validate_apt_upgrade_tokens(tokens: Sequence[str]) -> Tuple[bool, str]:
     for tok in tokens:
-        if not tok or tok.startswith("-") or not _APT_UPGRADE_PKG_RE.match(tok):
+        if not tok or tok.startswith("-") or not _APT_UPGRADE_PKG_RE.fullmatch(tok):
             return False, f"Invalid apt-upgrade package argument: {tok!r}"
     return True, ""
 
@@ -892,22 +892,36 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
             # Filter known safe options
             allow_down = "--allow-downgrades" in args
             reinstall = "--reinstall" in args
+            only_upgrade = "--only-upgrade" in args
+            has_dpkg_opts = False
             filtered: List[str] = []
             skip_next = False
             for a in args[1:]:
                 if skip_next:
+                    if a.startswith("Dpkg::Options::="):
+                        has_dpkg_opts = True
                     skip_next = False
                     continue
                 if a == "-o":
                     skip_next = True
                     continue
-                if a in ("-y", "--reinstall", "--allow-downgrades"):
+                if a.startswith("-oDpkg::Options::="):
+                    has_dpkg_opts = True
+                    continue
+                if a in ("-y", "--reinstall", "--allow-downgrades", "--only-upgrade"):
                     continue
                 filtered.append(a)
             if len(filtered) == 1 and filtered[0].endswith(".deb") and reinstall:
                 return (["deb-install", "--allow-downgrades", filtered[0]] if allow_down else ["deb-install", filtered[0]])
-            if filtered and all(_APT_UPGRADE_PKG_RE.match(p) and not p.startswith("-") for p in filtered):
-                return ["apt-upgrade"] + filtered
+            if filtered:
+                if only_upgrade or has_dpkg_opts:
+                    ok, _ = _validate_apt_upgrade_tokens(filtered)
+                    if ok:
+                        return ["apt-upgrade"] + filtered
+                else:
+                    ok, _ = _validate_apt_install_tokens(filtered)
+                    if ok:
+                        return ["apt-install"] + filtered
         if args[:2] == ["remove", "-y"] and len(args) == 3:
             return ["apt-remove", args[2]]
         if args[:2] == ["purge", "-y"]:
