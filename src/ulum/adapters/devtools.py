@@ -343,7 +343,13 @@ class _UserDevToolAdapter(BaseAdapter):
         )
 
     def execute_native_removal(self, plan: RemovalPlan) -> ExecutionResult:
-        if not plan.native_command or plan.native_command[0] != self.name:
+        expected_len = len(self._uninstall_args) + 1
+        if (
+            not plan.native_command
+            or len(plan.native_command) != expected_len
+            or tuple(plan.native_command[:-1]) != tuple(self._uninstall_args)
+            or not self._is_valid_pkg_id(plan.native_command[-1])
+        ):
             msg = f"Invalid removal command for '{self.name}'."
             return ExecutionResult(success=False, exit_code=1, stderr=msg, error_summary=msg)
         res = self._run_user_cmd(plan.native_command, failure_label="removal")
@@ -508,7 +514,9 @@ class CargoAdapter(_UserDevToolAdapter):
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
         if not self._has_install_update():
+            self.last_notice = _CARGO_MISSING_UPDATER_NOTICE
             return []
+        self.last_notice = None
         if targets:
             return ["cargo", "install-update", *self._validate_targets(targets)]
         return ["cargo", "install-update", "-a"]

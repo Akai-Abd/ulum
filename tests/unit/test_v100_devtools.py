@@ -396,6 +396,7 @@ def test_devtools_reject_invalid_package_ids():
         PipxAdapter,
         UvToolAdapter,
     )
+    from ulum.core.models import RemovalPlan
 
     bad_ids = ("", "-y", "--all", "../evil", "pkg;id", "pkg\nflag")
     for cls, source in (
@@ -422,6 +423,39 @@ def test_devtools_reject_invalid_package_ids():
                 with pytest.raises(ValueError):
                     adapter.build_removal_plan(app)
                 assert adapter.verify_state(bad) is False
+
+            valid_app = ApplicationRecord(
+                source=source,
+                source_scope=ScopeType.USER,
+                package_id="ripgrep",
+                display_name="ripgrep",
+                installed_version="1.0",
+            )
+            crafted_cmds = [
+                [],
+                [adapter.name],
+                [adapter.name, "run", "evil"],
+                [adapter.name, "exec", "-g", "evil"],
+                [*adapter._uninstall_args],
+                [*adapter._uninstall_args, "a", "b"],
+                [*adapter._uninstall_args, "--all"],
+                [*adapter._uninstall_args, "../evil"],
+                [*adapter._uninstall_args, "pkg;id"],
+            ]
+            for crafted in crafted_cmds:
+                crafted_plan = RemovalPlan(
+                    application=valid_app,
+                    complete=False,
+                    native_command=crafted,
+                    packages_to_remove=["ripgrep"],
+                    dependencies_to_remove=[],
+                    cleanup_items=[],
+                    preserved_items=[],
+                )
+                res = adapter.execute_native_removal(crafted_plan)
+                assert res.success is False
+                assert res.exit_code == 1
+                assert "Invalid removal command" in (res.error_summary or "")
         mock_run.assert_not_called()
 
 
@@ -486,3 +520,55 @@ def test_settings_view_renders_collapsed_developer_tools_expander(monkeypatch):
         assert "apt" in saved[-1]
     finally:
         win.destroy()
+
+
+def test_orchestrator_skips_readonly_cargo_in_bulk_update_and_reports_dry_run_notice(temp_db):
+    repo, _ = temp_db
+    cfg = UlumConfig(enabled_adapters=["pipx", "cargo"])
+    orch = Orchestrator(repo, cfg)
+    lines = []
+
+    def fake_run(cmd, **kwargs):
+        assert kwargs.get("require_root") is False
+        if cmd == ["pipx", "upgrade-all"]:
+            return subprocess.CompletedProcess(cmd, 0, "upgraded\n", "")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    with (
+        patch("ulum.adapters.devtools.command_exists", side_effect=lambda b: b in ("pipx", "cargo")),
+        patch("ulum.adapters.devtools.run_cmd", side_effect=fake_run) as mock_run,
+    ):
+        # check_updates_detailed surfaces adapter last_notice in source_status
+        detailed = orch.check_updates_detailed(refresh=True)
+        assert "cargo-install-update" in detailed["source_status"]["cargo"].get("notice", "")
+
+        # Bulk update skips read-only cargo cleanly instead of failing the run
+        bulk_res = orch.execute_updates(dry_run=False, on_line=lines.append)
+        assert [src for src, _ in bulk_res] == ["pipx"]
+        assert bulk_res[0][1].success is True
+        assert any("CARGO" in ln and "Skipped" in ln and "cargo-install-update" in ln for ln in lines)
+
+        # Bulk dry-run reports a clear skip notice instead of "Dry-run command: "
+        bulk_dry = orch.execute_updates(dry_run=True)
+        dry_by_src = dict(bulk_dry)
+        assert dry_by_src["pipx"].stdout == "Dry-run command: pipx upgrade-all"
+        assert dry_by_src["cargo"].success is True
+        assert "Dry-run command:" not in dry_by_src["cargo"].stdout
+        assert "cargo-install-update" in dry_by_src["cargo"].stdout
+
+        # Targeted dry-run also reports clear skip notice
+        targ_dry = orch.execute_updates(targets=["cargo:ripgrep"], dry_run=True)
+        assert targ_dry[0][1].success is True
+        assert "Dry-run command:" not in targ_dry[0][1].stdout
+        assert "cargo-install-update" in targ_dry[0][1].stdout
+
+        # Explicit single-source live call still returns an error for read-only cargo
+        single_res = orch.execute_updates(source="cargo", dry_run=False)
+        assert len(single_res) == 1
+        assert single_res[0][0] == "cargo"
+        assert single_res[0][1].success is False
+        assert single_res[0][1].exit_code == 1
+        assert "cargo-install-update" in (single_res[0][1].error_summary or "")
+
+        assert all(call.args[0] == ["pipx", "upgrade-all"] for call in mock_run.call_args_list)
+

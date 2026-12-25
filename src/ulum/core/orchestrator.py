@@ -466,12 +466,16 @@ class Orchestrator:
                 ]
                 actionable_updates.extend(src_actionable)
                 deferred_updates.extend(src_deferred)
-                source_status[name] = {
+                st_ok: Dict[str, Any] = {
                     "status": "success",
                     "elapsed": elapsed,
                     "count": len(src_actionable),
                     "error": None,
                 }
+                adapter_notice = getattr(adapters_to_run.get(name), "last_notice", None)
+                if adapter_notice:
+                    st_ok["notice"] = adapter_notice
+                source_status[name] = st_ok
             else:
                 st_entry: Dict[str, Any] = {
                     "status": "failed",
@@ -824,7 +828,14 @@ class Orchestrator:
                         rollback_by_pkg: Dict[str, Dict[str, Any]] = {}
                         if dry_run:
                             cmd = adapter.build_update_command(pkgs)
-                            res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                            if cmd:
+                                res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                            else:
+                                notice = (
+                                    getattr(adapter, "last_notice", None)
+                                    or f"No automated update command for '{src}' (read-only or unsupported)."
+                                )
+                                res = ExecutionResult(success=True, exit_code=0, stdout=f"Skipped ({src}): {notice}")
                         else:
                             if baseline is None:
                                 baseline = capture_system_baseline()
@@ -949,7 +960,23 @@ class Orchestrator:
                         bulk_rollback: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
                         if dry_run:
                             cmd = adapter.build_update_command(pkgs)
-                            res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                            if cmd:
+                                res = ExecutionResult(success=True, exit_code=0, stdout=f"Dry-run command: {' '.join(cmd)}")
+                            else:
+                                notice = (
+                                    getattr(adapter, "last_notice", None)
+                                    or f"No automated update command for '{src}' (read-only or unsupported)."
+                                )
+                                res = ExecutionResult(success=True, exit_code=0, stdout=f"Skipped ({src}): {notice}")
+                        elif source is None and not adapter.build_update_command(pkgs):
+                            notice = (
+                                getattr(adapter, "last_notice", None)
+                                or f"No automated update command for '{src}' (read-only or unsupported)."
+                            )
+                            logger.info("Skipping '%s' during bulk update: %s", src, notice)
+                            if on_line:
+                                on_line(f"[{src.upper()}] Skipped: {notice}")
+                            continue
                         else:
                             if baseline is None:
                                 baseline = capture_system_baseline()
