@@ -1,10 +1,24 @@
 from pathlib import Path
+import hashlib
+import io
+import json
+import logging
+import stat
 import struct
+import urllib.error
 
 import pytest
 
-from ulum.adapters.appimage_update import parse_upd_info, read_upd_info
+from ulum.adapters.appimage import AppImageAdapter
+from ulum.adapters.appimage_update import (
+    MAX_APPIMAGE_BYTES,
+    atomic_replace_appimage,
+    check_appimage_update,
+    parse_upd_info,
+    read_upd_info,
+)
 from ulum.core.config import ConfigCorruptError, UlumConfig, load_config, save_config
+from ulum.core.models import ApplicationRecord, ExecutionResult, ScopeType, SourceType
 
 
 def _build_elf64(
@@ -317,3 +331,456 @@ def test_config_appimage_sources_sanitizes_and_rejects_non_table(tmp_path: Path)
     assert fallback.appimage_sources == {}
     with pytest.raises(ConfigCorruptError):
         save_config(fallback, bad_file)
+
+
+# --- Task 2: GitHub update checks & atomic binary swap ---
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200):
+        self._buf = io.BytesIO(body)
+        self.status = status
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _make_app(path: Path, pkg_id: str = "myapp-1.0.0", version: str = "1.0.0") -> ApplicationRecord:
+    return ApplicationRecord(
+        source=SourceType.APPIMAGE,
+        source_scope=ScopeType.USER,
+        package_id=pkg_id,
+        display_name="MyApp",
+        installed_version=version,
+        install_location=str(path),
+    )
+
+
+def _mock_release_json(
+    tag: str = "v1.2.0",
+    asset_name: str = "MyApp-1.2.0.AppImage",
+    download_url: str = "https://github.com/owner/repo/releases/download/v1.2.0/MyApp-1.2.0.AppImage",
+    digest: str | None = None,
+    body: str = "",
+    size: int = 4096,
+) -> bytes:
+    asset: dict = {
+        "name": asset_name,
+        "browser_download_url": download_url,
+        "size": size,
+    }
+    if digest is not None:
+        asset["digest"] = digest
+    return json.dumps({
+        "tag_name": tag,
+        "body": body,
+        "assets": [
+            {
+                "name": f"{asset_name}.zsync",
+                "browser_download_url": f"{download_url}.zsync",
+                "size": 512,
+            },
+            asset,
+        ],
+    }).encode("utf-8")
+
+
+def test_max_appimage_bytes_constant():
+    assert MAX_APPIMAGE_BYTES == 250 * 1024 * 1024
+
+
+def test_check_appimage_update_gh_releases_zsync_newer_and_up_to_date(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+    expected_sha = "a" * 64
+    payload = _mock_release_json(digest=f"sha256:{expected_sha}")
+    seen_urls: list[str] = []
+
+    def fake_open(req, timeout=15, allowed_hosts=None):
+        seen_urls.append(req.full_url)
+        assert allowed_hosts == frozenset({"api.github.com"})
+        return _FakeHTTPResponse(payload)
+
+    monkeypatch.setattr(mod, "_open_pinned_url", fake_open)
+
+    app = _make_app(app_file, version="1.0.0")
+    spec = "gh-releases-zsync|owner|repo|latest|MyApp-*.AppImage.zsync"
+    upd = check_appimage_update(app, spec)
+    assert upd is not None
+    assert upd.available_version == "1.2.0"
+    assert upd.download_size_bytes == 4096
+    assert seen_urls == ["https://api.github.com/repos/owner/repo/releases/latest"]
+
+    # Already on 1.2.0 -> no update
+    assert check_appimage_update(_make_app(app_file, version="1.2.0"), spec) is None
+    # Newer local version -> no update
+    assert check_appimage_update(_make_app(app_file, version="2.0.0"), spec) is None
+
+
+def test_check_appimage_update_namespaced_tag_and_body_sha(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+    sha_hex = "b" * 64
+    payload = _mock_release_json(
+        tag="release/v1.3.0",
+        asset_name="MyApp-1.3.0.AppImage",
+        body=f"Release notes\n{sha_hex}  MyApp-1.3.0.AppImage\n",
+    )
+    seen_urls: list[str] = []
+
+    def fake_open(req, timeout=15, allowed_hosts=None):
+        seen_urls.append(req.full_url)
+        return _FakeHTTPResponse(payload)
+
+    monkeypatch.setattr(mod, "_open_pinned_url", fake_open)
+
+    app = _make_app(app_file, version="1.0.0")
+    upd = check_appimage_update(app, "gh-releases-zsync|owner|repo|release/v1.3.0|MyApp-*.AppImage.zsync")
+    assert upd is not None
+    assert upd.available_version == "1.3.0"
+    assert seen_urls[0].startswith("https://api.github.com/repos/owner/repo/releases/tags/")
+
+
+def test_check_appimage_update_manual_github_spec(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+    payload = _mock_release_json(tag="v1.5.0", asset_name="Tool-1.5.0-x86_64.AppImage")
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=15, allowed_hosts=None: _FakeHTTPResponse(payload))
+
+    app = _make_app(app_file, version="1.0.0")
+    upd = check_appimage_update(app, "github:owner/repo")
+    assert upd is not None
+    assert upd.available_version == "1.5.0"
+
+    upd_glob = check_appimage_update(app, "github:owner/repo|Tool-*.AppImage")
+    assert upd_glob is not None
+    assert upd_glob.available_version == "1.5.0"
+
+    # Non-matching glob returns None
+    assert check_appimage_update(app, "github:owner/repo|Other-*.AppImage") is None
+    # Malformed manual spec returns None
+    assert check_appimage_update(app, "github:../evil/repo") is None
+    assert check_appimage_update(app, "github:onlyowner") is None
+
+
+def test_check_appimage_update_rejects_disallowed_asset_host(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+    payload = _mock_release_json(download_url="https://evil.example.com/MyApp-1.2.0.AppImage")
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=15, allowed_hosts=None: _FakeHTTPResponse(payload))
+
+    assert check_appimage_update(_make_app(app_file), "github:owner/repo") is None
+
+
+def test_check_appimage_update_zsync_without_zsync2_reports_unsupported_delta(
+    tmp_path: Path, monkeypatch, caplog
+):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+
+    with caplog.at_level(logging.WARNING):
+        res = check_appimage_update(_make_app(app_file), "zsync|https://example.com/MyApp.AppImage.zsync")
+
+    assert res is None
+    joined = " ".join(r.getMessage() for r in caplog.records).lower()
+    assert "zsync2" in joined
+    assert "unsupported" in joined or "delta" in joined
+
+
+def test_check_appimage_update_network_error_returns_none(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+
+    def fail_open(req, timeout=15, allowed_hosts=None):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(mod, "_open_pinned_url", fail_open)
+    assert check_appimage_update(_make_app(app_file), "github:owner/repo") is None
+
+
+def _setup_app_and_desktop(tmp_path: Path, monkeypatch, filename: str = "MyApp-1.0.0.AppImage"):
+    app_dir = tmp_path / "Applications"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    app_file = app_dir / filename
+    original_bytes = _build_elf64([(b".text", b"OLD_BINARY", 1)])
+    app_file.write_bytes(original_bytes)
+    app_file.chmod(0o755)
+
+    desktop_dir = tmp_path / ".local" / "share" / "applications"
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+    desktop_file = desktop_dir / "appimage-myapp-1.0.0.desktop"
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=MyApp\n"
+        f'Exec="{app_file}" %U\n'
+        "X-AppImage-Version=MyApp-1.0.0\n"
+    )
+    desktop_file.write_text(desktop_content, encoding="utf-8")
+
+    monkeypatch.setattr(AppImageAdapter, "get_desktop_dir", classmethod(lambda cls: desktop_dir))
+    return app_dir, app_file, original_bytes, desktop_dir, desktop_file, desktop_content
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://github.com/owner/repo/releases/download/v1.2/MyApp.AppImage",
+        "https://evil.example.com/MyApp.AppImage",
+        "https://user:pass@github.com/owner/repo/releases/download/v1.2/MyApp.AppImage",
+        "file:///tmp/MyApp.AppImage",
+    ],
+)
+def test_atomic_replace_rejects_disallowed_url(tmp_path: Path, monkeypatch, bad_url: str):
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(tmp_path, monkeypatch)
+
+    res = atomic_replace_appimage(app_file, bad_url)
+    assert res.success is False
+    assert app_file.read_bytes() == original_bytes
+    assert desktop_file.read_text(encoding="utf-8") == desktop_content
+    assert not list(app_dir.glob("*.tmp"))
+
+
+def test_atomic_replace_rejects_non_elf_and_truncated_payloads(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(tmp_path, monkeypatch)
+    url = "https://github.com/owner/repo/releases/download/v1.2/MyApp.AppImage"
+
+    for payload in (b"#!/bin/sh\necho fake\n", b"\x7fE", b""):
+        monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None, p=payload: _FakeHTTPResponse(p))
+        res = atomic_replace_appimage(app_file, url)
+        assert res.success is False
+        assert "elf" in (res.error_summary or res.stderr).lower()
+        assert app_file.read_bytes() == original_bytes
+        assert desktop_file.read_text(encoding="utf-8") == desktop_content
+        assert not list(app_dir.glob("*.tmp"))
+
+
+def test_atomic_replace_checksum_mismatch_leaves_original_and_desktop_intact(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(tmp_path, monkeypatch)
+    new_bytes = _build_elf64([(b".text", b"NEW_BINARY", 1)])
+    url = "https://objects.githubusercontent.com/owner/repo/MyApp-1.2.0.AppImage"
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(new_bytes))
+
+    res = atomic_replace_appimage(app_file, url, expected_sha256="0" * 64)
+    assert res.success is False
+    assert "checksum" in (res.error_summary or res.stderr).lower()
+    assert app_file.read_bytes() == original_bytes
+    assert desktop_file.read_text(encoding="utf-8") == desktop_content
+    assert not list(app_dir.glob("*.tmp"))
+    assert not (app_dir / f"{app_file.name}.bak").exists()
+
+
+def test_atomic_replace_enforces_size_cap(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(tmp_path, monkeypatch)
+    oversized = _build_elf64([(b".text", b"X" * 2048, 1)])
+    monkeypatch.setattr(mod, "MAX_APPIMAGE_BYTES", 512)
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(oversized))
+
+    url = "https://release-assets.githubusercontent.com/owner/repo/MyApp.AppImage"
+    res = atomic_replace_appimage(app_file, url)
+    assert res.success is False
+    assert "size" in (res.error_summary or res.stderr).lower() or "large" in (res.error_summary or res.stderr).lower()
+    assert app_file.read_bytes() == original_bytes
+    assert desktop_file.read_text(encoding="utf-8") == desktop_content
+    assert not list(app_dir.glob("*.tmp"))
+
+
+def test_atomic_replace_rejects_symlinks_and_unsafe_new_filename(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, _, _ = _setup_app_and_desktop(tmp_path, monkeypatch)
+    new_bytes = _build_elf64([(b".text", b"NEW", 1)])
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(new_bytes))
+    url = "https://github.com/owner/repo/releases/download/v1.2/MyApp.AppImage"
+
+    # Symlink target rejected
+    link_target = app_dir / "Link.AppImage"
+    link_target.symlink_to(app_file)
+    assert atomic_replace_appimage(link_target, url).success is False
+
+    # Unsafe new_filename values rejected
+    for bad_name in ("../evil.AppImage", "sub/evil.AppImage", "a\\b.AppImage", "evil.sh", ""):
+        res = atomic_replace_appimage(app_file, url, new_filename=bad_name)
+        assert res.success is False, f"expected failure for {bad_name!r}"
+    assert app_file.read_bytes() == original_bytes
+
+
+def test_atomic_replace_same_filename_swaps_and_creates_bak(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(tmp_path, monkeypatch)
+    new_bytes = _build_elf64([(b".text", b"NEW_V2", 1)])
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+    url = "https://github.com/owner/repo/releases/download/v1.2/MyApp-1.0.0.AppImage"
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(new_bytes))
+
+    # Even if original had no group/other exec, owner exec is set
+    app_file.chmod(0o644)
+    res = atomic_replace_appimage(app_file, url, expected_sha256=new_sha)
+    assert res.success is True
+    assert app_file.read_bytes() == new_bytes
+    mode = stat.S_IMODE(app_file.stat().st_mode)
+    assert mode & stat.S_IXUSR
+    assert mode & stat.S_IXGRP
+    assert mode & stat.S_IXOTH
+
+    bak_file = app_dir / f"{app_file.name}.bak"
+    assert bak_file.is_file()
+    assert bak_file.read_bytes() == original_bytes
+    assert desktop_file.read_text(encoding="utf-8") == desktop_content
+    assert not list(app_dir.glob("*.tmp"))
+
+
+def test_atomic_replace_versioned_filename_updates_desktop_and_prunes_old(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, desktop_dir, desktop_file, _ = _setup_app_and_desktop(
+        tmp_path, monkeypatch, filename="MyApp-1.0.0.AppImage"
+    )
+    unrelated = desktop_dir / "other.desktop"
+    unrelated_text = '[Desktop Entry]\nName=Other\nExec="/usr/bin/other" %U\n'
+    unrelated.write_text(unrelated_text, encoding="utf-8")
+
+    new_bytes = _build_elf64([(b".text", b"NEW_V1_2_0", 1)])
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+    new_name = "MyApp-1.2.0.AppImage"
+    url = f"https://github.com/owner/repo/releases/download/v1.2.0/{new_name}"
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(new_bytes))
+
+    res = atomic_replace_appimage(app_file, url, expected_sha256=new_sha, new_filename=new_name)
+    assert res.success is True
+
+    new_path = app_dir / new_name
+    assert new_path.is_file()
+    assert new_path.read_bytes() == new_bytes
+    assert new_path.stat().st_mode & stat.S_IXUSR
+
+    # Old versioned binary pruned after swap, .bak rollback preserved
+    assert not app_file.exists()
+    bak_file = app_dir / f"{app_file.name}.bak"
+    assert bak_file.is_file()
+    assert bak_file.read_bytes() == original_bytes
+
+    # Matching .desktop updated; unrelated .desktop untouched
+    updated_desktop = desktop_file.read_text(encoding="utf-8")
+    assert f'Exec="{new_path}" %U' in updated_desktop
+    assert "X-AppImage-Version=MyApp-1.2.0" in updated_desktop
+    assert unrelated.read_text(encoding="utf-8") == unrelated_text
+
+
+def test_appimage_adapter_check_and_execute_wiring(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage as appimage_mod
+    import ulum.adapters.appimage_update as upd_mod
+
+    app_dir = tmp_path / "Applications"
+    app_dir.mkdir()
+    desktop_dir = tmp_path / ".local" / "share" / "applications"
+    desktop_dir.mkdir(parents=True)
+
+    # App with embedded .upd_info
+    embedded_spec = "gh-releases-zsync|org|embed|latest|Embed-*.AppImage.zsync"
+    embed_file = app_dir / "Embed-1.0.0.AppImage"
+    embed_file.write_bytes(_build_elf64([(b".upd_info", embedded_spec.encode("utf-8") + b"\x00", 1)]))
+
+    # App configured via [appimage_sources]
+    cfg_file = app_dir / "Cfg-2.0.0.AppImage"
+    cfg_file.write_bytes(_build_elf64([(b".text", b"cfg", 1)]))
+
+    # Plain standalone AppImage with no source
+    plain_file = app_dir / "Plain-1.0.0.AppImage"
+    plain_file.write_bytes(_build_elf64([(b".text", b"plain", 1)]))
+
+    adapter = AppImageAdapter()
+    monkeypatch.setattr(adapter, "_get_search_dirs", lambda: [app_dir])
+    monkeypatch.setattr(AppImageAdapter, "get_desktop_dir", classmethod(lambda cls: desktop_dir))
+    monkeypatch.setattr(
+        appimage_mod,
+        "load_config",
+        lambda: UlumConfig(appimage_sources={"appimage:cfg-2.0.0": "github:org/cfg"}),
+    )
+
+    # First verify plain-only returns [] and execute_update is safe no-op
+    monkeypatch.setattr(adapter, "_get_search_dirs", lambda: [])
+    assert adapter.check_updates() == []
+    noop = adapter.execute_update()
+    assert noop.success is True
+    assert noop.exit_code == 0
+
+    # Now enable all 3 apps and mock GitHub API + downloads
+    monkeypatch.setattr(adapter, "_get_search_dirs", lambda: [app_dir])
+    embed_new = _build_elf64([(b".text", b"EMBED_NEW", 1)])
+    cfg_new = _build_elf64([(b".text", b"CFG_NEW", 1)])
+    embed_sha = hashlib.sha256(embed_new).hexdigest()
+    cfg_sha = hashlib.sha256(cfg_new).hexdigest()
+
+    def fake_open(req, timeout=15, allowed_hosts=None):
+        u = req.full_url
+        if "repos/org/embed/releases/latest" in u:
+            return _FakeHTTPResponse(_mock_release_json(
+                tag="v1.1.0",
+                asset_name="Embed-1.1.0.AppImage",
+                download_url="https://github.com/org/embed/releases/download/v1.1.0/Embed-1.1.0.AppImage",
+                digest=f"sha256:{embed_sha}",
+            ))
+        if "repos/org/cfg/releases/latest" in u:
+            return _FakeHTTPResponse(_mock_release_json(
+                tag="v2.5.0",
+                asset_name="Cfg-2.5.0.AppImage",
+                download_url="https://github.com/org/cfg/releases/download/v2.5.0/Cfg-2.5.0.AppImage",
+                digest=f"sha256:{cfg_sha}",
+            ))
+        if u.endswith("Embed-1.1.0.AppImage"):
+            return _FakeHTTPResponse(embed_new)
+        if u.endswith("Cfg-2.5.0.AppImage"):
+            return _FakeHTTPResponse(cfg_new)
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    monkeypatch.setattr(upd_mod, "_open_pinned_url", fake_open)
+
+    updates = adapter.check_updates(refresh=True)
+    by_id = {u.application.package_id: u for u in updates}
+    assert set(by_id.keys()) == {"embed-1.0.0", "cfg-2.0.0"}
+    assert by_id["embed-1.0.0"].available_version == "1.1.0"
+    assert by_id["cfg-2.0.0"].available_version == "2.5.0"
+
+    # Targeted execute_update only swaps cfg-2.0.0
+    res = adapter.execute_update(targets=["cfg-2.0.0"])
+    assert res.success is True
+    assert (app_dir / "Cfg-2.5.0.AppImage").is_file()
+    assert not cfg_file.exists()
+    assert embed_file.exists()  # untouched because not targeted
+
+    # Verify failure propagation when swap fails
+    monkeypatch.setattr(
+        upd_mod,
+        "atomic_replace_appimage",
+        lambda *a, **kw: ExecutionResult(success=False, exit_code=1, stderr="boom", error_summary="boom"),
+    )
+    fail_res = adapter.execute_update(targets=["embed-1.0.0"])
+    assert fail_res.success is False
+    assert fail_res.exit_code == 1

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ulum.adapters.base import BaseAdapter
-from ulum.core.config import get_user_home
+from ulum.core.config import get_user_home, load_config
 from ulum.core.models import (
     ApplicationRecord,
     CleanupCandidate,
@@ -33,7 +33,48 @@ def _parse_desktop_exec(line: str) -> Optional[Path]:
         exe = raw.split()[0].strip("\"'")
     return Path(exe).expanduser() if exe else None
 
+def _escape_desktop_exec(path: Path) -> str:
+    """Escape a path for an XDG Desktop Entry Exec= quoted argument and field-code '%'."""
+    return (
+        str(path)
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("%", "%%")
+    )
+
+
+def _lookup_appimage_source(app: ApplicationRecord, sources: Dict[str, str]) -> Optional[str]:
+    """Resolve an AppImage update source from config, falling back to embedded .upd_info."""
+    candidates = [app.qualified_id, app.package_id]
+    if app.install_location:
+        fname = Path(app.install_location).name
+        candidates.extend([f"appimage:{fname}", f"appimage:{fname.lower()}", fname, fname.lower()])
+
+    for key in candidates:
+        spec = sources.get(key)
+        if spec:
+            return spec
+
+    lowered = {k.lower(): v for k, v in sources.items()}
+    for key in candidates:
+        spec = lowered.get(key.lower())
+        if spec:
+            return spec
+
+    if app.install_location:
+        from ulum.adapters.appimage_update import read_upd_info
+        return read_upd_info(Path(app.install_location))
+    return None
+
+
 class AppImageAdapter(BaseAdapter):
+    def __init__(self) -> None:
+        self._pending_updates: Dict[str, Any] = {}
+
     @property
     def name(self) -> str:
         return "appimage"
@@ -108,17 +149,97 @@ class AppImageAdapter(BaseAdapter):
         return apps
 
     def check_updates(self, refresh: bool = False) -> List[UpdateRecord]:
-        # Standalone AppImages do not have a unified central repository
-        return []
+        apps = self.list_installed()
+        self._pending_updates.clear()
+        if not apps:
+            return []
+
+        from ulum.adapters.appimage_update import resolve_appimage_update
+
+        sources = load_config().appimage_sources
+        updates: List[UpdateRecord] = []
+        for app in apps:
+            spec = _lookup_appimage_source(app, sources)
+            if not spec:
+                continue
+            resolved = resolve_appimage_update(app, spec)
+            if resolved is not None:
+                self._pending_updates[app.package_id.lower()] = resolved
+                updates.append(resolved.record)
+        return updates
 
     def build_update_command(self, targets: Optional[Sequence[str]] = None) -> List[str]:
         return []
 
     def execute_update(self, targets: Optional[Sequence[str]] = None) -> ExecutionResult:
+        if targets is not None and len(targets) == 0:
+            return ExecutionResult(
+                success=True,
+                exit_code=0,
+                stdout="No AppImage updates requested.",
+            )
+
+        if not self._pending_updates:
+            self.check_updates()
+
+        if not self._pending_updates:
+            return ExecutionResult(
+                success=True,
+                exit_code=0,
+                stdout="AppImages manage internal self-updates or manual binary replacement.",
+            )
+
+        if targets is not None:
+            wanted = {
+                t.strip().lower().removeprefix("appimage:")
+                for t in targets
+                if isinstance(t, str) and t.strip()
+            }
+            selected_keys = [k for k in self._pending_updates if k in wanted]
+        else:
+            selected_keys = list(self._pending_updates.keys())
+
+        if not selected_keys:
+            return ExecutionResult(
+                success=True,
+                exit_code=0,
+                stdout="No matching AppImage updates available.",
+            )
+
+        from ulum.adapters.appimage_update import atomic_replace_appimage
+
+        stdout_lines: List[str] = []
+        stderr_lines: List[str] = []
+        errors: List[str] = []
+        for key in selected_keys:
+            resolved = self._pending_updates[key]
+            app = resolved.record.application
+            if not app.install_location:
+                msg = f"Missing install location for AppImage {app.package_id}"
+                stderr_lines.append(msg)
+                errors.append(msg)
+                continue
+            res = atomic_replace_appimage(
+                Path(app.install_location),
+                resolved.download_url,
+                expected_sha256=resolved.sha256,
+                new_filename=resolved.asset_name,
+            )
+            if res.stdout:
+                stdout_lines.append(res.stdout)
+            if res.stderr:
+                stderr_lines.append(res.stderr)
+            if res.success:
+                self._pending_updates.pop(key, None)
+            else:
+                errors.append(res.error_summary or f"Failed updating {app.package_id}")
+
         return ExecutionResult(
-            success=True,
-            exit_code=0,
-            stdout="AppImages manage internal self-updates or manual binary replacement.",
+            success=(len(errors) == 0),
+            exit_code=0 if not errors else 1,
+            stdout="\n".join(stdout_lines),
+            stderr="\n".join(stderr_lines),
+            error_summary="; ".join(errors) if errors else None,
         )
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
@@ -252,16 +373,7 @@ class AppImageAdapter(BaseAdapter):
         safe_display = re.sub(r"[\r\n]+", " ", display_name).strip() or app_id
         safe_version = re.sub(r"[\r\n]+", " ", p.stem).strip()
         # Escape path for XDG Desktop Entry Exec= quoted argument and field-code '%'
-        escaped_exec = (
-            str(p)
-            .replace("\r", "")
-            .replace("\n", "")
-            .replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("$", "\\$")
-            .replace("`", "\\`")
-            .replace("%", "%%")
-        )
+        escaped_exec = _escape_desktop_exec(p)
 
         # Write clean standard .desktop file
         content = f"""[Desktop Entry]
