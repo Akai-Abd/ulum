@@ -46,10 +46,16 @@ _VERSIONLOCK_SKIP_PREFIXES = (
     "repositories loaded",
     "last metadata expiration check",
     "loaded plugins",
-    "package name",
 )
+_VERSIONLOCK_PACKAGE_NAME_RE = re.compile(r"^package\s+name:\s*(\S+)", re.IGNORECASE)
+_VERSIONLOCK_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*=")
 
 _NEEDS_RESTARTING_PKG_RE = re.compile(r"^\*\s+(\S+)")
+_NEEDS_RESTARTING_CONFIRM_PHRASES = (
+    "reboot is required",
+    "have been updated",
+    "core libraries or services",
+)
 
 
 @runtime_checkable
@@ -169,15 +175,27 @@ class FedoraDnfBackend:
             logger.debug("Unexpected exit %d from %s", res.returncode, " ".join(cmd))
             return {"required": False, "packages": []}
 
+        stdout = res.stdout or ""
         packages: List[str] = []
         seen = set()
-        for line in (res.stdout or "").splitlines():
+        for line in stdout.splitlines():
             match = _NEEDS_RESTARTING_PKG_RE.match(line.strip())
             if match:
                 pkg = match.group(1)
                 if pkg not in seen:
                     seen.add(pkg)
                     packages.append(pkg)
+
+        lower_out = stdout.lower()
+        confirmed = bool(packages) or any(
+            phrase in lower_out for phrase in _NEEDS_RESTARTING_CONFIRM_PHRASES
+        )
+        if not confirmed:
+            logger.debug(
+                "%s exited 1 without reboot confirmation output; ignoring as error.",
+                " ".join(cmd),
+            )
+            return {"required": False, "packages": []}
         return {"required": True, "packages": packages}
 
     def get_native_holds(self) -> List[str]:
@@ -196,6 +214,12 @@ class FedoraDnfBackend:
                     continue
                 lower = line.lower()
                 if any(lower.startswith(prefix) for prefix in _VERSIONLOCK_SKIP_PREFIXES):
+                    continue
+                pkg_match = _VERSIONLOCK_PACKAGE_NAME_RE.match(line)
+                if pkg_match:
+                    holds.add(pkg_match.group(1))
+                    continue
+                if _VERSIONLOCK_FIELD_RE.match(line):
                     continue
                 holds.add(line)
             return sorted(holds)

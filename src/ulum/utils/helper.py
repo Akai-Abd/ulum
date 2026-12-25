@@ -314,7 +314,12 @@ def _validate_dnf_pkg_tokens(tokens: Sequence[str], require_non_empty: bool = Fa
     if require_non_empty and not tokens:
         return False, "At least one package argument is required."
     for tok in tokens:
-        if not tok or tok.startswith("-") or not _DNF_PKG_RE.match(tok):
+        if (
+            not tok
+            or tok.startswith("-")
+            or tok.lower().endswith(".rpm")
+            or not _DNF_PKG_RE.match(tok)
+        ):
             return False, f"Invalid DNF package argument: {tok!r}"
     return True, ""
 

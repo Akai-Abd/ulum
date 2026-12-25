@@ -134,31 +134,84 @@ def test_fedora_backend_reboot_status_needs_restarting():
     ):
         assert backend.get_reboot_status() == {"required": False, "packages": []}
 
+    # Exit code 1 without reboot confirmation phrasing/packages must NOT trigger a false positive.
+    with (
+        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "needs-restarting"),
+        patch(
+            "ulum.core.backend.run_cmd",
+            return_value=subprocess.CompletedProcess(["needs-restarting", "-r"], 1, "", "rpmdb lock error"),
+        ),
+    ):
+        assert backend.get_reboot_status() == {"required": False, "packages": []}
+
+    with (
+        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "needs-restarting"),
+        patch(
+            "ulum.core.backend.run_cmd",
+            return_value=subprocess.CompletedProcess(
+                ["needs-restarting", "-r"], 1, "Failed to open RPM database\n", ""
+            ),
+        ),
+    ):
+        assert backend.get_reboot_status() == {"required": False, "packages": []}
+
+    with (
+        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "needs-restarting"),
+        patch(
+            "ulum.core.backend.run_cmd",
+            return_value=subprocess.CompletedProcess(
+                ["needs-restarting", "-r"],
+                1,
+                "Reboot is required to fully utilize these updates.\n",
+                "",
+            ),
+        ),
+    ):
+        assert backend.get_reboot_status() == {"required": True, "packages": []}
+
     with patch("ulum.core.backend.command_exists", return_value=False):
         assert backend.get_reboot_status() == {"required": False, "packages": []}
 
 
 def test_fedora_backend_get_native_holds_versionlock():
     backend = FedoraDnfBackend()
-    versionlock_out = (
-        "Updating and loading repositories:\n"
-        "Repositories loaded.\n"
+    dnf4_versionlock_out = (
+        "Last metadata expiration check: 0:05:00 ago.\n"
         "# locked by admin\n"
         "curl-0:8.9.1-1.fc41.x86_64\n"
         "kernel-0:6.11.4-301.fc41.x86_64\n"
         "curl-0:8.9.1-1.fc41.x86_64\n"
     )
     with (
-        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "dnf5"),
+        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "dnf"),
         patch(
             "ulum.core.backend.run_cmd",
-            return_value=subprocess.CompletedProcess(["dnf5", "versionlock", "list"], 0, versionlock_out, ""),
+            return_value=subprocess.CompletedProcess(["dnf", "versionlock", "list"], 0, dnf4_versionlock_out, ""),
         ),
     ):
         assert backend.get_native_holds() == [
             "curl-0:8.9.1-1.fc41.x86_64",
             "kernel-0:6.11.4-301.fc41.x86_64",
         ]
+
+    dnf5_versionlock_out = (
+        "Updating and loading repositories:\n"
+        "Repositories loaded.\n"
+        "Package name: curl\n"
+        "evr = 0:8.9.1-1.fc41\n"
+        "Package name: kernel\n"
+        "evr = 0:6.11.4-301.fc41\n"
+        "Package name: curl\n"
+        "evr = 0:8.9.1-1.fc41\n"
+    )
+    with (
+        patch("ulum.core.backend.command_exists", side_effect=lambda b: b == "dnf5"),
+        patch(
+            "ulum.core.backend.run_cmd",
+            return_value=subprocess.CompletedProcess(["dnf5", "versionlock", "list"], 0, dnf5_versionlock_out, ""),
+        ),
+    ):
+        assert backend.get_native_holds() == ["curl", "kernel"]
 
     with patch("ulum.core.backend.command_exists", return_value=False):
         assert backend.get_native_holds() == []
@@ -188,6 +241,7 @@ def test_parse_dnf_check_update_handles_dnf5_and_dnf4():
         "Repositories loaded.\n"
         "curl.x86_64                     8.9.1-2.fc41              updates\n"
         "openssl-libs.x86_64             1:3.2.2-9.fc41            updates\n"
+        "mytool.x86_64                   1.0^20241001gitabc-1.fc41 updates\n"
         "Obsoleting packages\n"
         "new-pkg.x86_64                  2.0-1.fc41                updates\n"
         "    old-pkg.x86_64              1.0-1.fc41                @updates\n"
@@ -203,6 +257,12 @@ def test_parse_dnf_check_update_handles_dnf5_and_dnf4():
             "package_id": "openssl-libs.x86_64",
             "base_name": "openssl-libs",
             "available_version": "1:3.2.2-9.fc41",
+            "repo": "updates",
+        },
+        {
+            "package_id": "mytool.x86_64",
+            "base_name": "mytool",
+            "available_version": "1.0^20241001gitabc-1.fc41",
             "repo": "updates",
         },
     ]
@@ -349,8 +409,13 @@ def test_dnf_adapter_list_installed_dependencies_removal_verify_changelog():
             return subprocess.CompletedProcess(cmd, 0, "curl\t8.9.1-1.fc41\tx86_64\ngpg-pubkey\t1234\t(none)\n", "")
         if cmd[:3] == ["rpm", "-q", "--requires"]:
             return subprocess.CompletedProcess(cmd, 0, "libcurl(x86-64)\nglibc\n", "")
-        if cmd[:3] == ["rpm", "-q", "--whatrequires"]:
-            return subprocess.CompletedProcess(cmd, 0, "git-core-2.47.0\ncurl-8.9.1\n", "")
+        if cmd == ["dnf5", "repoquery", "--installed", "--whatrequires", "curl"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "Updating and loading repositories:\nRepositories loaded.\ngit-core-2.47.0\ncurl-8.9.1\n",
+                "",
+            )
         if cmd[:3] == ["rpm", "-q", "--changelog"]:
             return subprocess.CompletedProcess(cmd, 0, "* Wed Nov 01 2024 Maintainer\n- Fix CVE\n", "")
         if cmd == ["rpm", "-q", "curl.x86_64"]:
@@ -369,7 +434,7 @@ def test_dnf_adapter_list_installed_dependencies_removal_verify_changelog():
 
         deps = adapter.get_dependencies("curl.x86_64")
         assert deps["depends"] == ["libcurl(x86-64)", "glibc"]
-        assert "git-core-2.47.0" in deps["rdepends"]
+        assert deps["rdepends"] == ["git-core-2.47.0"]
 
         plan = adapter.build_removal_plan(apps[0], complete=False)
         assert plan.native_command == ["dnf5", "remove", "-y", "curl.x86_64"]
@@ -379,6 +444,50 @@ def test_dnf_adapter_list_installed_dependencies_removal_verify_changelog():
         assert adapter.verify_state("curl.x86_64") is True
         assert adapter.verify_state("missing.x86_64") is False
         assert "Fix CVE" in adapter.get_changelog("curl.x86_64")
+
+
+def test_dnf_adapter_rdeps_fallback_uses_base_name_and_provides():
+    adapter = DnfAdapter()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:4] == ["dnf5", "repoquery", "--installed", "--whatrequires"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "repoquery unavailable")
+        if cmd == ["rpm", "-q", "--provides", "libcurl.x86_64"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "libcurl = 8.9.1-1.fc41\nlibcurl.so.4()(64bit)\nconfig(libcurl) = 8.9.1-1.fc41\n",
+                "",
+            )
+        if cmd == ["rpm", "-q", "--whatrequires", "libcurl", "libcurl.so.4()(64bit)"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                "no package requires libcurl\ngit-core-2.47.0-1.fc41.x86_64\nlibcurl-8.9.1-1.fc41.x86_64\n",
+                "",
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    target = ApplicationRecord(
+        source=SourceType.DNF,
+        source_scope=ScopeType.SYSTEM,
+        package_id="libcurl.x86_64",
+        display_name="libcurl",
+        installed_version="8.9.1-1.fc41",
+    )
+    with (
+        patch("ulum.adapters.dnf.command_exists", side_effect=lambda b: b in ("dnf5", "rpm")),
+        patch("ulum.adapters.dnf.run_cmd", side_effect=fake_run),
+    ):
+        plan = adapter.build_removal_plan(target, complete=False)
+
+    assert ["dnf5", "repoquery", "--installed", "--whatrequires", "libcurl"] in calls
+    assert ["rpm", "-q", "--provides", "libcurl.x86_64"] in calls
+    assert ["rpm", "-q", "--whatrequires", "libcurl", "libcurl.so.4()(64bit)"] in calls
+    assert plan.is_safe is False
+    assert "git-core-2.47.0-1.fc41.x86_64" in plan.safety_warnings[0]
 
 
 def test_helper_dnf_upgrade_and_remove_validation():
@@ -410,12 +519,17 @@ def test_helper_dnf_upgrade_and_remove_validation():
     assert resolve_helper_command(["dnf-upgrade", "-y"])[0] is None
     assert resolve_helper_command(["dnf-upgrade", "/tmp/evil.rpm"])[0] is None
     assert resolve_helper_command(["dnf-upgrade", "~/evil.rpm"])[0] is None
+    assert resolve_helper_command(["dnf-upgrade", "evil.rpm"])[0] is None
+    assert resolve_helper_command(["dnf-upgrade", "EVIL.RPM"])[0] is None
+    assert resolve_helper_command(["dnf-upgrade", ""])[0] is None
     assert resolve_helper_command(["dnf-upgrade", "curl;id"])[0] is None
     assert resolve_helper_command(["dnf-remove"])[0] is None
+    assert resolve_helper_command(["dnf-remove", ""])[0] is None
     assert resolve_helper_command(["dnf-remove", "a", "b"])[0] is None
     assert resolve_helper_command(["dnf-remove", "-y"])[0] is None
     assert resolve_helper_command(["dnf-remove", "--assumeyes"])[0] is None
     assert resolve_helper_command(["dnf-remove", "/tmp/evil.rpm"])[0] is None
+    assert resolve_helper_command(["dnf-remove", "evil.rpm"])[0] is None
 
     # map_command_to_helper_args
     assert map_command_to_helper_args(["dnf5", "upgrade", "-y"]) == ["dnf-upgrade"]
@@ -424,4 +538,6 @@ def test_helper_dnf_upgrade_and_remove_validation():
     assert map_command_to_helper_args(["dnf", "remove", "-y", "curl"]) == ["dnf-remove", "curl"]
     assert map_command_to_helper_args(["dnf", "upgrade", "-y", "--nogpgcheck", "curl"]) is None
     assert map_command_to_helper_args(["dnf", "upgrade", "-y", "/tmp/evil.rpm"]) is None
+    assert map_command_to_helper_args(["dnf", "upgrade", "-y", "evil.rpm"]) is None
+    assert map_command_to_helper_args(["dnf", "upgrade", "-y", ""]) is None
     assert map_command_to_helper_args(["dnf", "install", "-y", "curl"]) is None

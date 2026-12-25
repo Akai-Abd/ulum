@@ -35,7 +35,7 @@ _KNOWN_RPM_ARCHES = frozenset({
 })
 
 _DNF_UPDATE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_DNF_EVR_RE = re.compile(r"^(?:\d+:)?[A-Za-z0-9._+~-]+$")
+_DNF_EVR_RE = re.compile(r"^(?:\d+:)?[A-Za-z0-9._+~^-]+$")
 _DNF_REPO_RE = re.compile(r"^[@A-Za-z0-9._:-]+$")
 _RPM_NEVRA_SPLIT_RE = re.compile(r"^(.+)-(?:\d+:)?[^-]+-[^-]+$")
 _SKIP_CHECK_UPDATE_PREFIXES = (
@@ -388,14 +388,40 @@ class DnfAdapter(BaseAdapter):
             error_summary=err_summary,
         )
 
-    def _parse_whatrequires(self, stdout: str, package_id: str) -> List[str]:
+    @staticmethod
+    def _parse_rpm_provides(stdout: str, max_caps: int = 64) -> List[str]:
+        caps: List[str] = []
+        seen: Set[str] = set()
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            cap = line.split("=", 1)[0].strip()
+            if not cap or cap.startswith(("config(", "/")) or cap in seen:
+                continue
+            seen.add(cap)
+            caps.append(cap)
+            if len(caps) >= max_caps:
+                break
+        return caps
+
+    @staticmethod
+    def _parse_whatrequires(stdout: str, package_id: str) -> List[str]:
         base_name, _ = _split_pkg_arch(package_id)
         self_prefix = f"{base_name}-"
         rdeps: List[str] = []
         seen: Set[str] = set()
         for raw_line in stdout.splitlines():
             item = raw_line.strip()
-            if not item or item.lower().startswith("no package requires"):
+            if not item:
+                continue
+            lower = item.lower()
+            if (
+                lower.startswith("no package requires")
+                or any(lower.startswith(prefix) for prefix in _SKIP_CHECK_UPDATE_PREFIXES)
+                or "|" in item
+                or item.endswith(":")
+            ):
                 continue
             if item in (package_id, base_name):
                 continue
@@ -406,25 +432,58 @@ class DnfAdapter(BaseAdapter):
                 rdeps.append(item)
         return rdeps
 
+    def _query_reverse_dependencies(self, package_id: str) -> List[str]:
+        base_name, _ = _split_pkg_arch(package_id)
+        c_env = {"LC_ALL": "C.UTF-8"}
+        binary = self._get_binary()
+
+        if binary:
+            try:
+                res = run_cmd(
+                    [binary, "repoquery", "--installed", "--whatrequires", base_name],
+                    env=c_env,
+                    timeout=20,
+                )
+                if res.returncode == 0:
+                    return self._parse_whatrequires(res.stdout or "", package_id)
+            except Exception as exc:
+                logger.debug("repoquery --whatrequires failed for %s: %s", base_name, exc)
+
+        if not command_exists("rpm"):
+            return []
+
+        caps: List[str] = [base_name]
+        try:
+            prov_res = run_cmd(["rpm", "-q", "--provides", package_id], env=c_env, timeout=15)
+            if prov_res.returncode == 0 and prov_res.stdout:
+                for cap in self._parse_rpm_provides(prov_res.stdout):
+                    if cap not in caps:
+                        caps.append(cap)
+        except Exception as exc:
+            logger.debug("rpm -q --provides failed for %s: %s", package_id, exc)
+
+        try:
+            rdep_res = run_cmd(["rpm", "-q", "--whatrequires", *caps], env=c_env, timeout=15)
+            # rpm exits non-zero if any single queried capability has no dependents,
+            # while still printing valid dependents for the other capabilities on stdout.
+            if rdep_res.stdout:
+                return self._parse_whatrequires(rdep_res.stdout, package_id)
+        except Exception as exc:
+            logger.debug("rpm -q --whatrequires failed for %s: %s", base_name, exc)
+        return []
+
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
         binary = self._get_binary() or "dnf"
         native_cmd = [binary, "remove", "-y", target.package_id]
         safety_warnings: List[str] = []
         has_critical_rdeps = False
 
-        if command_exists("rpm"):
-            rdep_res = run_cmd(
-                ["rpm", "-q", "--whatrequires", target.package_id],
-                env={"LC_ALL": "C.UTF-8"},
-                timeout=15,
+        rdeps = self._query_reverse_dependencies(target.package_id)
+        if rdeps:
+            has_critical_rdeps = True
+            safety_warnings.append(
+                f"Warning: {len(rdeps)} installed package(s) require {target.package_id}: {', '.join(rdeps[:5])}"
             )
-            if rdep_res.returncode == 0 and rdep_res.stdout:
-                rdeps = self._parse_whatrequires(rdep_res.stdout, target.package_id)
-                if rdeps:
-                    has_critical_rdeps = True
-                    safety_warnings.append(
-                        f"Warning: {len(rdeps)} installed package(s) require {target.package_id}: {', '.join(rdeps[:5])}"
-                    )
 
         cleanup_items: List[CleanupCandidate] = []
         if complete:
@@ -482,15 +541,15 @@ class DnfAdapter(BaseAdapter):
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:
         deps: List[str] = []
-        rdeps: List[str] = []
         if command_exists("rpm"):
-            c_env = {"LC_ALL": "C.UTF-8"}
-            res_dep = run_cmd(["rpm", "-q", "--requires", package_id], env=c_env, timeout=15)
+            res_dep = run_cmd(
+                ["rpm", "-q", "--requires", package_id],
+                env={"LC_ALL": "C.UTF-8"},
+                timeout=15,
+            )
             if res_dep.returncode == 0 and res_dep.stdout:
                 deps = [line.strip() for line in res_dep.stdout.splitlines() if line.strip()]
-            res_rdep = run_cmd(["rpm", "-q", "--whatrequires", package_id], env=c_env, timeout=15)
-            if res_rdep.returncode == 0 and res_rdep.stdout:
-                rdeps = self._parse_whatrequires(res_rdep.stdout, package_id)
+        rdeps = self._query_reverse_dependencies(package_id)
         return {"depends": deps, "rdepends": rdeps}
 
     def verify_state(self, package_id: str) -> bool:
