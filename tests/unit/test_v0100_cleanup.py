@@ -401,3 +401,219 @@ def test_leftover_scanner_removal_history_filter_and_mixed_case_generic_dir(temp
     assert "cancelled-app" not in flagged
     assert "failed-nonzero" not in flagged
     assert "JetBrains" not in flagged
+
+
+def test_cli_cleanup_rc_dry_run_json(monkeypatch):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.plan_cleanup",
+        classmethod(
+            lambda cls, include_orphans=True, include_cache=True: {
+                "apt_orphans": [],
+                "flatpak_unused": [],
+                "snap_disabled": [],
+                "apt_cache_bytes": 0,
+                "apt_cache_formatted": "0 B",
+                "has_actions": False,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_dpkg_rc_packages",
+        classmethod(lambda cls: ["old-editor", "stale-tool"]),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_snap_cache_size",
+        classmethod(lambda cls, cache_dir=None: 2048),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_journal_disk_usage",
+        classmethod(lambda cls: 512 * 1024 * 1024),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_crash_reports",
+        classmethod(lambda cls, crash_dir=None: [Path("/var/crash/app.1000.crash")]),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.execute_cleanup",
+        classmethod(lambda cls, plan, **kw: (_ for _ in ()).throw(AssertionError("must not execute in dry-run"))),
+    )
+
+    res = runner.invoke(app, ["cleanup", "--rc", "--dry-run", "--json"])
+    assert res.exit_code == 0, res.stdout
+    data = json.loads(res.stdout)
+    assert data["dpkg_rc_packages"] == ["old-editor", "stale-tool"]
+    assert data["snap_cache_bytes"] == 2048
+    assert data["journal_bytes"] == 512 * 1024 * 1024
+    assert data["crash_reports"] == ["/var/crash/app.1000.crash"]
+    assert data["has_actions"] is True
+    # Backward-compatible keys preserved
+    for key in ("apt_orphans", "flatpak_unused", "snap_disabled", "apt_cache_bytes", "apt_cache_formatted"):
+        assert key in data
+
+
+@pytest.mark.parametrize("bad_size", ["10M", "5G", "500m", "100M;id"])
+def test_cli_cleanup_invalid_journal_max_rejected(bad_size: str):
+    import json
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["cleanup", "--journal-max", bad_size, "--dry-run", "--json"])
+    assert res.exit_code == 2
+    payload = json.loads(res.stdout)
+    assert "error" in payload
+    assert "100M" in payload["error"]
+
+
+def test_cli_cleanup_opt_in_execution_boundaries(monkeypatch):
+    from typer.testing import CliRunner
+    from ulum.cli.app import app
+
+    runner = CliRunner()
+    executed_cmds = []
+    helper_actions = []
+
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.plan_cleanup",
+        classmethod(
+            lambda cls, include_orphans=True, include_cache=True: {
+                "apt_orphans": [],
+                "flatpak_unused": [],
+                "snap_disabled": [],
+                "apt_cache_bytes": 0,
+                "apt_cache_formatted": "0 B",
+                "has_actions": False,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_dpkg_rc_packages",
+        classmethod(lambda cls: ["old-editor"]),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_snap_cache_size",
+        classmethod(lambda cls, cache_dir=None: 4096),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_journal_disk_usage",
+        classmethod(lambda cls: 600 * 1024 * 1024),
+    )
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_crash_reports",
+        classmethod(lambda cls, crash_dir=None: [Path("/var/crash/app.1000.crash")]),
+    )
+    monkeypatch.setattr(
+        "ulum.utils.process.run_cmd",
+        lambda cmd, **kw: (
+            executed_cmds.append((list(cmd), bool(kw.get("require_root"))))
+            or subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        ),
+    )
+    monkeypatch.setattr(
+        "ulum.cli.app._run_internal_helper_action",
+        lambda action, **kw: (
+            helper_actions.append(action)
+            or subprocess.CompletedProcess(["ulum-helper", action], 0, stdout="ok", stderr="")
+        ),
+    )
+
+    # --rc only purges rc packages; does NOT touch journal or crash reports
+    res = runner.invoke(app, ["cleanup", "--rc", "--yes"])
+    assert res.exit_code == 0, res.stdout
+    assert executed_cmds == [(["dpkg", "--purge", "old-editor"], True)]
+    assert helper_actions == []
+
+    # --journal-max vacuums journal only
+    executed_cmds.clear()
+    res = runner.invoke(app, ["cleanup", "--journal-max", "500M", "--yes"])
+    assert res.exit_code == 0, res.stdout
+    assert executed_cmds == [(["journalctl", "--vacuum-size=500M"], True)]
+    assert helper_actions == []
+
+    # --crash-reports invokes clear-crash-reports internal helper action only
+    executed_cmds.clear()
+    res = runner.invoke(app, ["cleanup", "--crash-reports", "--yes"])
+    assert res.exit_code == 0, res.stdout
+    assert executed_cmds == []
+    assert helper_actions == ["clear-crash-reports"]
+
+    # Non-opt-in: --rc --dry-run reports has_actions=False when rc list is empty even if snap/journal/crash exist
+    monkeypatch.setattr(
+        "ulum.removal.system_cleanup.SystemCleaner.get_dpkg_rc_packages",
+        classmethod(lambda cls: []),
+    )
+    res = runner.invoke(app, ["cleanup", "--rc", "--dry-run", "--json"])
+    assert res.exit_code == 0
+    import json
+    data = json.loads(res.stdout)
+    assert data["has_actions"] is False
+    assert data["snap_cache_bytes"] == 4096
+    assert data["journal_bytes"] == 600 * 1024 * 1024
+    assert data["crash_reports"] == ["/var/crash/app.1000.crash"]
+
+
+def test_gui_leftovers_extended_cleanup_and_runtime_owners(monkeypatch):
+    from unittest.mock import patch
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from ulum.gui.views.leftovers import _format_runtime_owners_text, _refresh_extended_cleanup, _show_runtime_owners
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    try:
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        assert hasattr(win, "extended_cleanup_group")
+        assert hasattr(win, "row_clean_rc")
+        assert hasattr(win, "row_clean_snap_cache")
+        assert hasattr(win, "row_clean_journal")
+        assert hasattr(win, "row_clean_crash")
+        assert hasattr(win, "btn_runtime_owners")
+        assert hasattr(win, "journal_size_dropdown")
+
+        monkeypatch.setattr(SystemCleaner, "get_dpkg_rc_packages", classmethod(lambda cls: ["old-pkg"]))
+        monkeypatch.setattr(SystemCleaner, "get_snap_cache_size", classmethod(lambda cls, cache_dir=None: 4096))
+        monkeypatch.setattr(SystemCleaner, "get_journal_disk_usage", classmethod(lambda cls: 1024 * 1024))
+        monkeypatch.setattr(SystemCleaner, "get_crash_reports", classmethod(lambda cls, crash_dir=None: [Path("/var/crash/a.crash")]))
+        monkeypatch.setattr(
+            FlatpakAdapter,
+            "get_runtime_owners",
+            lambda self: {"org.gnome.Platform//46": ["org.gnome.Calculator", "org.gnome.TextEditor"]},
+        )
+        monkeypatch.setattr(win, "run_in_background", lambda task, done: done(task(), None))
+        monkeypatch.setattr(win, "toast", lambda _m: None)
+
+        shown = []
+        monkeypatch.setattr(
+            "ulum.gui.views.leftovers.show_info_dialog",
+            lambda _p, title, msg: shown.append((title, msg)),
+        )
+
+        _refresh_extended_cleanup(win)
+        assert win.btn_clean_rc.get_sensitive() is True
+        assert win.btn_clean_snap_cache.get_sensitive() is True
+        assert win.btn_clean_journal.get_sensitive() is True
+        assert win.btn_clean_crash.get_sensitive() is True
+        assert "org.gnome.Platform//46" in win.btn_runtime_owners.get_tooltip_text()
+
+        _show_runtime_owners(win)
+        assert shown and shown[0][0] == "Flatpak Runtime Owners"
+        assert "org.gnome.Calculator" in shown[0][1]
+        assert _format_runtime_owners_text({}) .startswith("No Flatpak runtime")
+    finally:
+        win.destroy()

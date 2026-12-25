@@ -1,9 +1,11 @@
 import datetime
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from typing import Optional
 import typer
@@ -625,26 +627,109 @@ def leftovers_cmd(
     orc.repo.save_cleanup_candidates(candidates, source="system", package_id="<residual>")
     print_leftovers_table(candidates)
 
+_INTERNAL_HELPER_ACTIONS = frozenset({"snap-clean-cache", "clear-crash-reports"})
+
+
+def _run_internal_helper_action(
+    action: str,
+    on_line=None,
+    cancel_event=None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute an internal-only ulum-helper action via pkexec/sudo/direct helper binary."""
+    if action not in _INTERNAL_HELPER_ACTIONS:
+        raise ValueError(f"Unsupported internal helper action: {action!r}")
+    from ulum.utils.process import HELPER_BIN_PATH, command_exists, is_root, run_cmd, run_cmd_stream
+
+    if not (HELPER_BIN_PATH.is_file() and os.access(HELPER_BIN_PATH, os.X_OK)):
+        return subprocess.CompletedProcess(
+            [str(HELPER_BIN_PATH), action],
+            127,
+            stdout="",
+            stderr=f"Privileged helper is not installed at {HELPER_BIN_PATH}.",
+        )
+    if is_root():
+        cmd = [str(HELPER_BIN_PATH), action]
+    else:
+        can_sudo_nopasswd = False
+        if command_exists("sudo"):
+            try:
+                can_sudo_nopasswd = (
+                    subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5).returncode == 0
+                )
+            except Exception:
+                can_sudo_nopasswd = False
+        is_gui_or_non_tty = (not sys.stdin.isatty()) or bool(
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        )
+        if not can_sudo_nopasswd and is_gui_or_non_tty and command_exists("pkexec"):
+            cmd = ["pkexec", str(HELPER_BIN_PATH), action]
+        elif command_exists("sudo"):
+            cmd = ["sudo", str(HELPER_BIN_PATH), action]
+        elif command_exists("pkexec"):
+            cmd = ["pkexec", str(HELPER_BIN_PATH), action]
+        else:
+            return subprocess.CompletedProcess(
+                [str(HELPER_BIN_PATH), action],
+                1,
+                stdout="",
+                stderr="Root privileges required but neither 'sudo' nor 'pkexec' was found.",
+            )
+    if on_line is not None or cancel_event is not None:
+        return run_cmd_stream(cmd, require_root=False, timeout=120, on_line=on_line, cancel_event=cancel_event)
+    return run_cmd(cmd, require_root=False, timeout=120)
+
+
 @app.command("cleanup")
 def cleanup_cmd(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation for verified leftovers, kernels, or system cleanup"),
     kernels: bool = typer.Option(False, "--kernels", "-k", help="Purge obsolete Linux kernels and free /boot partition space"),
     orphans: bool = typer.Option(False, "--orphans", help="Remove orphaned APT packages, unused Flatpak runtimes, and disabled Snap revisions"),
     cache: bool = typer.Option(False, "--cache", help="Clean obsolete cached APT .deb packages (apt-get autoclean)"),
+    rc: bool = typer.Option(False, "--rc", help="Purge residual dpkg configuration-only (rc) packages"),
+    journal_max: Optional[str] = typer.Option(None, "--journal-max", help="Vacuum systemd journal logs to max size (100M, 200M, 500M, or 1G)"),
+    crash_reports: bool = typer.Option(False, "--crash-reports", help="Remove crash report files (.crash/.upload/.uploaded) from /var/crash"),
     dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Simulate cleanup without modifying the system"),
     json_output: bool = typer.Option(False, "--json", help="Output cleanup plan as structured JSON"),
 ):
     """Review and remove verified residual leftovers, obsolete kernels, orphaned packages, or caches."""
+    from ulum.utils.helper import _ALLOWED_JOURNAL_VACUUM_SIZES
+
+    if journal_max is not None and journal_max not in _ALLOWED_JOURNAL_VACUUM_SIZES:
+        allowed = ", ".join(sorted(_ALLOWED_JOURNAL_VACUUM_SIZES))
+        msg = f"Invalid --journal-max value {journal_max!r}. Allowed values: {allowed}."
+        if json_output:
+            sys.stdout.write(json.dumps({"error": msg}, indent=2) + "\n")
+            sys.stdout.flush()
+        else:
+            console.print(f"[bold red]Error:[/bold red] {msg}")
+        raise typer.Exit(code=2)
+
     orc = get_orchestrator()
-    if orphans or cache:
+    if orphans or cache or rc or journal_max is not None or crash_reports:
+        from ulum.cli.display import format_bytes
         from ulum.removal.system_cleanup import SystemCleaner
+
         plan = SystemCleaner.plan_cleanup(include_orphans=orphans, include_cache=cache)
+        dpkg_rc_packages = SystemCleaner.get_dpkg_rc_packages()
+        snap_cache_bytes = SystemCleaner.get_snap_cache_size()
+        journal_bytes = SystemCleaner.get_journal_disk_usage()
+        crash_report_paths = [str(p) for p in SystemCleaner.get_crash_reports()]
+        plan["dpkg_rc_packages"] = dpkg_rc_packages
+        plan["snap_cache_bytes"] = snap_cache_bytes
+        plan["journal_bytes"] = journal_bytes
+        plan["crash_reports"] = crash_report_paths
+        plan["has_actions"] = bool(
+            plan.get("has_actions")
+            or (rc and dpkg_rc_packages)
+            or (journal_max is not None and journal_bytes > 0)
+            or (crash_reports and crash_report_paths)
+        )
         if json_output:
             sys.stdout.write(json.dumps(plan, indent=2) + "\n")
             sys.stdout.flush()
             return
         if not plan["has_actions"]:
-            console.print("[green]✓ System is clean. No orphaned packages, unused runtimes, disabled snaps, or obsolete caches found.[/green]")
+            console.print("[green]✓ System is clean. No matching cleanup actions found for the requested options.[/green]")
             return
         console.print("[bold cyan]Planned System & Runtime Cleanup:[/bold cyan]")
         if plan["apt_orphans"]:
@@ -657,19 +742,67 @@ def cleanup_cmd(
         if plan["snap_disabled"]:
             snaps = ", ".join(f"{s['name']}@{s['revision']}" for s in plan["snap_disabled"][:8])
             console.print(f"  • Disabled Snap Revisions ({len(plan['snap_disabled'])}): [cyan]{snaps}[/cyan]")
+        if rc and dpkg_rc_packages:
+            console.print(f"  • Residual dpkg Configs ({len(dpkg_rc_packages)}): [red]{', '.join(dpkg_rc_packages[:10])}{'...' if len(dpkg_rc_packages) > 10 else ''}[/red]")
+        if journal_max is not None and journal_bytes > 0:
+            console.print(f"  • Systemd Journal Vacuum: [yellow]{format_bytes(journal_bytes)}[/yellow] → max [cyan]{journal_max}[/cyan]")
+        if crash_reports and crash_report_paths:
+            console.print(f"  • Crash Reports ({len(crash_report_paths)}): [red]/var/crash[/red]")
         if dry_run:
             console.print("[bold yellow]Dry-run mode: No changes were made.[/bold yellow]")
             return
         if not yes and not Confirm.ask("Proceed with these safe system cleanup operations?"):
             console.print("[dim]System cleanup cancelled.[/dim]")
             return
+        from ulum.utils.process import run_cmd
+
+        actions_done: list[str] = []
+        errors: list[str] = []
+        exit_code = 0
         with console.status("[bold red]Running system cleanup...[/bold red]"):
-            res = SystemCleaner.execute_cleanup(plan)
-        if res.success:
-            console.print(f"[bold green]✓ System cleanup complete.[/bold green] Actions: {', '.join(res.removed_items)}")
+            if orphans or cache:
+                if plan.get("apt_orphans") or plan.get("flatpak_unused") or plan.get("snap_disabled") or plan.get("apt_cache_bytes", 0) > 0:
+                    res = SystemCleaner.execute_cleanup(plan)
+                    actions_done.extend(res.removed_items)
+                    if not res.success:
+                        errors.append(res.error_summary or res.stderr or "System cleanup failed")
+                        exit_code = res.exit_code or 1
+            if rc and dpkg_rc_packages:
+                res_rc = run_cmd(
+                    ["dpkg", "--purge"] + dpkg_rc_packages,
+                    require_root=True,
+                    timeout=300,
+                    env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
+                )
+                if res_rc.returncode == 0:
+                    actions_done.append(f"apt-purge-rc ({len(dpkg_rc_packages)} pkgs)")
+                else:
+                    errors.append((res_rc.stderr or res_rc.stdout or f"dpkg --purge failed ({res_rc.returncode})").strip())
+                    exit_code = exit_code or res_rc.returncode or 1
+            if journal_max is not None and journal_bytes > 0:
+                res_j = run_cmd(
+                    ["journalctl", f"--vacuum-size={journal_max}"],
+                    require_root=True,
+                    timeout=120,
+                    env={"LC_ALL": "C.UTF-8"},
+                )
+                if res_j.returncode == 0:
+                    actions_done.append(f"journal-vacuum ({journal_max})")
+                else:
+                    errors.append((res_j.stderr or res_j.stdout or f"journalctl vacuum failed ({res_j.returncode})").strip())
+                    exit_code = exit_code or res_j.returncode or 1
+            if crash_reports and crash_report_paths:
+                res_cr = _run_internal_helper_action("clear-crash-reports")
+                if res_cr.returncode == 0:
+                    actions_done.append(f"clear-crash-reports ({len(crash_report_paths)} files)")
+                else:
+                    errors.append((res_cr.stderr or res_cr.stdout or f"clear-crash-reports failed ({res_cr.returncode})").strip())
+                    exit_code = exit_code or res_cr.returncode or 1
+        if not errors:
+            console.print(f"[bold green]✓ System cleanup complete.[/bold green] Actions: {', '.join(actions_done)}")
         else:
-            console.print(f"[bold red]✗ System cleanup finished with errors:[/bold red] {res.error_summary or res.stderr}")
-            raise typer.Exit(code=res.exit_code or 1)
+            console.print(f"[bold red]✗ System cleanup finished with errors:[/bold red] {'; '.join(errors)}")
+            raise typer.Exit(code=exit_code or 1)
         return
     if kernels:
         console.print("[bold cyan]Scanning for obsolete Linux kernels...[/bold cyan]")
