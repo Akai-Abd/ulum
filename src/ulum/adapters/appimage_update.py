@@ -299,7 +299,12 @@ def _match_appimage_asset(assets: list, pattern: str) -> Optional[dict]:
     return None
 
 
-def _extract_sha256(asset: dict, release_body: str) -> Optional[str]:
+def _extract_sha256(
+    asset: dict,
+    release_body: str,
+    *,
+    allow_generic_fallback: bool = True,
+) -> Optional[str]:
     digest = asset.get("digest")
     if isinstance(digest, str) and digest.lower().startswith("sha256:"):
         candidate = digest.split(":", 1)[1].strip()
@@ -317,6 +322,9 @@ def _extract_sha256(asset: dict, release_body: str) -> Optional[str]:
         )
         if line_match:
             return line_match.group(1).lower()
+
+    if not allow_generic_fallback:
+        return None
 
     generic_match = re.search(
         r"\bSHA-?256\b[^a-fA-F0-9\r\n]*([a-fA-F0-9]{64})\b",
@@ -427,7 +435,17 @@ def resolve_appimage_update(
     if parse_version_tuple(latest_version) <= parse_version_tuple(app.installed_version):
         return None
 
-    sha256 = _extract_sha256(asset, str(release.get("body") or ""))
+    non_zsync_assets = [
+        a for a in assets
+        if isinstance(a, dict)
+        and isinstance(a.get("name"), str)
+        and not a["name"].lower().endswith(".zsync")
+    ]
+    sha256 = _extract_sha256(
+        asset,
+        str(release.get("body") or ""),
+        allow_generic_fallback=(len(non_zsync_assets) == 1),
+    )
     size_val = asset.get("size")
     download_size = size_val if isinstance(size_val, int) and size_val >= 0 else None
 
@@ -486,16 +504,17 @@ def _split_exec_suffix(raw: str) -> str:
     return f" {parts[1]}" if len(parts) > 1 else ""
 
 
-def _update_desktop_launchers(old_path: Path, new_path: Path) -> None:
+def _update_desktop_launchers(old_path: Path, new_path: Path) -> list[Path]:
     from ulum.adapters.appimage import (
         AppImageAdapter,
         _escape_desktop_exec,
         _parse_desktop_exec,
     )
 
+    failed: list[Path] = []
     desktop_dir = AppImageAdapter.get_desktop_dir()
     if not desktop_dir.is_dir():
-        return
+        return failed
 
     old_resolved = old_path.resolve()
     escaped_new = _escape_desktop_exec(new_path)
@@ -560,6 +579,7 @@ def _update_desktop_launchers(old_path: Path, new_path: Path) -> None:
             modified += 1
         except OSError as exc:
             logger.warning("Failed updating desktop launcher %s: %s", dfile, exc)
+            failed.append(dfile)
         finally:
             if tmp_desktop is not None:
                 tmp_desktop.unlink(missing_ok=True)
@@ -574,6 +594,8 @@ def _update_desktop_launchers(old_path: Path, new_path: Path) -> None:
             )
         except OSError:
             pass
+
+    return failed
 
 
 def atomic_replace_appimage(
@@ -717,7 +739,20 @@ def atomic_replace_appimage(
         tmp_path = None
 
         if dest_path != parent_dir / target.name:
-            _update_desktop_launchers(target, dest_path)
+            failed_launchers = _update_desktop_launchers(target, dest_path)
+            if failed_launchers:
+                names = ", ".join(p.name for p in failed_launchers)
+                warn_msg = (
+                    f"Updated binary to {dest_path}, but failed updating desktop launcher(s) "
+                    f"({names}); kept superseded binary {target} intact."
+                )
+                logger.warning(warn_msg)
+                return ExecutionResult(
+                    success=True,
+                    exit_code=0,
+                    stdout=f"Updated AppImage to {dest_path} (backup: {backup_path.name}).",
+                    stderr=warn_msg,
+                )
             target.unlink(missing_ok=True)
 
         return ExecutionResult(

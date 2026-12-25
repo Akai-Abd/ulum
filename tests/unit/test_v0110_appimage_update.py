@@ -784,3 +784,75 @@ def test_appimage_adapter_check_and_execute_wiring(tmp_path: Path, monkeypatch):
     fail_res = adapter.execute_update(targets=["embed-1.0.0"])
     assert fail_res.success is False
     assert fail_res.exit_code == 1
+
+
+def test_atomic_replace_keeps_old_binary_when_desktop_update_fails(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    app_dir, app_file, original_bytes, _, desktop_file, desktop_content = _setup_app_and_desktop(
+        tmp_path, monkeypatch, filename="MyApp-1.0.0.AppImage"
+    )
+    new_bytes = _build_elf64([(b".text", b"NEW_V1_2_0", 1)])
+    new_name = "MyApp-1.2.0.AppImage"
+    url = f"https://github.com/owner/repo/releases/download/v1.2.0/{new_name}"
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=60, allowed_hosts=None: _FakeHTTPResponse(new_bytes))
+
+    real_replace = mod.os.replace
+
+    def fail_desktop_replace(src, dst):
+        if Path(dst) == desktop_file:
+            raise OSError("read-only desktop file")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", fail_desktop_replace)
+
+    res = atomic_replace_appimage(app_file, url, new_filename=new_name)
+    assert res.success is True
+    assert "failed updating desktop launcher" in res.stderr.lower()
+    assert desktop_file.name in res.stderr
+    assert app_file.is_file()
+    assert app_file.read_bytes() == original_bytes
+    assert (app_dir / new_name).is_file()
+    assert (app_dir / new_name).read_bytes() == new_bytes
+    assert desktop_file.read_text(encoding="utf-8") == desktop_content
+
+
+def test_extract_sha256_skips_generic_fallback_for_multi_asset_release(tmp_path: Path, monkeypatch):
+    import ulum.adapters.appimage_update as mod
+
+    other_sha = "c" * 64
+    app_file = tmp_path / "MyApp-1.0.0.AppImage"
+    app_file.write_bytes(_build_elf64())
+
+    # Multi-asset release with a generic SHA256 line for another asset must not bind it
+    multi_release = json.dumps({
+        "tag_name": "v1.2.0",
+        "body": f"arm64 build\nSHA256: {other_sha}\n",
+        "assets": [
+            {
+                "name": "MyApp-1.2.0-x86_64.AppImage",
+                "browser_download_url": "https://github.com/owner/repo/releases/download/v1.2.0/MyApp-1.2.0-x86_64.AppImage",
+                "size": 100,
+            },
+            {
+                "name": "MyApp-1.2.0-arm64.AppImage",
+                "browser_download_url": "https://github.com/owner/repo/releases/download/v1.2.0/MyApp-1.2.0-arm64.AppImage",
+                "size": 100,
+            },
+        ],
+    }).encode("utf-8")
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=15, allowed_hosts=None: _FakeHTTPResponse(multi_release))
+    resolved_multi = mod.resolve_appimage_update(_make_app(app_file), "github:owner/repo|MyApp-*-x86_64.AppImage")
+    assert resolved_multi is not None
+    assert resolved_multi.sha256 is None
+
+    # Single binary asset (+ optional .zsync) still accepts generic SHA256 fallback
+    single_release = _mock_release_json(
+        tag="v1.2.0",
+        asset_name="MyApp-1.2.0.AppImage",
+        body=f"SHA256: {other_sha}\n",
+    )
+    monkeypatch.setattr(mod, "_open_pinned_url", lambda req, timeout=15, allowed_hosts=None: _FakeHTTPResponse(single_release))
+    resolved_single = mod.resolve_appimage_update(_make_app(app_file), "github:owner/repo")
+    assert resolved_single is not None
+    assert resolved_single.sha256 == other_sha
