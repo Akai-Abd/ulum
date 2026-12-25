@@ -28,10 +28,14 @@ def build_settings_view(win: "MainWindow") -> None:
     )
     enabled = set(win.config.enabled_adapters)
     win._adapter_switches: Dict[str, Adw.SwitchRow] = {}
-    for key in ("apt", "flatpak", "snap", "appimage"):
+    for key in ("apt", "flatpak", "snap", "appimage", "fwupd"):
+        title = {
+            "appimage": "AppImage",
+            "fwupd": "Firmware (fwupd)",
+        }.get(key, key.upper())
         row = Adw.SwitchRow(
             use_markup=False,
-            title=key.upper() if key != "appimage" else "AppImage",
+            title=title,
             subtitle=ADAPTER_DESCRIPTIONS[key],
         )
         row.set_active(key in enabled)
