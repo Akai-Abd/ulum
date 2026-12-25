@@ -1476,6 +1476,35 @@ class Orchestrator:
         baseline: Optional[Dict[str, Any]] = None
         ran_any_live = False
         fell_back_flatpak_bulk = False
+        fell_back_flatpak_pkgs: set[str] = set()
+
+        def _run_batch_fallback() -> None:
+            nonlocal fell_back_flatpak_bulk
+            logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
+            for src, pkgs, item_scope in batch_items:
+                fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
+                fb_scopes = dict(resolved_scopes)
+                if pkgs and item_scope:
+                    for p in pkgs:
+                        # Leave unpinned dual-scope flatpak targets unscoped so fallback clears both rows.
+                        if f"{src}:{p}" not in fb_scopes and len(_resolve_scopes(src, p)) <= 1:
+                            fb_scopes[f"{src}:{p}"] = item_scope
+                if src == "flatpak":
+                    if pkgs is None:
+                        fell_back_flatpak_bulk = True
+                    else:
+                        fell_back_flatpak_pkgs.update(pkgs)
+                results.extend(
+                    self.execute_updates(
+                        targets=fb_targets,
+                        source=None if fb_targets else src,
+                        dry_run=False,
+                        on_line=on_line,
+                        cancel_event=cancel_event,
+                        target_scopes=fb_scopes,
+                        unattended=unattended,
+                    )
+                )
 
         try:
             if batch_items and manifest:
@@ -1491,26 +1520,7 @@ class Orchestrator:
                     for src, _, _ in batch_items:
                         results.append((src, ExecutionResult(success=True, exit_code=0, stdout=dry_stdout)))
                 elif not _is_helper_available():
-                    logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
-                    for src, pkgs, item_scope in batch_items:
-                        fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
-                        fb_scopes = dict(resolved_scopes)
-                        if pkgs and item_scope:
-                            for p in pkgs:
-                                fb_scopes[f"{src}:{p}"] = item_scope
-                        if src == "flatpak" and pkgs is None:
-                            fell_back_flatpak_bulk = True
-                        results.extend(
-                            self.execute_updates(
-                                targets=fb_targets,
-                                source=None if fb_targets else src,
-                                dry_run=False,
-                                on_line=on_line,
-                                cancel_event=cancel_event,
-                                target_scopes=fb_scopes,
-                                unattended=unattended,
-                            )
-                        )
+                    _run_batch_fallback()
                 else:
                     baseline = capture_system_baseline()
                     ran_any_live = True
@@ -1539,26 +1549,7 @@ class Orchestrator:
                             cancel_event=cancel_event,
                         )
                     except FileNotFoundError:
-                        logger.warning("Privileged helper %s missing; falling back to per-source execution.", HELPER_BIN_PATH)
-                        for src, pkgs, item_scope in batch_items:
-                            fb_targets = [f"{src}:{p}" for p in pkgs] if pkgs else None
-                            fb_scopes = dict(resolved_scopes)
-                            if pkgs and item_scope:
-                                for p in pkgs:
-                                    fb_scopes[f"{src}:{p}"] = item_scope
-                            if src == "flatpak" and pkgs is None:
-                                fell_back_flatpak_bulk = True
-                            results.extend(
-                                self.execute_updates(
-                                    targets=fb_targets,
-                                    source=None if fb_targets else src,
-                                    dry_run=False,
-                                    on_line=on_line,
-                                    cancel_event=cancel_event,
-                                    target_scopes=fb_scopes,
-                                    unattended=unattended,
-                                )
-                            )
+                        _run_batch_fallback()
                         proc = None
                     except PermissionError as exc:
                         err_msg = str(exc)
@@ -1601,8 +1592,13 @@ class Orchestrator:
                             results.append((src, res))
 
             for src, pkgs, item_scope in unprivileged_items:
-                if fell_back_flatpak_bulk and src == "flatpak" and item_scope == "user":
-                    continue
+                if src == "flatpak" and item_scope == "user":
+                    if fell_back_flatpak_bulk:
+                        continue
+                    if pkgs and fell_back_flatpak_pkgs:
+                        pkgs = [p for p in pkgs if p not in fell_back_flatpak_pkgs]
+                        if not pkgs:
+                            continue
                 adapter = self.adapters[src]
                 if dry_run:
                     cmd = adapter.build_update_command(pkgs)
@@ -1628,6 +1624,8 @@ class Orchestrator:
                     kwargs["on_line"] = on_line
                 if "cancel_event" in sig.parameters and cancel_event is not None:
                     kwargs["cancel_event"] = cancel_event
+                if "scope" in sig.parameters and item_scope is not None:
+                    kwargs["scope"] = item_scope
                 res = adapter.execute_update(pkgs, **kwargs)
                 finished = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 _record_item_outcome(

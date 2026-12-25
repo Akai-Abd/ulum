@@ -221,8 +221,21 @@ class FlatpakAdapter(BaseAdapter):
         targets: Optional[Sequence[str]] = None,
         on_line=None,
         cancel_event=None,
+        scope: Optional[str] = None,
     ) -> ExecutionResult:
+        if scope is not None:
+            norm_scope = scope.strip().lower()
+            if norm_scope not in (ScopeType.SYSTEM.value, ScopeType.USER.value):
+                raise ValueError(f"Invalid flatpak scope: {scope!r}. Expected 'system' or 'user'.")
+        else:
+            norm_scope = None
+
         installed_apps = self.list_installed()
+        scoped_apps = (
+            [app for app in installed_apps if app.source_scope.value == norm_scope]
+            if norm_scope is not None
+            else installed_apps
+        )
         has_user = any(app.source_scope == ScopeType.USER for app in installed_apps)
         has_system = any(app.source_scope == ScopeType.SYSTEM for app in installed_apps) or not has_user
         use_stream = on_line is not None or cancel_event is not None
@@ -242,7 +255,13 @@ class FlatpakAdapter(BaseAdapter):
             sys_targets: List[str] = []
             user_targets: List[str] = []
             for t in targets:
-                ref = self._disambiguate_ref(t, installed_apps)
+                ref = self._disambiguate_ref(t, scoped_apps)
+                if norm_scope == ScopeType.USER.value:
+                    user_targets.append(ref)
+                    continue
+                if norm_scope == ScopeType.SYSTEM.value:
+                    sys_targets.append(ref)
+                    continue
                 matching_scopes = {
                     a.source_scope for a in installed_apps if a.package_id in (t, ref)
                 }
@@ -254,6 +273,10 @@ class FlatpakAdapter(BaseAdapter):
                 results.append(_exec_sys(["flatpak", "update", "-y", "--noninteractive", "--system"] + sys_targets))
             if user_targets and not (cancel_event is not None and cancel_event.is_set()):
                 results.append(_exec_user(["flatpak", "update", "-y", "--noninteractive", "--user"] + user_targets))
+        elif norm_scope == ScopeType.USER.value:
+            results.append(_exec_user(["flatpak", "update", "-y", "--noninteractive", "--user"]))
+        elif norm_scope == ScopeType.SYSTEM.value:
+            results.append(_exec_sys(["flatpak", "update", "-y", "--noninteractive", "--system"]))
         elif is_root():
             if has_system:
                 results.append(_exec_sys(["flatpak", "update", "-y", "--noninteractive", "--system"]))

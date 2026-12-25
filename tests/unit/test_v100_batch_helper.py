@@ -475,46 +475,158 @@ class TestOrchestratorExecuteUpdatesBatch:
         remaining = {(r["source_scope"], r["package_id"]) for r in orc.repo.get_updates(source="flatpak")}
         assert remaining == {("user", "org.example.User")}
 
-    def test_should_route_dual_scope_flatpak_target_to_both_system_and_user(self, tmp_path: Path):
+    def test_should_route_dual_scope_flatpak_target_without_unprivileged_system_update(self, tmp_path: Path):
         orc = self._make_orchestrator(tmp_path, ["flatpak"])
-        orc.adapters["flatpak"].is_available = lambda: True
-        orc.repo.save_updates([
-            UpdateRecord(
-                application=ApplicationRecord(
-                    source=SourceType.FLATPAK,
-                    source_scope=ScopeType.SYSTEM,
-                    package_id="org.example.Dual",
-                    display_name="Dual",
-                    installed_version="1.0",
-                ),
-                available_version="2.0",
-            ),
-            UpdateRecord(
-                application=ApplicationRecord(
-                    source=SourceType.FLATPAK,
-                    source_scope=ScopeType.USER,
-                    package_id="org.example.Dual",
-                    display_name="Dual",
-                    installed_version="1.0",
-                ),
-                available_version="2.0",
-            ),
-        ])
-        orc.adapters["flatpak"].execute_update = MagicMock(
-            return_value=ExecutionResult(success=True, exit_code=0, stdout="user ok")
+        dual_sys = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.SYSTEM,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
         )
+        dual_user = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.USER,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
+        )
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.adapters["flatpak"].list_installed = lambda: [dual_sys, dual_user]
+        orc.repo.save_updates([
+            UpdateRecord(application=dual_sys, available_version="2.0"),
+            UpdateRecord(application=dual_user, available_version="2.0"),
+        ])
+
+        batch_cmds = []
+        flatpak_cmds = []
 
         def fake_stream(cmd, **kwargs):
+            batch_cmds.append(cmd)
             assert json.loads(cmd[2]) == [["flatpak-system-update", "org.example.Dual"]]
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream):
+        def fake_flatpak_run(cmd, **kwargs):
+            if cmd[:2] == ["flatpak", "update"]:
+                flatpak_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream), \
+             patch("ulum.adapters.flatpak.run_cmd", side_effect=fake_flatpak_run):
             results = orc.execute_updates_batch(targets=["flatpak:org.example.Dual"])
 
+        assert len(batch_cmds) == 1
+        assert flatpak_cmds == [
+            ["flatpak", "update", "-y", "--noninteractive", "--user", "org.example.Dual"]
+        ]
         assert len(results) == 2
         assert all(res.success for _, res in results)
-        orc.adapters["flatpak"].execute_update.assert_called_once()
-        assert orc.adapters["flatpak"].execute_update.call_args[0][0] == ["org.example.Dual"]
+        assert orc.repo.get_updates(source="flatpak") == []
+
+    def test_should_run_each_scope_once_for_dual_scope_flatpak_in_missing_helper_fallback(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["flatpak"])
+        dual_sys = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.SYSTEM,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
+        )
+        dual_user = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.USER,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
+        )
+        user_only = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.USER,
+            package_id="org.example.UserOnly",
+            display_name="UserOnly",
+            installed_version="1.0",
+        )
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.adapters["flatpak"].list_installed = lambda: [dual_sys, dual_user, user_only]
+        orc.repo.save_updates([
+            UpdateRecord(application=dual_sys, available_version="2.0"),
+            UpdateRecord(application=dual_user, available_version="2.0"),
+            UpdateRecord(application=user_only, available_version="2.0"),
+        ])
+
+        flatpak_cmds = []
+
+        def fake_flatpak_run(cmd, **kwargs):
+            if cmd[:2] == ["flatpak", "update"]:
+                flatpak_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch("ulum.core.orchestrator._is_helper_available", return_value=False), \
+             patch("ulum.core.orchestrator.run_cmd_stream") as mock_stream, \
+             patch("ulum.adapters.flatpak.run_cmd", side_effect=fake_flatpak_run):
+            results = orc.execute_updates_batch(
+                targets=["flatpak:org.example.Dual", "flatpak:org.example.UserOnly"]
+            )
+
+        mock_stream.assert_not_called()
+        # Unscoped fallback invokes FlatpakAdapter._disambiguate_ref across both scopes (appending //stable).
+        assert flatpak_cmds == [
+            ["flatpak", "update", "-y", "--noninteractive", "--system", "org.example.Dual//stable"],
+            ["flatpak", "update", "-y", "--noninteractive", "--user", "org.example.Dual//stable"],
+            ["flatpak", "update", "-y", "--noninteractive", "--user", "org.example.UserOnly"],
+        ]
+        assert len(results) == 2
+        assert all(res.success for _, res in results)
+        assert orc.repo.get_updates(source="flatpak") == []
+
+    def test_should_reject_invalid_scope_in_flatpak_execute_update(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["flatpak"])
+        with pytest.raises(ValueError, match="Invalid flatpak scope"):
+            orc.adapters["flatpak"].execute_update(["org.example.App"], scope="global")
+
+    def test_should_not_run_system_flatpak_update_for_bulk_user_item(self, tmp_path: Path):
+        orc = self._make_orchestrator(tmp_path, ["flatpak"])
+        dual_sys = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.SYSTEM,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
+        )
+        dual_user = ApplicationRecord(
+            source=SourceType.FLATPAK,
+            source_scope=ScopeType.USER,
+            package_id="org.example.Dual",
+            display_name="Dual",
+            installed_version="1.0",
+        )
+        orc.adapters["flatpak"].is_available = lambda: True
+        orc.adapters["flatpak"].list_installed = lambda: [dual_sys, dual_user]
+        orc.repo.save_updates([
+            UpdateRecord(application=dual_sys, available_version="2.0"),
+            UpdateRecord(application=dual_user, available_version="2.0"),
+        ])
+
+        flatpak_cmds = []
+
+        def fake_stream(cmd, **kwargs):
+            assert json.loads(cmd[2]) == [["flatpak-system-update"]]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_flatpak_run(cmd, **kwargs):
+            if cmd[:2] == ["flatpak", "update"]:
+                flatpak_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch("ulum.core.orchestrator.run_cmd_stream", side_effect=fake_stream), \
+             patch("ulum.adapters.flatpak.run_cmd", side_effect=fake_flatpak_run):
+            results = orc.execute_updates_batch()
+
+        assert flatpak_cmds == [
+            ["flatpak", "update", "-y", "--noninteractive", "--user", "org.example.Dual"]
+        ]
+        assert len(results) == 2
+        assert all(res.success for _, res in results)
         assert orc.repo.get_updates(source="flatpak") == []
 
     def test_should_delete_and_record_history_for_unprivileged_and_batch_updates_with_rollback_meta(
