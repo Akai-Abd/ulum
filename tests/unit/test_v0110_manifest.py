@@ -678,3 +678,203 @@ class TestHelperInstallActions:
         assert map_command_to_helper_args(
             ["flatpak", "install", "--system", "flathub", "evil.flatpakref"]
         ) is None
+
+
+class TestManifestCLI:
+    def _isolate_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "cli_manifest.db"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def test_cli_export_json_redacted_is_valid_and_strips_sensitive_data(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        orc = _make_mock_orchestrator()
+
+        with (
+            patch("ulum.cli.app.get_orchestrator", return_value=orc),
+            patch("ulum.core.manifest.get_system_info", return_value=_fake_sys_info()),
+            patch("ulum.core.manifest.get_user_home", return_value=Path("/home/alice")),
+            patch("ulum.core.manifest._detect_username", return_value="alice"),
+            patch("ulum.core.manifest.socket.gethostname", return_value="alice-workstation"),
+            patch("ulum.core.manifest.command_exists", return_value=False),
+        ):
+            result = CliRunner().invoke(app, ["export", "--format", "json", "--redact"])
+
+        assert result.exit_code == 0, result.stdout
+        parsed = json.loads(result.stdout)
+        assert parsed["schema_version"] == 1
+        assert parsed["host"]["username"] == "<user>"
+        assert parsed["host"]["home_dir"] == "~"
+        assert parsed["host"]["hostname"] == "<hostname>"
+        assert not parsed["automation"].get("webhook_url")
+        assert "/home/alice" not in result.stdout
+        assert "alice-workstation" not in result.stdout
+        assert "https://hooks.example.com/secret-endpoint" not in result.stdout
+        assert parsed["ignored_leftovers"] == ["~/.config/old-app", "~/.cache/stale"]
+
+    def test_cli_export_toml_to_output_file(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        orc = _make_mock_orchestrator()
+        out_path = tmp_path / "exports" / "manifest.toml"
+
+        with (
+            patch("ulum.cli.app.get_orchestrator", return_value=orc),
+            patch("ulum.core.manifest.get_system_info", return_value=_fake_sys_info()),
+            patch("ulum.core.manifest.get_user_home", return_value=Path("/home/alice")),
+            patch("ulum.core.manifest._detect_username", return_value="alice"),
+            patch("ulum.core.manifest.socket.gethostname", return_value="alice-workstation"),
+            patch("ulum.core.manifest.command_exists", return_value=False),
+        ):
+            result = CliRunner().invoke(
+                app, ["export", "--format", "toml", "--redact", "--output", str(out_path)]
+            )
+
+        assert result.exit_code == 0, result.stdout
+        assert out_path.is_file()
+        parsed = tomllib.loads(out_path.read_text(encoding="utf-8"))
+        assert parsed["schema_version"] == 1
+        assert parsed["host"]["home_dir"] == "~"
+        assert "webhook_url" not in parsed["automation"]
+
+    def test_cli_export_rejects_unsupported_format(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        result = CliRunner().invoke(app, ["export", "--format", "yaml"])
+        assert result.exit_code != 0
+        assert "unsupported" in (result.output or "").lower()
+
+    def test_cli_import_dry_run_lists_missing_without_executing(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        orc = _make_mock_orchestrator()
+        manifest_path = tmp_path / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "excluded_packages": ["apt:firefox"],
+                    "packages": {
+                        "apt_manual": ["curl", "htop"],
+                        "flatpak": [
+                            {"package_id": "org.gnome.Calculator", "scope": "system", "remote": "flathub"},
+                            {"package_id": "org.gimp.GIMP", "scope": "user", "remote": "flathub"},
+                        ],
+                        "snap": ["vlc", "code"],
+                        "appimage": [
+                            {"package_id": "krita", "display_name": "Krita", "version": "5.2.0"},
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            patch("ulum.cli.app.get_orchestrator", return_value=orc),
+            patch("ulum.utils.process.run_cmd") as mock_run,
+        ):
+            result = CliRunner().invoke(app, ["import", str(manifest_path), "--dry-run"])
+
+        assert result.exit_code == 0, result.stdout
+        assert "htop" in result.stdout
+        assert "org.gimp.GIMP" in result.stdout
+        assert "code" in result.stdout
+        assert "krita" in result.stdout.lower()
+        assert "apt:firefox" in result.stdout
+        mock_run.assert_not_called()
+
+    def test_cli_import_rejects_flag_like_package_before_running_commands(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        orc = _make_mock_orchestrator(apps=[])
+        manifest_path = tmp_path / "evil.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "packages": {
+                        "apt_manual": ["curl", "--force"],
+                        "flatpak": [],
+                        "snap": [],
+                        "appimage": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            patch("ulum.cli.app.get_orchestrator", return_value=orc),
+            patch("ulum.utils.process.run_cmd") as mock_run,
+        ):
+            result = CliRunner().invoke(app, ["import", str(manifest_path), "--yes"])
+
+        assert result.exit_code != 0
+        assert "--force" in result.output or "invalid" in result.output.lower()
+        mock_run.assert_not_called()
+
+    def test_cli_import_yes_executes_allowlisted_installs(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from ulum.cli.app import app
+
+        self._isolate_env(tmp_path, monkeypatch)
+        orc = _make_mock_orchestrator(apps=[])
+        manifest_path = tmp_path / "restore.toml"
+        manifest_path.write_text(
+            "\n".join(
+                [
+                    "schema_version = 1",
+                    "",
+                    "[packages]",
+                    'apt_manual = ["curl", "git"]',
+                    'snap = ["vlc"]',
+                    "",
+                    "[[packages.flatpak]]",
+                    'package_id = "org.gnome.Calculator"',
+                    'scope = "system"',
+                    'remote = "flathub"',
+                    "",
+                    "[[packages.flatpak]]",
+                    'package_id = "org.gimp.GIMP"',
+                    'scope = "user"',
+                    'remote = "flathub"',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), bool(kwargs.get("require_root", False))))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            patch("ulum.cli.app.get_orchestrator", return_value=orc),
+            patch("ulum.utils.process.run_cmd", side_effect=fake_run),
+        ):
+            result = CliRunner().invoke(app, ["import", str(manifest_path), "--yes"])
+
+        assert result.exit_code == 0, result.stdout
+        assert (["apt-get", "install", "-y", "curl", "git"], True) in calls
+        assert (
+            ["flatpak", "install", "--system", "-y", "--noninteractive", "flathub", "org.gnome.Calculator"],
+            True,
+        ) in calls
+        assert (
+            ["flatpak", "install", "--user", "-y", "--noninteractive", "flathub", "org.gimp.GIMP"],
+            False,
+        ) in calls
+        assert (["snap", "install", "vlc"], True) in calls

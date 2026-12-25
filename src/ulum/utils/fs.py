@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 from ulum.db.repository import Repository
@@ -127,3 +128,32 @@ def remove_cleanup_candidates(
                 on_error(p, e)
 
     return deleted, errors
+
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text to path via temp file, fsync, and os.replace."""
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink destination: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            delete=False,
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(content)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass

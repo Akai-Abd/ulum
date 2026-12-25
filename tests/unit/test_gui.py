@@ -715,3 +715,142 @@ def test_gui_settings_automation_controls_and_validation(tmp_path, monkeypatch):
         assert win.automation_prestage_row.get_active() is True
     finally:
         win.destroy()
+
+
+def test_settings_export_manifest_controls_and_redacted_bundle(tmp_path, monkeypatch):
+    import json
+    import time
+    from pathlib import Path
+    from ulum.core.config import AutomationConfig, UlumConfig
+    from ulum.core.models import ApplicationRecord, ScopeType, SourceType, SystemInfo
+
+    gi = pytest.importorskip("gi")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gio, GLib
+        from ulum.gui.window import MainWindow
+    except Exception:
+        pytest.skip("GTK 4.0 / Libadwaita 1.x environment not available")
+
+    monkeypatch.setenv("ULUM_DB_PATH", str(tmp_path / "gui_export.db"))
+    cfg_dir = tmp_path / "xdg_config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_dir))
+
+    initial_cfg = UlumConfig(
+        enabled_adapters=["apt", "flatpak", "snap", "appimage"],
+        ignored_leftovers=["/home/alice/.config/old-app"],
+        automation=AutomationConfig(
+            cadence="daily",
+            quiet_hours="22:00-07:00",
+            prestage_downloads=False,
+            webhook_url="https://hooks.example.com/private-gui-hook",
+        ),
+    )
+    monkeypatch.setattr("ulum.gui.window.load_config", lambda: initial_cfg)
+
+    try:
+        with patch.object(MainWindow, "_refresh_home_async"), patch.object(
+            MainWindow, "_auto_check_updates_async"
+        ):
+            win = MainWindow()
+    except Exception as e:
+        pytest.skip(f"GTK4 display not available: {e}")
+
+    try:
+        assert hasattr(win, "export_group")
+        assert hasattr(win, "export_redact_row")
+        assert hasattr(win, "btn_export_manifest")
+        assert win.export_redact_row.get_active() is True
+
+        win.repo.save_applications(
+            [
+                ApplicationRecord(
+                    source=SourceType.APPIMAGE,
+                    source_scope=ScopeType.USER,
+                    package_id="obsidian",
+                    display_name="Obsidian",
+                    installed_version="1.6.7",
+                    install_location="/home/alice/Applications/Obsidian.AppImage",
+                )
+            ],
+            prune_source="appimage",
+        )
+
+        out_path = tmp_path / "ulum-manifest.json"
+        toasts = []
+        errors = []
+        monkeypatch.setattr(win, "toast", lambda msg: toasts.append(msg))
+        monkeypatch.setattr(
+            "ulum.gui.views.settings.show_error_dialog",
+            lambda _p, title, msg: errors.append((title, msg)),
+            raising=False,
+        )
+
+        class _FakeFileDialog:
+            def __init__(self, **_kwargs):
+                self.initial_name = None
+
+            def set_initial_name(self, name):
+                self.initial_name = name
+
+            def set_filters(self, _filters):
+                pass
+
+            def set_default_filter(self, _flt):
+                pass
+
+            def save(self, _parent, _cancellable, callback):
+                callback(self, None)
+
+            def save_finish(self, _result):
+                return Gio.File.new_for_path(str(out_path))
+
+        fake_sys = SystemInfo(
+            distro_id="linuxmint",
+            distro_name="Linux Mint",
+            distro_version="22",
+            arch="x86_64",
+            kernel="6.8.0-50-generic",
+            is_supported=True,
+        )
+
+        monkeypatch.setattr("ulum.gui.views.settings.Gtk.FileDialog", _FakeFileDialog)
+        fake_doctor = type(
+            "_FakeReport",
+            (),
+            {"to_dict": lambda self: {"overall_status": "healthy", "checks": []}},
+        )()
+
+        with (
+            patch("ulum.core.manifest.get_system_info", return_value=fake_sys),
+            patch("ulum.core.manifest.get_user_home", return_value=Path("/home/alice")),
+            patch("ulum.core.manifest._detect_username", return_value="alice"),
+            patch("ulum.core.manifest.socket.gethostname", return_value="alice-box"),
+            patch("ulum.core.manifest.command_exists", return_value=False),
+            patch("ulum.doctor.health.SystemDoctor.run_all_checks", return_value=fake_doctor),
+        ):
+            win.btn_export_manifest.emit("clicked")
+            ctx = GLib.MainContext.default()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not toasts and not errors:
+                while ctx.pending():
+                    ctx.iteration(False)
+                time.sleep(0.02)
+
+        assert errors == []
+        assert toasts
+        assert out_path.is_file()
+        raw = out_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        assert data["host"]["home_dir"] == "~"
+        assert data["host"]["username"] == "<user>"
+        assert data["host"]["hostname"] == "<hostname>"
+        assert not data["automation"].get("webhook_url")
+        assert "/home/alice" not in raw
+        assert "alice-box" not in raw
+        assert "private-gui-hook" not in raw
+        assert data["ignored_leftovers"] == ["~/.config/old-app"]
+        assert data["packages"]["appimage"][0]["install_location"] == "~/Applications/Obsidian.AppImage"
+    finally:
+        win.destroy()

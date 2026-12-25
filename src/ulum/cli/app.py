@@ -1570,6 +1570,235 @@ def schedule_cmd(
     console.print("[bold green]✓ Background update notification timer installed and activated.[/bold green]")
     console.print(f"ULUM will silently check ({cadence}) and display a desktop notification when updates arrive.")
 
+
+_MANIFEST_FORMATS = ("json", "toml", "md", "csv")
+
+
+def _load_manifest_file(file: Path) -> dict:
+    import tomllib
+
+    if not file.is_file():
+        raise FileNotFoundError(f"Manifest file not found: {file}")
+    raw = file.read_text(encoding="utf-8")
+    if file.suffix.lower() == ".toml":
+        parsed = tomllib.loads(raw)
+    else:
+        parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("Manifest root must be a JSON/TOML object.")
+    packages = parsed.get("packages")
+    if packages is not None and not isinstance(packages, dict):
+        raise ValueError("Manifest 'packages' section must be an object/table.")
+    return parsed
+
+
+def _validate_import_packages(
+    missing_apt: list[str],
+    missing_flatpak: list[dict],
+    missing_snap: list[str],
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    from ulum.utils.helper import (
+        _validate_apt_install_tokens,
+        _validate_flatpak_install_pair,
+        _validate_snap_install_name,
+    )
+
+    errors: list[str] = []
+    if missing_apt:
+        ok, err = _validate_apt_install_tokens(missing_apt)
+        if not ok:
+            errors.append(err)
+
+    validated_flatpaks: list[tuple[str, str, str]] = []
+    for item in missing_flatpak:
+        pkg_id = str(item.get("package_id") or "").strip()
+        scope = str(item.get("scope") or "system").strip().lower()
+        remote = str(item.get("remote") or "flathub").strip()
+        if scope not in ("system", "user"):
+            errors.append(f"Invalid flatpak scope {scope!r} for {pkg_id!r}. Expected 'system' or 'user'.")
+            continue
+        ok, err = _validate_flatpak_install_pair([remote, pkg_id])
+        if not ok:
+            errors.append(err)
+            continue
+        validated_flatpaks.append((scope, remote, pkg_id))
+
+    for snap_name in missing_snap:
+        ok, err = _validate_snap_install_name([snap_name])
+        if not ok:
+            errors.append(err)
+
+    return validated_flatpaks, errors
+
+
+@app.command("export")
+def export_cmd(
+    fmt: str = typer.Option("json", "--format", "-f", help="Output format: json, toml, md, or csv"),
+    include_doctor: bool = typer.Option(False, "--include-doctor", help="Include System Doctor health summary"),
+    include_history: bool = typer.Option(False, "--include-history", help="Include update and removal history"),
+    redact: bool = typer.Option(False, "--redact", help="Strip username, home directory path, hostname, and secrets"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Write manifest output to a file path"),
+):
+    """Export system configuration, installed packages, and optional audit data."""
+    from ulum.core.manifest import build_manifest, format_manifest, redact_manifest
+    from ulum.utils.fs import atomic_write_text
+
+    normalized_fmt = fmt.strip().lower()
+    if normalized_fmt not in _MANIFEST_FORMATS:
+        allowed = ", ".join(_MANIFEST_FORMATS)
+        console.print(
+            f"[bold red]Error:[/bold red] Unsupported manifest format {rich_escape(fmt)!r}. Expected one of: {allowed}."
+        )
+        raise typer.Exit(code=2)
+
+    orc = get_orchestrator()
+    manifest = build_manifest(orc, include_doctor=include_doctor, include_history=include_history)
+    if redact:
+        host = manifest.get("host") or {}
+        manifest = redact_manifest(
+            manifest,
+            username=str(host.get("username") or ""),
+            home_dir=str(host.get("home_dir") or ""),
+            hostname=str(host.get("hostname") or ""),
+        )
+
+    rendered = format_manifest(manifest, normalized_fmt)
+    if output is not None:
+        try:
+            atomic_write_text(output, rendered)
+        except OSError as exc:
+            console.print(f"[bold red]Error writing manifest:[/bold red] {rich_escape(str(exc))}")
+            raise typer.Exit(code=1)
+        console.print(f"[bold green]✓ Manifest exported to[/bold green] {rich_escape(str(output))}")
+        return
+
+    sys.stdout.write(rendered)
+    sys.stdout.flush()
+
+
+@app.command("import")
+def import_cmd(
+    file: Path = typer.Argument(..., help="Path to a JSON or TOML manifest file"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Preview missing packages without installing"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip interactive confirmation before installing"),
+):
+    """Compare a manifest against installed software and optionally install missing packages."""
+    from ulum.core.manifest import diff_manifest
+    from ulum.utils.process import run_cmd
+
+    try:
+        manifest = _load_manifest_file(file)
+    except Exception as exc:
+        console.print(f"[bold red]Error loading manifest:[/bold red] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1)
+
+    orc = get_orchestrator()
+    installed = orc.repo.get_applications()
+    diff = diff_manifest(manifest, installed)
+
+    missing_apt = list(diff.get("apt") or [])
+    missing_flatpak = list(diff.get("flatpak") or [])
+    missing_snap = list(diff.get("snap") or [])
+    missing_appimage = list(diff.get("appimage") or [])
+    excluded = list(diff.get("excluded_packages") or [])
+
+    validated_flatpaks, validation_errors = _validate_import_packages(
+        missing_apt, missing_flatpak, missing_snap
+    )
+    if validation_errors:
+        for err in validation_errors:
+            console.print(f"[bold red]Invalid manifest package entry:[/bold red] {rich_escape(err)}")
+        raise typer.Exit(code=2)
+
+    if excluded:
+        escaped_excl = ", ".join(rich_escape(str(pkg)) for pkg in excluded)
+        console.print(f"[yellow]Excluded / held packages in manifest:[/yellow] {escaped_excl}")
+
+    total_installable = len(missing_apt) + len(validated_flatpaks) + len(missing_snap)
+    if total_installable == 0 and not missing_appimage:
+        console.print("[bold green]✓ All packages from this manifest are already installed.[/bold green]")
+        return
+
+    if missing_apt:
+        console.print(f"[bold cyan]Missing APT packages ({len(missing_apt)}):[/bold cyan]")
+        console.print("  " + ", ".join(rich_escape(pkg) for pkg in missing_apt))
+    if validated_flatpaks:
+        console.print(f"[bold cyan]Missing Flatpak packages ({len(validated_flatpaks)}):[/bold cyan]")
+        for scope, remote, pkg_id in validated_flatpaks:
+            console.print(
+                f"  • {rich_escape(pkg_id)} [dim](scope={rich_escape(scope)}, remote={rich_escape(remote)})[/dim]"
+            )
+    if missing_snap:
+        console.print(f"[bold cyan]Missing Snap packages ({len(missing_snap)}):[/bold cyan]")
+        console.print("  " + ", ".join(rich_escape(pkg) for pkg in missing_snap))
+    if missing_appimage:
+        console.print(
+            f"[bold yellow]Missing AppImages ({len(missing_appimage)}, manual download required):[/bold yellow]"
+        )
+        for item in missing_appimage:
+            name = rich_escape(str(item.get("display_name") or item.get("package_id") or "AppImage"))
+            src_hint = str(item.get("source") or item.get("install_location") or "").strip()
+            hint_txt = f" — {rich_escape(src_hint)}" if src_hint else ""
+            console.print(f"  • {name}{hint_txt}")
+
+    if dry_run:
+        console.print("[bold yellow]Dry-run complete. No packages were installed.[/bold yellow]")
+        return
+
+    if total_installable == 0:
+        console.print("[dim]No installable APT, Flatpak, or Snap packages missing. AppImages are informational only.[/dim]")
+        return
+
+    if not yes:
+        if not typer.confirm(f"Install {total_installable} missing package(s) from {file.name}?"):
+            console.print("[dim]Import cancelled by user.[/dim]")
+            raise typer.Exit(code=0)
+
+    def _run_install_step(label: str, cmd: list[str], *, require_root: bool, env: dict[str, str]) -> bool:
+        try:
+            res = run_cmd(cmd, require_root=require_root, env=env)
+        except (OSError, PermissionError, subprocess.TimeoutExpired) as exc:
+            console.print(f"[bold red]✗ {label} failed:[/bold red] {rich_escape(str(exc))}")
+            return False
+        if res.returncode == 0:
+            console.print(f"[bold green]✓ Installed {label}.[/bold green]")
+            return True
+        detail = rich_escape((res.stderr or res.stdout or f"exit {res.returncode}").strip())
+        console.print(f"[bold red]✗ {label} failed:[/bold red] {detail}")
+        return False
+
+    had_failure = False
+    if missing_apt:
+        ok = _run_install_step(
+            f"{len(missing_apt)} APT package(s)",
+            ["apt-get", "install", "-y"] + missing_apt,
+            require_root=True,
+            env={"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"},
+        )
+        had_failure = had_failure or not ok
+
+    for scope, remote, pkg_id in validated_flatpaks:
+        scope_flag = "--user" if scope == "user" else "--system"
+        ok = _run_install_step(
+            f"Flatpak: {rich_escape(pkg_id)} ({scope})",
+            ["flatpak", "install", scope_flag, "-y", "--noninteractive", remote, pkg_id],
+            require_root=(scope == "system"),
+            env={"LC_ALL": "C.UTF-8"},
+        )
+        had_failure = had_failure or not ok
+
+    for snap_name in missing_snap:
+        ok = _run_install_step(
+            f"Snap: {rich_escape(snap_name)}",
+            ["snap", "install", snap_name],
+            require_root=True,
+            env={"LC_ALL": "C.UTF-8"},
+        )
+        had_failure = had_failure or not ok
+
+    if had_failure:
+        raise typer.Exit(code=1)
+
 @app.command("changelog")
 def changelog_cmd(
     package: str = typer.Argument(..., help="Qualified package ID (e.g. apt:firefox, flatpak:org.mozilla.firefox, snap:vlc)"),

@@ -1,12 +1,14 @@
 """View 6: Settings & About view builder."""
+from pathlib import Path
 import platform
+import threading
 from typing import TYPE_CHECKING, Dict, List
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
 from ulum import __version__
 from ulum.core.automation import _QUIET_HOURS_RE, is_valid_webhook_url
@@ -16,11 +18,13 @@ from ulum.core.config import (
     VALID_AUTOMATION_CADENCES,
     save_config,
 )
+from ulum.core.manifest import build_manifest, format_manifest, redact_manifest
 from ulum.core.system import get_system_info
 from ulum.db.database import get_db_path
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.gui.dialogs import show_error_dialog
 from ulum.gui.widgets import ADAPTER_DESCRIPTIONS, _make_action_bar, _make_button
+from ulum.utils.fs import atomic_write_text
 
 if TYPE_CHECKING:
     from ulum.gui.window import MainWindow
@@ -247,6 +251,104 @@ def _build_automation_group(win: "MainWindow") -> Adw.PreferencesGroup:
     return group
 
 
+def _export_manifest_to_path(win: "MainWindow", dest_path: Path) -> None:
+    use_redact = bool(win.export_redact_row.get_active())
+    win.btn_export_manifest.set_sensitive(False)
+
+    def _finish(err: Exception | None) -> bool:
+        win.btn_export_manifest.set_sensitive(True)
+        if err is None:
+            win.toast(f"Exported manifest to {dest_path.name}.")
+        else:
+            show_error_dialog(win, "Export Error", str(err))
+        return False
+
+    def _worker() -> None:
+        err: Exception | None = None
+        try:
+            manifest = build_manifest(
+                win.orchestrator,
+                include_doctor=True,
+                include_history=True,
+            )
+            if use_redact:
+                host = manifest.get("host") or {}
+                manifest = redact_manifest(
+                    manifest,
+                    username=str(host.get("username") or ""),
+                    home_dir=str(host.get("home_dir") or ""),
+                    hostname=str(host.get("hostname") or ""),
+                )
+            rendered = format_manifest(manifest, "json")
+            atomic_write_text(dest_path, rendered)
+        except Exception as exc:
+            err = exc
+        GLib.idle_add(_finish, err)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _build_export_group(win: "MainWindow") -> Adw.PreferencesGroup:
+    group = Adw.PreferencesGroup(
+        title="Export Manifest / Diagnostic Bundle",
+        description="Save a portable JSON snapshot of installed software, settings, history, and diagnostics.",
+    )
+    win.export_group = group
+
+    win.export_redact_row = Adw.SwitchRow(
+        use_markup=False,
+        title="Redact Personal Info",
+        subtitle="Strip username, home directory path, hostname, and webhook URL from exported bundles",
+    )
+    win.export_redact_row.set_active(True)
+    group.add(win.export_redact_row)
+
+    export_actions_row = Adw.PreferencesRow()
+    export_actions_row.set_activatable(False)
+    export_flow = _make_action_bar()
+    export_flow.set_margin_top(10)
+    export_flow.set_margin_bottom(10)
+    export_flow.set_margin_start(12)
+    export_flow.set_margin_end(12)
+
+    win.btn_export_manifest = _make_button("Export Manifest", "document-save-symbolic")
+
+    def _on_save_finish(dialog: Gtk.FileDialog, result) -> None:
+        try:
+            gfile = dialog.save_finish(result)
+        except GLib.Error as err:
+            if err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                return
+            show_error_dialog(win, "Export Error", err.message)
+            return
+        if gfile is None:
+            return
+        target_path = gfile.get_path()
+        if not target_path:
+            show_error_dialog(win, "Export Error", "Selected destination does not have a local file path.")
+            return
+        _export_manifest_to_path(win, Path(target_path))
+
+    def _on_export_clicked(_btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Export ULUM Manifest")
+        dialog.set_initial_name("ulum-manifest.json")
+        json_filter = Gtk.FileFilter()
+        json_filter.set_name("JSON Manifest (*.json)")
+        json_filter.add_pattern("*.json")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(json_filter)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(json_filter)
+        dialog.save(win, None, _on_save_finish)
+
+    win.btn_export_manifest.connect("clicked", _on_export_clicked)
+    export_flow.append(win.btn_export_manifest)
+    export_actions_row.set_child(export_flow)
+    group.add(export_actions_row)
+
+    return group
+
+
 def build_settings_view(win: "MainWindow") -> None:
     page = Adw.PreferencesPage()
 
@@ -309,6 +411,7 @@ def build_settings_view(win: "MainWindow") -> None:
     notif_group.add(win.switch_schedule)
     page.add(notif_group)
     page.add(_build_automation_group(win))
+    page.add(_build_export_group(win))
 
     # Self-Updater Group
     self_group = Adw.PreferencesGroup(
