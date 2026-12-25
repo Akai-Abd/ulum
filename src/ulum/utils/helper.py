@@ -75,7 +75,20 @@ _ALLOWED_LOCK_FILES = frozenset({
     "/var/lib/apt/lists/lock",
     "/var/cache/apt/archives/lock",
 })
+_ALLOWED_JOURNAL_VACUUM_SIZES = frozenset({"100M", "200M", "500M", "1G"})
+_SNAP_CACHE_DIR = Path("/var/lib/snapd/cache")
+_CRASH_DIR = Path("/var/crash")
+_CRASH_EXTENSIONS = frozenset({".crash", ".upload", ".uploaded"})
 _APT_SOURCES_LIST = Path("/etc/apt/sources.list")
+
+
+def is_kernel_package(pkg: str) -> bool:
+    """Return True if pkg refers to a Linux kernel image, headers, or modules package."""
+    base = pkg.split(":", 1)[0]
+    return bool(
+        _KERNEL_PKG_RE.match(base)
+        or base.startswith(("linux-image-", "linux-headers-", "linux-modules-", "linux-modules-extra-"))
+    )
 _APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
 _BACKUP_SUFFIX_RE = re.compile(r"\.ulum-backup-\d{8}-\d{6}(?:-\d+)?$")
 
@@ -495,6 +508,30 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
             return None, {}, "apt-autoclean accepts no extra arguments."
         return ["apt-get", "autoclean"], dict(_ENV_SAFE), ""
 
+    if action == "apt-purge-rc":
+        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        if not ok:
+            return None, {}, err
+        for pkg in rest:
+            if is_kernel_package(pkg):
+                return None, {}, f"Refusing kernel package in apt-purge-rc: {pkg!r}"
+        return ["dpkg", "--purge"] + rest, dict(_ENV_SAFE), ""
+
+    if action == "snap-clean-cache":
+        if rest:
+            return None, {}, "snap-clean-cache accepts no extra arguments."
+        return ["__internal__", "snap-clean-cache"], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "journal-vacuum":
+        if len(rest) != 1 or rest[0] not in _ALLOWED_JOURNAL_VACUUM_SIZES:
+            return None, {}, f"journal-vacuum expects one of {sorted(_ALLOWED_JOURNAL_VACUUM_SIZES)}, got {rest!r}."
+        return ["journalctl", f"--vacuum-size={rest[0]}"], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "clear-crash-reports":
+        if rest:
+            return None, {}, "clear-crash-reports accepts no extra arguments."
+        return ["__internal__", "clear-crash-reports"], {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "apt-mark-auto":
         ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
         if not ok:
@@ -697,6 +734,17 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
     if prog == "dpkg" and args == ["--configure", "-a"]:
         return ["dpkg-configure"]
 
+    if prog == "dpkg" and args[:1] == ["--purge"]:
+        pkgs = args[1:]
+        ok, _ = _validate_pkg_tokens(pkgs, require_non_empty=True)
+        if ok and all(not is_kernel_package(p) for p in pkgs):
+            return ["apt-purge-rc"] + pkgs
+
+    if prog == "journalctl" and len(args) == 1 and args[0].startswith("--vacuum-size="):
+        size = args[0].split("=", 1)[1]
+        if size in _ALLOWED_JOURNAL_VACUUM_SIZES:
+            return ["journal-vacuum", size]
+
     if prog == "apt-mark" and args[:1] == ["auto"]:
         pkgs = args[1:]
         ok, _ = _validate_pkg_tokens(pkgs, require_non_empty=True)
@@ -844,12 +892,89 @@ def _exec_deb_install(rest: Sequence[str]) -> int:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _safe_unlink_direct_files(
+    target_dir: Path,
+    allowed_extensions: Optional[FrozenSet[str]] = None,
+) -> Tuple[int, List[str]]:
+    """Unlink only non-symlink regular files directly inside target_dir using dir_fd."""
+    if target_dir.is_symlink():
+        return 0, [f"Refusing symlink directory: {target_dir}"]
+    if not target_dir.exists():
+        return 0, []
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        dir_fd = os.open(str(target_dir), flags)
+    except OSError as exc:
+        return 0, [f"Failed to open directory safely ({target_dir}): {exc}"]
+
+    removed = 0
+    errors: List[str] = []
+    try:
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                if name in (".", ".."):
+                    continue
+                if allowed_extensions is not None and Path(name).suffix.lower() not in allowed_extensions:
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append(f"Failed to stat {name}: {exc}")
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append(f"Failed to unlink {name}: {exc}")
+    except OSError as exc:
+        errors.append(f"Failed to scan directory ({target_dir}): {exc}")
+    finally:
+        os.close(dir_fd)
+    return removed, errors
+
+
+def _exec_snap_clean_cache(rest: Sequence[str]) -> int:
+    if rest:
+        sys.stderr.write("ulum-helper rejected request: snap-clean-cache accepts no extra arguments.\n")
+        return 2
+    _, errors = _safe_unlink_direct_files(_SNAP_CACHE_DIR, allowed_extensions=None)
+    if errors:
+        sys.stderr.write("\n".join(errors) + "\n")
+        return 1
+    return 0
+
+
+def _exec_clear_crash_reports(rest: Sequence[str]) -> int:
+    if rest:
+        sys.stderr.write("ulum-helper rejected request: clear-crash-reports accepts no extra arguments.\n")
+        return 2
+    _, errors = _safe_unlink_direct_files(_CRASH_DIR, allowed_extensions=_CRASH_EXTENSIONS)
+    if errors:
+        sys.stderr.write("\n".join(errors) + "\n")
+        return 1
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] == "repo-copy":
         return _exec_repo_copy(raw_args[1:])
     if raw_args and raw_args[0] == "deb-install":
         return _exec_deb_install(raw_args[1:])
+    if raw_args and raw_args[0] == "snap-clean-cache":
+        return _exec_snap_clean_cache(raw_args[1:])
+    if raw_args and raw_args[0] == "clear-crash-reports":
+        return _exec_clear_crash_reports(raw_args[1:])
 
     cmd, extra_env, err = resolve_helper_command(raw_args)
     if cmd is None:

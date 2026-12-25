@@ -1,4 +1,6 @@
+import os
 import shlex
+import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 from ulum.adapters.base import BaseAdapter
@@ -28,6 +30,19 @@ GENERIC_SYSTEM_DIRS = frozenset(
 )
 
 _IGNORED_EXEC_BASENAMES = frozenset({"env", "sh", "bash", "dash", "xdg-open"})
+_LOCAL_SHARE_PROTECTED_DIRS = frozenset(
+    d.lower()
+    for d in {
+        "applications", "icons", "fonts", "Trash", "flatpak", "gvfs-metadata",
+        "keyrings", "mime", "backgrounds", "themes", "desktop-directories",
+        "man", "doc", "locale", "info", "dbus-1", "color", "icc", "webkitgtk",
+        "Steam", "lutris", "wine", "containers", "podman", "virtualenvs",
+        "pipx", "uv", "yarn", "pnpm", "nvm", "pyenv", "rbenv", "nix",
+        "games", "data", "logs", "kxmlgui5", "konsole", "kate", "kded5",
+        "kservices5", "kio", "baloo", "akonadi", "okular", "dolphin",
+        "plasmashell", "sddm", "xorg", "wayland",
+    }
+)
 
 
 def _get_desktop_dirs(home: Path) -> List[Path]:
@@ -66,8 +81,112 @@ def _extract_exec_basename(exec_value: str) -> Optional[str]:
     return None
 
 
-def _collect_desktop_app_tokens(home: Path) -> Set[str]:
+def _extract_exec_target(exec_value: str) -> Optional[str]:
+    try:
+        tokens = shlex.split(exec_value)
+    except ValueError:
+        tokens = exec_value.split()
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if idx == 0 and Path(tok).name == "env":
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("/") and tok.split("=", 1)[0].replace("_", "").isalnum():
+            idx += 1
+            continue
+        if tok.startswith("%"):
+            idx += 1
+            continue
+        return tok
+    return None
+
+
+def _collect_orphaned_desktop_evidence(home: Path) -> Dict[str, str]:
+    """Map exact lowercase app tokens from dangling user .desktop files to evidence strings."""
+    user_apps_dir = home / ".local" / "share" / "applications"
+    if not user_apps_dir.exists() or user_apps_dir.is_symlink():
+        return {}
+    evidence: Dict[str, str] = {}
+    try:
+        desktop_files = list(user_apps_dir.glob("*.desktop"))
+    except (OSError, PermissionError):
+        return {}
+    for desktop_file in desktop_files:
+        if desktop_file.is_symlink():
+            continue
+        try:
+            content = desktop_file.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, PermissionError):
+            continue
+        in_desktop_entry = False
+        exec_val = ""
+        try_exec_val = ""
+        wm_class = ""
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_desktop_entry = line == "[Desktop Entry]"
+                continue
+            if not in_desktop_entry or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if key == "Exec" and value:
+                exec_val = value
+            elif key == "TryExec" and value:
+                try_exec_val = value
+            elif key == "StartupWMClass" and len(value) >= 2:
+                wm_class = value
+
+        target = _extract_exec_target(try_exec_val or exec_val)
+        if not target:
+            continue
+        base = Path(target).name.lower()
+        if len(base) < 3 or base in _IGNORED_EXEC_BASENAMES or base in ("flatpak", "snap"):
+            continue
+        exists = Path(target).exists() if os.path.isabs(target) else (shutil.which(target) is not None)
+        if exists:
+            continue
+
+        msg = f"Orphaned desktop entry '{desktop_file.name}' references missing executable '{target}'"
+        for token in (desktop_file.stem.lower(), wm_class.lower(), base):
+            if len(token) >= 3:
+                evidence.setdefault(token, msg)
+    return evidence
+
+
+def _collect_removal_history_evidence(repo: Repository) -> Dict[str, str]:
+    """Map exact lowercase package IDs from successful ULUM removals to evidence strings."""
+    evidence: Dict[str, str] = {}
+    try:
+        rows = repo.get_removal_history(limit=200)
+    except Exception:
+        return {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("status") != "success" and row.get("exit_code") != 0:
+            continue
+        pkg_id = str(row.get("package_id") or "").strip()
+        if not pkg_id:
+            continue
+        pkg_lower = pkg_id.lower()
+        base = pkg_lower.split("//", 1)[0]
+        source = row.get("source") or "package manager"
+        msg = f"Matches previously removed {source} package '{pkg_id}'"
+        evidence.setdefault(pkg_lower, msg)
+        if base and base != pkg_lower:
+            evidence.setdefault(base, msg)
+    return evidence
+
+
+def _collect_desktop_app_tokens(home: Path, skip_missing_user_exec: bool = False) -> Set[str]:
     tokens: Set[str] = set()
+    user_apps_dir = home / ".local" / "share" / "applications"
     for desktop_dir in _get_desktop_dirs(home):
         if not desktop_dir.exists():
             continue
@@ -81,6 +200,8 @@ def _collect_desktop_app_tokens(home: Path) -> Set[str]:
             except (OSError, PermissionError):
                 continue
             in_desktop_entry = False
+            entry_tokens: Set[str] = set()
+            exec_target: Optional[str] = None
             for raw_line in content.splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
@@ -94,11 +215,18 @@ def _collect_desktop_app_tokens(home: Path) -> Set[str]:
                 key = key.strip()
                 value = value.strip()
                 if key == "StartupWMClass" and len(value) >= 2:
-                    tokens.add(value.lower())
+                    entry_tokens.add(value.lower())
                 elif key == "Exec" and value:
                     exe = _extract_exec_basename(value)
                     if exe:
-                        tokens.add(exe)
+                        entry_tokens.add(exe)
+                    if exec_target is None:
+                        exec_target = _extract_exec_target(value)
+            if skip_missing_user_exec and desktop_dir == user_apps_dir and exec_target:
+                exists = Path(exec_target).exists() if os.path.isabs(exec_target) else (shutil.which(exec_target) is not None)
+                if not exists:
+                    continue
+            tokens.update(entry_tokens)
     return tokens
 
 
@@ -237,5 +365,43 @@ class LeftoverScanner:
                                     estimated_size_bytes=get_dir_size(entry),
                                 )
                             )
+
+        # 4. Cautiously scan ~/.local/share/<app> only with exact residual evidence
+        # (orphaned user .desktop entry or ULUM removal history — never prefix guesses).
+        local_share = home / ".local" / "share"
+        if local_share.exists() and not local_share.is_symlink():
+            active_share_ids = installed_pkg_ids | _collect_desktop_app_tokens(home, skip_missing_user_exec=True)
+            share_evidence = _collect_orphaned_desktop_evidence(home)
+            for key, msg in _collect_removal_history_evidence(self.repo).items():
+                share_evidence.setdefault(key, msg)
+            if share_evidence:
+                try:
+                    share_entries = list(local_share.iterdir())
+                except (OSError, PermissionError):
+                    share_entries = []
+                for entry in share_entries:
+                    if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+                        continue
+                    if _is_ignored(entry):
+                        continue
+                    name_lower = entry.name.lower()
+                    if name_lower in GENERIC_SYSTEM_DIRS or name_lower in _LOCAL_SHARE_PROTECTED_DIRS:
+                        continue
+                    if name_lower in active_share_ids:
+                        continue
+                    evidence = share_evidence.get(name_lower)
+                    if not evidence:
+                        continue
+                    is_valid, _ = SafetyValidator.validate_cleanup_path(entry)
+                    if is_valid:
+                        candidates.append(
+                            CleanupCandidate(
+                                path=entry,
+                                candidate_type="data",
+                                evidence=evidence,
+                                confidence=ConfidenceLevel.PROBABLE,
+                                estimated_size_bytes=get_dir_size(entry),
+                            )
+                        )
 
         return candidates

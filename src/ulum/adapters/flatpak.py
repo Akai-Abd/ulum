@@ -282,6 +282,47 @@ class FlatpakAdapter(BaseAdapter):
             error_summary=err_summary,
         )
 
+    def get_runtime_owners(self) -> Dict[str, List[str]]:
+        """Map Flatpak runtime refs (e.g. 'org.gnome.Platform//46') to sorted app IDs using them."""
+        if not self.is_available():
+            return {}
+        owners_sets: Dict[str, set[str]] = {}
+        cols = "--columns=application:f,runtime:f"
+
+        if is_root() and get_user_home() != Path.home():
+            queries = [
+                (lambda: run_cmd(["flatpak", "list", "--app", "--system", cols], env=self._flatpak_env(), timeout=15)),
+                (lambda: self._run_user_flatpak(["flatpak", "list", "--app", "--user", cols], timeout=15)),
+            ]
+        else:
+            queries = [
+                (lambda: run_cmd(["flatpak", "list", "--app", cols], env=self._flatpak_env(), timeout=15)),
+            ]
+
+        for query in queries:
+            try:
+                res = query()
+                if getattr(res, "returncode", 1) != 0 or not isinstance(getattr(res, "stdout", None), str):
+                    continue
+                for line in res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    app_id = parts[0].strip()
+                    rt_ref = parts[1].strip()
+                    if not app_id or not rt_ref:
+                        continue
+                    rt_parts = rt_ref.split("/")
+                    if len(rt_parts) == 3 and rt_parts[0] and rt_parts[2]:
+                        norm_rt = f"{rt_parts[0]}//{rt_parts[2]}"
+                    else:
+                        norm_rt = rt_ref
+                    owners_sets.setdefault(norm_rt, set()).add(app_id)
+            except Exception:
+                continue
+
+        return {rt: sorted(apps) for rt, apps in sorted(owners_sets.items())}
+
     def _find_runtime_dependents(self, runtime_base_id: str) -> List[str]:
         """Return installed Flatpak app IDs that reference the given runtime ID."""
         try:

@@ -1,14 +1,25 @@
-"""Safe system and runtime cleanup: APT orphans/cache, unused Flatpak runtimes, and disabled Snap revisions."""
+"""Safe system and runtime cleanup: APT orphans/cache, rc configs, unused Flatpak runtimes, Snap revisions/cache, journald, and crash reports."""
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ulum.cli.display import format_bytes
 from ulum.core.models import ExecutionResult
+from ulum.utils.helper import _CRASH_EXTENSIONS, is_kernel_package
 from ulum.utils.logging import logger
 from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
 _APT_REMV_RE = re.compile(r"^Remv\s+([^\s]+)")
 _SNAP_REV_RE = re.compile(r"^\d+$")
+_JOURNAL_USAGE_RE = re.compile(r"take up\s+([\d.,]+)\s*([KMGT])?(?:i?B)?\b", re.IGNORECASE)
+_UNIT_MULTIPLIERS = {
+    "": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+}
 
 
 class SystemCleaner:
@@ -47,6 +58,95 @@ class SystemCleaner:
         except (OSError, PermissionError):
             return 0
         return total
+
+    @classmethod
+    def get_dpkg_rc_packages(cls) -> List[str]:
+        """Return sorted non-kernel packages in dpkg 'config-files' (rc) state."""
+        if not command_exists("dpkg-query"):
+            return []
+        try:
+            res = run_cmd(
+                ["dpkg-query", "-W", "-f=${Package}\t${Status}\n"],
+                env={"LC_ALL": "C.UTF-8"},
+                timeout=30,
+            )
+            if res.returncode != 0:
+                return []
+            rc_pkgs: List[str] = []
+            for line in res.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) < 2:
+                    continue
+                pkg, status = parts[0].strip(), parts[1].strip()
+                if pkg and "config-files" in status and not is_kernel_package(pkg):
+                    rc_pkgs.append(pkg)
+            return sorted(set(rc_pkgs))
+        except Exception as e:
+            logger.debug("Failed listing dpkg rc packages: %s", e)
+            return []
+
+    @classmethod
+    def get_snap_cache_size(cls, cache_dir: Path = Path("/var/lib/snapd/cache")) -> int:
+        """Return total byte size of non-symlink regular files directly inside snapd cache."""
+        if cache_dir.is_symlink() or not cache_dir.exists():
+            return 0
+        total = 0
+        try:
+            with os.scandir(cache_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                    except OSError:
+                        continue
+        except (OSError, PermissionError):
+            return 0
+        return total
+
+    @classmethod
+    def get_journal_disk_usage(cls) -> int:
+        """Parse 'journalctl --disk-usage' output into bytes, returning 0 on error."""
+        if not command_exists("journalctl"):
+            return 0
+        try:
+            res = run_cmd(["journalctl", "--disk-usage"], env={"LC_ALL": "C.UTF-8"}, timeout=15)
+            if res.returncode != 0:
+                return 0
+            match = _JOURNAL_USAGE_RE.search(res.stdout or "")
+            if not match:
+                return 0
+            num_str = match.group(1).replace(",", "")
+            unit = (match.group(2) or "").upper()
+            return int(float(num_str) * _UNIT_MULTIPLIERS.get(unit, 1))
+        except Exception as e:
+            logger.debug("Failed checking journal disk usage: %s", e)
+            return 0
+
+    @classmethod
+    def get_crash_reports(cls, crash_dir: Path = Path("/var/crash")) -> List[Path]:
+        """Return regular .crash/.upload/.uploaded files directly inside crash_dir (ignoring symlinks and subdirs)."""
+        if crash_dir.is_symlink() or not crash_dir.exists():
+            return []
+        reports: List[Path] = []
+        try:
+            with os.scandir(crash_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if Path(entry.name).suffix.lower() not in _CRASH_EXTENSIONS:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            reports.append(crash_dir / entry.name)
+                    except OSError:
+                        continue
+        except (OSError, PermissionError):
+            return []
+        return sorted(reports)
 
     @classmethod
     def get_unused_flatpaks(cls) -> List[Dict[str, str]]:
