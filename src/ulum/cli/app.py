@@ -1150,14 +1150,37 @@ def repair_cmd(
 
     def _run_allowlisted_repair(label: str, cmd: list[str]) -> None:
         nonlocal any_failed
-        if not command_exists(cmd[0]):
-            msg = f"Command '{cmd[0]}' not found on system."
-            executed_actions.append({"label": label, "command": " ".join(cmd), "success": False, "exit_code": 127, "error": msg})
+        def _record_exec_failure(exit_code: int, err_msg: str) -> None:
+            nonlocal any_failed
             any_failed = True
+            executed_actions.append(
+                {
+                    "label": label,
+                    "command": " ".join(cmd),
+                    "success": False,
+                    "exit_code": exit_code,
+                    "error": err_msg,
+                }
+            )
             if not json_output:
-                console.print(f"[red]✗ {rich_escape(msg)}[/red]")
+                console.print(f"[bold red]✗ Failed ({exit_code}):[/bold red] {rich_escape(err_msg)}")
+
+        if not command_exists(cmd[0]):
+            _record_exec_failure(127, f"Command '{cmd[0]}' not found on system.")
             return
-        res = run_cmd(cmd, require_root=True, timeout=600)
+        try:
+            res = run_cmd(cmd, require_root=True, timeout=600)
+        except PermissionError as exc:
+            _record_exec_failure(126, str(exc) or "Permission denied.")
+            return
+        except subprocess.TimeoutExpired as exc:
+            timeout_val = getattr(exc, "timeout", 600) or 600
+            _record_exec_failure(124, f"Command timed out after {int(timeout_val)}s: {' '.join(cmd)}")
+            return
+        except OSError as exc:
+            exit_code = 127 if isinstance(exc, FileNotFoundError) else (exc.errno or 1)
+            _record_exec_failure(exit_code, str(exc) or "OS execution error.")
+            return
         ok = (res.returncode == 0)
         err_msg = (res.stderr or res.stdout or "").strip() if not ok else None
         if not ok:

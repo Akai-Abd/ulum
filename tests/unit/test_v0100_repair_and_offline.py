@@ -321,3 +321,38 @@ def test_repair_requires_confirmation_and_uses_allowlisted_helper_commands(tmp_p
     conn.close()
     assert len(hist) == 1
     assert hist[0]["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: PermissionError("Root privileges required"),
+        lambda: subprocess.TimeoutExpired(["dpkg", "--configure", "-a"], 600),
+        lambda: OSError("execution failed"),
+    ],
+)
+def test_repair_handles_run_cmd_exceptions_with_valid_json_and_failed_history(tmp_path, monkeypatch, exc_factory):
+    db_path = tmp_path / "cli_repair_exc.db"
+    monkeypatch.setenv("ULUM_DB_PATH", str(db_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    init_db(db_path).close()
+
+    monkeypatch.setattr("ulum.utils.process.command_exists", lambda _b: True)
+    monkeypatch.setattr("ulum.utils.process.run_cmd", lambda *a, **kw: (_ for _ in ()).throw(exc_factory()))
+    monkeypatch.setattr("ulum.removal.kernels.KernelCleaner.detect_snapshot_tool", classmethod(lambda cls: None))
+
+    res = runner.invoke(app, ["repair", "--yes", "--json"])
+    assert res.exit_code == 1
+    payload = json.loads(res.stdout)
+    assert payload["dry_run"] is False
+    assert payload["success"] is False
+    assert len(payload["executed_actions"]) == 2
+    assert all(act["success"] is False and act["error"] for act in payload["executed_actions"])
+
+    conn = init_db(db_path)
+    hist = Repository(conn).get_operation_history(operation_type="repair", limit=5)
+    conn.close()
+    assert len(hist) == 1
+    assert hist[0]["status"] == "failed"
+    assert hist[0]["exit_code"] == 1
+    assert hist[0]["error_summary"]
