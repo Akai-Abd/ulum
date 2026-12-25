@@ -354,6 +354,73 @@ def list_cmd(
             return
         print_inventory_table(apps)
 
+@app.command("duplicates")
+def duplicates_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Output detected duplicate apps as structured JSON"),
+):
+    """Detect applications installed across multiple sources or scopes."""
+    from ulum.core.duplicates import find_duplicate_apps
+
+    orc = get_orchestrator()
+    apps = orc.repo.get_applications()
+    groups = find_duplicate_apps(apps)
+    total_records = sum(len(g["records"]) for g in groups)
+
+    if json_output:
+        payload = {
+            "duplicates": [
+                {
+                    "canonical_name": g["canonical_name"],
+                    "records": [
+                        {
+                            "qualified_id": r.qualified_id,
+                            "source": r.source.value,
+                            "source_scope": r.source_scope.value,
+                            "package_id": r.package_id,
+                            "display_name": r.display_name,
+                            "installed_version": r.installed_version,
+                            "install_location": r.install_location,
+                        }
+                        for r in g["records"]
+                    ],
+                }
+                for g in groups
+            ],
+            "count": len(groups),
+            "total_records": total_records,
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
+    if not apps:
+        console.print("[yellow]Inventory empty. Run 'ulum scan' first to index installed packages.[/yellow]")
+        return
+
+    if not groups:
+        console.print("[bold green]✓ No duplicate applications detected across sources or scopes.[/bold green]")
+        return
+
+    from rich.table import Table
+
+    table = Table(title=f"Cross-Source Duplicate Apps ({len(groups)} group(s), {total_records} installs)")
+    table.add_column("App", style="bold cyan")
+    table.add_column("Qualified ID", style="magenta")
+    table.add_column("Scope")
+    table.add_column("Version", style="green")
+
+    for group in groups:
+        for idx, rec in enumerate(group["records"]):
+            table.add_row(
+                group["canonical_name"] if idx == 0 else "",
+                rec.qualified_id,
+                rec.source_scope.value,
+                rec.installed_version,
+            )
+
+    console.print(table)
+    console.print("[dim]Remove an unwanted copy with: ulum remove <qualified_id> --scope <system|user>[/dim]")
+
 @app.command("info")
 def info_cmd(identifier: str = typer.Argument(..., help="Qualified package ID (e.g. apt:curl or flatpak:org.mozilla.firefox)")):
     """Show details for a source-qualified application."""

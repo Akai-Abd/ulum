@@ -71,6 +71,20 @@ def build_installed_view(win: "MainWindow") -> None:
         ),
     )
     win.inst_filter_bar.append(win.kind_dropdown)
+
+    win.duplicates_only_btn = Gtk.ToggleButton(label="Duplicates Only")
+    win.duplicates_only_btn.set_tooltip_text(
+        "Show apps installed from multiple sources or scopes"
+    )
+    win.duplicates_only_btn.add_css_class("pill")
+    win.duplicates_only_btn.connect(
+        "toggled",
+        lambda _b: (
+            win.inst_filter.changed(Gtk.FilterChange.DIFFERENT),
+            win._sync_installed_stack_state(),
+        ),
+    )
+    win.inst_filter_bar.append(win.duplicates_only_btn)
     box.append(win.inst_filter_bar)
 
     win.inst_store = Gio.ListStore.new(InstalledAppItem)

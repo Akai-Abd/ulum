@@ -59,6 +59,8 @@ class InstalledAppItem(GObject.Object):
         installed_version: str,
         is_runtime: bool = False,
         kind_label: str = "App",
+        is_duplicate: bool = False,
+        duplicate_group: str = "",
     ) -> None:
         super().__init__()
         self.qualified_id = qualified_id
@@ -68,6 +70,8 @@ class InstalledAppItem(GObject.Object):
         self.installed_version = installed_version
         self.is_runtime = is_runtime
         self.kind_label = kind_label
+        self.is_duplicate = is_duplicate
+        self.duplicate_group = duplicate_group
 
 
 class LeftoverItem(GObject.Object):

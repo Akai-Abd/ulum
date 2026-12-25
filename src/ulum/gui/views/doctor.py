@@ -5,7 +5,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw
+from gi.repository import Adw, Gtk
 
 from ulum.db.migrations import CURRENT_SCHEMA_VERSION
 from ulum.gui.widgets import _make_action_bar, _make_button
@@ -46,5 +46,19 @@ def build_doctor_view(win: "MainWindow") -> None:
     win.doctor_group.add(placeholder)
     win._doctor_rows.append(placeholder)
     page.add(win.doctor_group)
+
+    dup_group = Adw.PreferencesGroup(title="Cross-Source Duplicates")
+    win.doctor_duplicates_row = Adw.ActionRow(
+        use_markup=False,
+        title="No duplicate apps detected",
+        subtitle="All indexed applications are unique across sources and scopes.",
+    )
+    win.btn_doctor_view_duplicates = _make_button("View Duplicates", "edit-copy-symbolic")
+    win.btn_doctor_view_duplicates.set_valign(Gtk.Align.CENTER)
+    win.btn_doctor_view_duplicates.set_sensitive(False)
+    win.btn_doctor_view_duplicates.connect("clicked", lambda _b: win._open_duplicates_view())
+    win.doctor_duplicates_row.add_suffix(win.btn_doctor_view_duplicates)
+    dup_group.add(win.doctor_duplicates_row)
+    page.add(dup_group)
 
     win.view_stack.add_named(page, "doctor")

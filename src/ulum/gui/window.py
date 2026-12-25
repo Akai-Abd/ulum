@@ -41,6 +41,7 @@ from ulum.adapters.flatpak import is_flatpak_runtime
 from ulum.adapters.snap import is_snap_base
 from ulum.cli.display import format_bytes, format_version_transition
 from ulum.core.config import load_config, save_config
+from ulum.core.duplicates import find_duplicate_apps
 from ulum.core.models import is_security_only
 from ulum.core.orchestrator import Orchestrator, should_prompt_update_confirmation
 from ulum.core.system import get_reboot_status, get_system_info
@@ -2001,6 +2002,12 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         if selected_kind == "Runtimes & Bases" and not item.is_runtime:
             return False
+        if (
+            hasattr(self, "duplicates_only_btn")
+            and self.duplicates_only_btn.get_active()
+            and not getattr(item, "is_duplicate", False)
+        ):
+            return False
         if not query:
             return True
         return query in item.qualified_id.lower() or query in item.display_name.lower()
@@ -2030,12 +2037,65 @@ class MainWindow(Adw.ApplicationWindow):
             self.source_dropdown.set_selected(0)
         if hasattr(self, "kind_dropdown"):
             self.kind_dropdown.set_selected(0)
+        if hasattr(self, "duplicates_only_btn"):
+            self.duplicates_only_btn.set_active(False)
         self.inst_filter.changed(Gtk.FilterChange.DIFFERENT)
         self._sync_installed_stack_state()
 
+    def _open_duplicates_view(self) -> None:
+        if hasattr(self, "duplicates_only_btn"):
+            self.duplicates_only_btn.set_active(True)
+        self._select_view("installed", show_content=True)
+
+    def _refresh_duplicate_summaries(self, groups: List[Dict[str, Any]]) -> None:
+        count = len(groups)
+        total_records = sum(len(g.get("records") or []) for g in groups)
+        if hasattr(self, "duplicates_only_btn"):
+            self.duplicates_only_btn.set_label(
+                f"Duplicates Only ({count})" if count else "Duplicates Only"
+            )
+            self.duplicates_only_btn.set_tooltip_text(
+                f"{count} app(s) ({total_records} installs) found across multiple sources or scopes"
+                if count
+                else "Show apps installed from multiple sources or scopes"
+            )
+        if hasattr(self, "doctor_duplicates_row"):
+            if count:
+                names = ", ".join(g["canonical_name"] for g in groups[:5])
+                if count > 5:
+                    names += f" (+{count - 5} more)"
+                self.doctor_duplicates_row.set_title(f"{count} duplicate app group(s) detected")
+                self.doctor_duplicates_row.set_subtitle(f"{total_records} installations: {names}")
+            else:
+                self.doctor_duplicates_row.set_title("No duplicate apps detected")
+                self.doctor_duplicates_row.set_subtitle(
+                    "All indexed applications are unique across sources and scopes."
+                )
+        if hasattr(self, "btn_doctor_view_duplicates"):
+            self.btn_doctor_view_duplicates.set_sensitive(count > 0)
+        if hasattr(self, "btn_leftover_duplicates"):
+            if count:
+                self.btn_leftover_duplicates.set_label(f"Duplicates: {count}")
+                self.btn_leftover_duplicates.set_tooltip_text(
+                    f"{count} app(s) ({total_records} installs) appear in multiple sources or scopes — click to review in Installed"
+                )
+                self.btn_leftover_duplicates.set_sensitive(True)
+            else:
+                self.btn_leftover_duplicates.set_label("Duplicates: 0")
+                self.btn_leftover_duplicates.set_tooltip_text("No duplicate apps in cached inventory")
+                self.btn_leftover_duplicates.set_sensitive(False)
+
     def reload_installed_data(self) -> None:
+        apps = self.repo.get_applications()
+        dup_groups = find_duplicate_apps(apps)
+        dup_lookup: Dict[tuple[str, str, str], str] = {}
+        for group in dup_groups:
+            canon = group["canonical_name"]
+            for rec in group["records"]:
+                dup_lookup[(rec.source.value, rec.source_scope.value, rec.package_id)] = canon
+
         items: List[InstalledAppItem] = []
-        for app in self.repo.get_applications():
+        for app in apps:
             is_rt = False
             kind_lbl = "App"
             if app.source.value == "flatpak" and is_flatpak_runtime(app):
@@ -2044,6 +2104,9 @@ class MainWindow(Adw.ApplicationWindow):
             elif app.source.value == "snap" and is_snap_base(app.package_id):
                 is_rt = True
                 kind_lbl = "Base"
+            dup_name = dup_lookup.get(
+                (app.source.value, app.source_scope.value, app.package_id), ""
+            )
             items.append(
                 InstalledAppItem(
                     qualified_id=app.qualified_id,
@@ -2053,9 +2116,12 @@ class MainWindow(Adw.ApplicationWindow):
                     installed_version=app.installed_version,
                     is_runtime=is_rt,
                     kind_label=kind_lbl,
+                    is_duplicate=bool(dup_name),
+                    duplicate_group=dup_name,
                 )
             )
         self.inst_store.splice(0, self.inst_store.get_n_items(), items)
+        self._refresh_duplicate_summaries(dup_groups)
         self._sync_installed_stack_state()
         self._update_installed_selected_state()
 
@@ -2307,6 +2373,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.chk_leftover_select_all.set_active(False)
         self._sync_leftovers_stack_state()
         self.reload_ignored_leftovers()
+        self._refresh_duplicate_summaries(find_duplicate_apps(self.repo.get_applications()))
         self._update_badge("leftovers", verified_count)
 
     def on_scan_leftovers_clicked(self) -> None:

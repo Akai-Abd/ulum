@@ -297,6 +297,12 @@ def build_leftovers_view(win: "MainWindow") -> None:
     win.chk_leftover_select_all = Gtk.CheckButton(label="Select all leftovers")
     win.chk_leftover_select_all.connect("toggled", win._on_leftover_select_all_toggled)
     win.leftover_filter_bar.append(win.chk_leftover_select_all)
+
+    win.btn_leftover_duplicates = _make_button("Duplicates: 0", "edit-copy-symbolic")
+    win.btn_leftover_duplicates.set_tooltip_text("No duplicate apps in cached inventory")
+    win.btn_leftover_duplicates.set_sensitive(False)
+    win.btn_leftover_duplicates.connect("clicked", lambda _b: win._open_duplicates_view())
+    win.leftover_filter_bar.append(win.btn_leftover_duplicates)
     box.append(win.leftover_filter_bar)
 
     win.leftover_store = Gio.ListStore.new(LeftoverItem)
