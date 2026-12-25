@@ -88,7 +88,7 @@ def extract_security_refs(changelog_text: str) -> List[Dict[str, str]]:
 def classify_change_badges(package_id: str, changelog_text: str = "") -> List[str]:
     """Classify package updates into ordered deduplicated 'What changed' badges."""
     raw_pkg = (package_id or "").lower()
-    bare_pkg = raw_pkg.split(":", 1)[-1].split("//", 1)[0]
+    bare_pkg = raw_pkg.split(":", 1)[-1].split("/", 1)[0]
     text = changelog_text or ""
     badges: List[str] = []
     for label, pkg_re, text_re in _BADGE_ORDER:

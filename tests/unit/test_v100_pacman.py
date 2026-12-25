@@ -475,6 +475,19 @@ def test_repair_stale_locks_non_debian_backend_guard(tmp_path: Path):
     assert res_fail["apt_fixed"] is False
     assert res_fail["success"] is False
 
+    # None return from run_cmd must fail closed (not count lock as removed or succeed)
+    with (
+        patch("ulum.doctor.health.detect_backend", return_value=ArchPacmanBackend()),
+        patch("pathlib.Path.exists", return_value=True),
+        patch.object(SystemDoctor, "get_holding_pids", return_value=[999999]),
+        patch("os.kill", side_effect=OSError("No such process")),
+        patch("ulum.doctor.health.command_exists", return_value=True),
+        patch("ulum.doctor.health.run_cmd", return_value=None),
+    ):
+        res_none = SystemDoctor.repair_stale_locks()
+    assert res_none["removed_stale_locks"] == []
+    assert res_none["success"] is False
+
 
 def test_pacman_adapter_rejects_invalid_package_ids_before_cli_calls():
     adapter = PacmanAdapter()

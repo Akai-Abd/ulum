@@ -116,6 +116,9 @@ _ALLOWED_LOCK_FILES = frozenset({
     "/var/lib/dpkg/lock",
     "/var/lib/apt/lists/lock",
     "/var/cache/apt/archives/lock",
+    "/var/lib/rpm/.rpm.lock",
+    "/var/cache/dnf/metadata_lock.pid",
+    "/run/dnf/dnf.pid",
     "/var/lib/pacman/db.lck",
 })
 _ALLOWED_JOURNAL_VACUUM_SIZES = frozenset({"100M", "200M", "500M", "1G"})

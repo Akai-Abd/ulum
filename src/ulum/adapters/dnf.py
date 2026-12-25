@@ -440,7 +440,7 @@ class DnfAdapter(BaseAdapter):
         if binary:
             try:
                 res = run_cmd(
-                    [binary, "repoquery", "--installed", "--whatrequires", base_name],
+                    [binary, "repoquery", "--installed", "--whatrequires", "--", base_name],
                     env=c_env,
                     timeout=20,
                 )
@@ -454,7 +454,7 @@ class DnfAdapter(BaseAdapter):
 
         caps: List[str] = [base_name]
         try:
-            prov_res = run_cmd(["rpm", "-q", "--provides", package_id], env=c_env, timeout=15)
+            prov_res = run_cmd(["rpm", "-q", "--provides", "--", package_id], env=c_env, timeout=15)
             if prov_res.returncode == 0 and prov_res.stdout:
                 for cap in self._parse_rpm_provides(prov_res.stdout):
                     if cap not in caps:
@@ -463,7 +463,7 @@ class DnfAdapter(BaseAdapter):
             logger.debug("rpm -q --provides failed for %s: %s", package_id, exc)
 
         try:
-            rdep_res = run_cmd(["rpm", "-q", "--whatrequires", *caps], env=c_env, timeout=15)
+            rdep_res = run_cmd(["rpm", "-q", "--whatrequires", "--", *caps], env=c_env, timeout=15)
             # rpm exits non-zero if any single queried capability has no dependents,
             # while still printing valid dependents for the other capabilities on stdout.
             if rdep_res.stdout:
@@ -488,6 +488,15 @@ class DnfAdapter(BaseAdapter):
         cleanup_items: List[CleanupCandidate] = []
         if complete:
             base_name, _ = _split_pkg_arch(target.package_id)
+            if (
+                not base_name
+                or base_name.startswith(("-", "."))
+                or "/" in base_name
+                or "\\" in base_name
+                or ".." in base_name
+                or "\x00" in base_name
+            ):
+                raise ValueError(f"Invalid DNF package ID for complete cleanup: {target.package_id!r}")
             home = get_user_home()
             user_candidates = [
                 (home / ".config" / base_name, "config"),
@@ -543,7 +552,7 @@ class DnfAdapter(BaseAdapter):
         deps: List[str] = []
         if command_exists("rpm"):
             res_dep = run_cmd(
-                ["rpm", "-q", "--requires", package_id],
+                ["rpm", "-q", "--requires", "--", package_id],
                 env={"LC_ALL": "C.UTF-8"},
                 timeout=15,
             )
@@ -555,12 +564,16 @@ class DnfAdapter(BaseAdapter):
     def verify_state(self, package_id: str) -> bool:
         c_env = {"LC_ALL": "C.UTF-8"}
         if command_exists("rpm"):
-            res = run_cmd(["rpm", "-q", package_id], env=c_env, timeout=10)
+            res = run_cmd(["rpm", "-q", "--", package_id], env=c_env, timeout=10)
             return res.returncode == 0
         binary = self._get_binary()
         if not binary:
             return False
-        cmd = [binary, "list", "--installed", package_id] if binary == "dnf5" else [binary, "list", "installed", package_id]
+        cmd = (
+            [binary, "list", "--installed", "--", package_id]
+            if binary == "dnf5"
+            else [binary, "list", "installed", "--", package_id]
+        )
         res = run_cmd(cmd, env=c_env, timeout=15)
         return res.returncode == 0
 
@@ -569,7 +582,7 @@ class DnfAdapter(BaseAdapter):
         if not command_exists("rpm"):
             return "RPM is not available on this system."
         res = run_cmd(
-            ["rpm", "-q", "--changelog", package_id],
+            ["rpm", "-q", "--changelog", "--", package_id],
             env={"LC_ALL": "C.UTF-8"},
             timeout=20,
         )

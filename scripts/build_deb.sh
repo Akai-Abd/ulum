@@ -30,8 +30,8 @@ Maintainer: Abdurrahman <Akai-Abd@users.noreply.github.com>
 Depends: python3 (>= 3.12), python3-rich, python3-typer, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, polkitd | policykit-1, pkexec, psmisc
 Recommends: dpkg-repack
 Description: Universal Linux Update Manager
- Unified update manager and safe removal orchestrator for APT, Flatpak,
- Snap, and AppImage packages on Debian and Ubuntu systems.
+ Unified update manager and safe removal orchestrator for APT, DNF, Pacman,
+ Flatpak, Snap, AppImage, and fwupd packages across Linux distributions.
  .
  Provides both a command-line interface and a GTK4/Libadwaita desktop GUI
  with Polkit-isolated privileged actions, dry-run removal previews, and

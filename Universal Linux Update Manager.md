@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 1.0.0  
-**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **625/625 tests passing, 4 warnings**)  
+**Status:** Release v1.0.0 (Universal Platform: `DistroBackend` protocol with Tier 1 Ubuntu/Mint and Tier 2 Fedora `dnf5`/`dnf` & Arch `pacman`/`checkupdates` backends, opt-in user-space `pipx`/`uv`/`npm`/`cargo` adapters, single-session `ulum-helper batch-update` with `[ULUM_PHASE]` streaming, pure `Gio.DBus` `StatusNotifierItem` `ulum-tray` indicator, canonical multi-arch Flatpak IDs & optional `python3-apt` fast path — **629/629 tests passing, 4 warnings**)  
 **Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
 **Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
@@ -540,7 +540,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Extended `detect_package_managers()` with `dnf` (`dnf5`/`dnf`) and `pacman` detection.
 - **Fedora DNF5 / DNF Backend & Adapter (`src/ulum/adapters/dnf.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**:
   - Prefers `dnf5` on Fedora 41+ with `dnf` fallback, handles `check-update` exit code `100` (updates available) cleanly, parses update advisories and RPM NEVRA names/arches, and exposes `needs-restarting -r` reboot status plus read-only `versionlock` holds in `FedoraDnfBackend`.
-  - Added allow-listed `ulum-helper` actions `dnf-upgrade` and `dnf-remove` (validated via `_DNF_PKG_RE`).
+  - Added allow-listed `ulum-helper` actions `dnf-upgrade` and `dnf-remove` (validated via `_DNF_PKG_RE`) and added Fedora lock paths (`/var/lib/rpm/.rpm.lock`, `/var/cache/dnf/metadata_lock.pid`, `/run/dnf/dnf.pid`) to `_ALLOWED_LOCK_FILES`.
 - **Arch Pacman Backend & Adapter (`src/ulum/adapters/pacman.py`, `src/ulum/core/backend.py`, `src/ulum/utils/helper.py`)**:
   - Checks updates strictly via `checkupdates` (`pacman-contrib`); never runs `pacman -Sy` as a side effect of checking (emits an informative notice when `checkupdates` is missing to prevent partial upgrades).
   - Lists installed packages via `pacman -Q`, detects foreign/AUR packages via `pacman -Qm` as read-only (`update_supported=False`), validates `package_id` before CLI calls, reads `IgnorePkg` holds from `/etc/pacman.conf`, detects pending reboots when `/usr/lib/modules/<uname -r>` is absent, and adds `/var/lib/pacman/db.lck` to `_ALLOWED_LOCK_FILES`.
@@ -551,7 +551,7 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Added a collapsible **Developer Tools** `Adw.ExpanderRow` (collapsed by default) inside GUI Settings.
 - **Single-Session `ulum-helper batch-update` & Phase Streaming (`src/ulum/utils/helper.py`, `src/ulum/core/orchestrator.py`, `src/ulum/gui/drawer.py`)**:
   - Added `validate_batch_manifest()` and `_exec_batch_update()` enforcing a 64 KB UTF-8 cap (`_MAX_BATCH_MANIFEST_BYTES = 65536`), max 32 steps (`_MAX_BATCH_STEPS = 32`), rejection of nested `batch-update` and disallowed actions (`repo-copy`, `deb-install`, `rm-stale-lock`, `snap-clean-cache`, `clear-crash-reports`), and per-step `resolve_helper_command()` validation (failing with exit code `2` before running any sub-command).
-  - Emits `[ULUM_PHASE:<src>]` and `[ULUM_PHASE_DONE:<src>:<exit_code>]` markers with a fresh environment copy per step; `Orchestrator.execute_updates_batch()` routes privileged updates (`apt`, `dnf`, `pacman`, `snap`, `flatpak`, `fwupd`) through one Polkit session while keeping user-scope Flatpak/dev tools unprivileged, and `OperationDrawer.append_line()` updates live phase status text (`Updating <SRC>...` / `<SRC> complete` / `<SRC> failed (exit N)`).
+  - Emits `[ULUM_PHASE:<src>]` and `[ULUM_PHASE_DONE:<src>:<exit_code>]` markers with a fresh environment copy per step; `Orchestrator.execute_updates_batch()` provides the single-session backend/helper API routing privileged updates (`apt`, `dnf`, `pacman`, `snap`, `flatpak`, `fwupd`) through one Polkit session while keeping user-scope Flatpak/dev tools unprivileged (ready for callers; default GUI/CLI bulk updates continue to use `execute_updates()` in v1.0.0), and `OperationDrawer.append_line()` updates live phase status text (`Updating <SRC>...` / `<SRC> complete` / `<SRC> failed (exit N)`).
 - **Pure `Gio.DBus` `StatusNotifierItem` Tray Indicator (`src/ulum/gui/tray.py`, `pyproject.toml`, `scripts/build_deb.sh`)**:
   - Implemented `ulum-tray` (`ulum.gui.tray:run_tray`) directly over `Gio.DBus` (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`) with zero `libayatana-appindicator` runtime dependency.
   - Exposes **Check Now**, **Install Security Updates** (launches `ulum-gui` so confirmation dialogs stay intact), **Open ULUM**, **Reboot Required**, and **Quit**, refreshes asynchronously every 300 s and on `AboutToShow`, reaps child processes via `child_watch`, tracks reboot attention icons, and exits `0` cleanly when D-Bus or `org.kde.StatusNotifierWatcher` is absent.
@@ -567,7 +567,7 @@ Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI (optional tray via `ulum-tray`) |
 | `ulum version` | Show ULUM version (`1.0.0`) |
-| `ulum sources` | Show detected package managers (`apt`, `dnf`, `pacman`, `flatpak`, `snap`, `appimage`, `fwupd`, plus opt-in `pipx`, `uv`, `npm`, `cargo`) and availability |
+| `ulum sources` | Show detected package managers (`apt`, `dnf`, `pacman`, `flatpak`, `snap`, `appimage`, `fwupd`) and availability; opt-in developer tools (`pipx`, `uv`, `npm`, `cargo`) are configured in Settings / `config.toml` |
 | `ulum scan` | Scan installed software and detected sources concurrently |
 | `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, offline source backoff, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
 | `ulum list [--updates] [--source <src>] [--security-only] [--json]` | List installed application records or pending updates (table or JSON) |
@@ -807,7 +807,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (625 tests across 39 modules) |
+| Testing | Pytest (629 tests across 39 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -1063,7 +1063,7 @@ The TUI is optional. Every core operation must remain available from the CLI.
 │   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, tray.py, widgets.py, window.py, views/
 │   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py, system_cleanup.py
 │   └── utils/                     # fs.py, helper.py, logging.py, oplock.py, process.py, self_update.py
-├── tests/                         # Automated test suite (625 tests)
+├── tests/                         # Automated test suite (629 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests

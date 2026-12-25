@@ -84,6 +84,16 @@ def test_classify_change_badges_avoids_substring_false_positives():
     assert classify_change_badges("microsoft-edge-stable", "") == ["Browser"]
 
 
+def test_classify_change_badges_strips_flatpak_arch_branch():
+    from ulum.gui.dialogs import classify_change_badges
+
+    assert classify_change_badges("flatpak:org.freedesktop.Platform/x86_64/24.08", "") == ["ABI/Runtime"]
+    assert classify_change_badges("flatpak:org.freedesktop.Platform//24.08", "") == ["ABI/Runtime"]
+    assert classify_change_badges("flatpak:org.gnome.Platform/aarch64/47", "") == ["ABI/Runtime"]
+    assert classify_change_badges("flatpak:org.mozilla.firefox/x86_64/stable", "") == ["Browser"]
+    assert classify_change_badges("flatpak:org.example.App/x86_64/mesa-test", "") == []
+
+
 # ---------------------------------------------------------------------------
 # FlatpakAdapter.get_permissions()
 # ---------------------------------------------------------------------------

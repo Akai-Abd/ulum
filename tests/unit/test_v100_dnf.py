@@ -409,7 +409,7 @@ def test_dnf_adapter_list_installed_dependencies_removal_verify_changelog():
             return subprocess.CompletedProcess(cmd, 0, "curl\t8.9.1-1.fc41\tx86_64\ngpg-pubkey\t1234\t(none)\n", "")
         if cmd[:3] == ["rpm", "-q", "--requires"]:
             return subprocess.CompletedProcess(cmd, 0, "libcurl(x86-64)\nglibc\n", "")
-        if cmd == ["dnf5", "repoquery", "--installed", "--whatrequires", "curl"]:
+        if cmd == ["dnf5", "repoquery", "--installed", "--whatrequires", "--", "curl"]:
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -418,7 +418,7 @@ def test_dnf_adapter_list_installed_dependencies_removal_verify_changelog():
             )
         if cmd[:3] == ["rpm", "-q", "--changelog"]:
             return subprocess.CompletedProcess(cmd, 0, "* Wed Nov 01 2024 Maintainer\n- Fix CVE\n", "")
-        if cmd == ["rpm", "-q", "curl.x86_64"]:
+        if cmd == ["rpm", "-q", "--", "curl.x86_64"]:
             return subprocess.CompletedProcess(cmd, 0, "curl-8.9.1-1.fc41.x86_64\n", "")
         return subprocess.CompletedProcess(cmd, 1, "", "not installed")
 
@@ -454,14 +454,14 @@ def test_dnf_adapter_rdeps_fallback_uses_base_name_and_provides():
         calls.append(cmd)
         if cmd[:4] == ["dnf5", "repoquery", "--installed", "--whatrequires"]:
             return subprocess.CompletedProcess(cmd, 1, "", "repoquery unavailable")
-        if cmd == ["rpm", "-q", "--provides", "libcurl.x86_64"]:
+        if cmd == ["rpm", "-q", "--provides", "--", "libcurl.x86_64"]:
             return subprocess.CompletedProcess(
                 cmd,
                 0,
                 "libcurl = 8.9.1-1.fc41\nlibcurl.so.4()(64bit)\nconfig(libcurl) = 8.9.1-1.fc41\n",
                 "",
             )
-        if cmd == ["rpm", "-q", "--whatrequires", "libcurl", "libcurl.so.4()(64bit)"]:
+        if cmd == ["rpm", "-q", "--whatrequires", "--", "libcurl", "libcurl.so.4()(64bit)"]:
             return subprocess.CompletedProcess(
                 cmd,
                 1,
@@ -483,9 +483,9 @@ def test_dnf_adapter_rdeps_fallback_uses_base_name_and_provides():
     ):
         plan = adapter.build_removal_plan(target, complete=False)
 
-    assert ["dnf5", "repoquery", "--installed", "--whatrequires", "libcurl"] in calls
-    assert ["rpm", "-q", "--provides", "libcurl.x86_64"] in calls
-    assert ["rpm", "-q", "--whatrequires", "libcurl", "libcurl.so.4()(64bit)"] in calls
+    assert ["dnf5", "repoquery", "--installed", "--whatrequires", "--", "libcurl"] in calls
+    assert ["rpm", "-q", "--provides", "--", "libcurl.x86_64"] in calls
+    assert ["rpm", "-q", "--whatrequires", "--", "libcurl", "libcurl.so.4()(64bit)"] in calls
     assert plan.is_safe is False
     assert "git-core-2.47.0-1.fc41.x86_64" in plan.safety_warnings[0]
 
@@ -541,3 +541,90 @@ def test_helper_dnf_upgrade_and_remove_validation():
     assert map_command_to_helper_args(["dnf", "upgrade", "-y", "evil.rpm"]) is None
     assert map_command_to_helper_args(["dnf", "upgrade", "-y", ""]) is None
     assert map_command_to_helper_args(["dnf", "install", "-y", "curl"]) is None
+
+
+def test_dnf_adapter_complete_cleanup_validates_base_name_and_option_terminators(tmp_path: Path):
+    adapter = DnfAdapter()
+    config_dir = tmp_path / ".config" / "curl"
+    config_dir.mkdir(parents=True)
+
+    for bad_id in ("", "-foo", "--nodeps", "../evil", "a/b", "..", "foo..bar", ".x86_64"):
+        target = ApplicationRecord(
+            source=SourceType.DNF,
+            source_scope=ScopeType.SYSTEM,
+            package_id=bad_id,
+            display_name="bad",
+            installed_version="1.0",
+        )
+        with (
+            patch.object(adapter, "_query_reverse_dependencies", return_value=[]),
+            patch("ulum.adapters.dnf.get_user_home", return_value=tmp_path),
+            pytest.raises(ValueError, match="Invalid DNF package ID"),
+        ):
+            adapter.build_removal_plan(target, complete=True)
+
+    good_target = ApplicationRecord(
+        source=SourceType.DNF,
+        source_scope=ScopeType.SYSTEM,
+        package_id="curl.x86_64",
+        display_name="curl",
+        installed_version="8.9.1-1.fc41",
+    )
+    with (
+        patch.object(adapter, "_query_reverse_dependencies", return_value=[]),
+        patch("ulum.adapters.dnf.get_user_home", return_value=tmp_path),
+    ):
+        plan = adapter.build_removal_plan(good_target, complete=True)
+    assert [item.path for item in plan.cleanup_items] == [config_dir]
+
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch("ulum.adapters.dnf.command_exists", side_effect=lambda b: b in ("dnf5", "rpm")),
+        patch("ulum.adapters.dnf.run_cmd", side_effect=fake_run),
+    ):
+        adapter.get_dependencies("curl.x86_64")
+        adapter.verify_state("curl.x86_64")
+        adapter.get_changelog("curl.x86_64")
+
+    with (
+        patch("ulum.adapters.dnf.command_exists", side_effect=lambda b: b == "dnf5"),
+        patch("ulum.adapters.dnf.run_cmd", side_effect=fake_run),
+    ):
+        adapter.verify_state("curl.x86_64")
+
+    with (
+        patch("ulum.adapters.dnf.command_exists", side_effect=lambda b: b == "dnf"),
+        patch("ulum.adapters.dnf.run_cmd", side_effect=fake_run),
+    ):
+        adapter.verify_state("curl.x86_64")
+
+    assert ["rpm", "-q", "--requires", "--", "curl.x86_64"] in recorded
+    assert ["dnf5", "repoquery", "--installed", "--whatrequires", "--", "curl"] in recorded
+    assert ["rpm", "-q", "--", "curl.x86_64"] in recorded
+    assert ["rpm", "-q", "--changelog", "--", "curl.x86_64"] in recorded
+    assert ["dnf5", "list", "--installed", "--", "curl.x86_64"] in recorded
+    assert ["dnf", "list", "installed", "--", "curl.x86_64"] in recorded
+
+
+def test_helper_allows_fedora_lock_files_with_liveness_check():
+    fedora_locks = (
+        "/var/lib/rpm/.rpm.lock",
+        "/var/cache/dnf/metadata_lock.pid",
+        "/run/dnf/dnf.pid",
+    )
+    for lock in fedora_locks:
+        with patch("ulum.utils.helper._check_lock_not_active", return_value=(True, "")) as mock_check:
+            cmd, _, err = resolve_helper_command(["rm-stale-lock", lock])
+        assert err == ""
+        assert cmd == ["rm", "-f", lock]
+        mock_check.assert_called_once_with(lock)
+
+        with patch("ulum.utils.helper._check_lock_not_active", return_value=(False, "active lock")):
+            cmd, _, err = resolve_helper_command(["rm-stale-lock", lock])
+        assert cmd is None
+        assert "active lock" in err

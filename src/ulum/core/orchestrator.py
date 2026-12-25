@@ -13,8 +13,10 @@ from ulum.adapters.apt import AptAdapter
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.base import BaseAdapter
 from ulum.adapters.devtools import CargoAdapter, NpmGlobalAdapter, PipxAdapter, UvToolAdapter
+from ulum.adapters.dnf import DnfAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
 from ulum.adapters.fwupd import FwupdAdapter
+from ulum.adapters.pacman import PacmanAdapter
 from ulum.adapters.snap import SnapAdapter
 from ulum.core.backend import detect_backend
 from ulum.core.config import UlumConfig, normalize_qualified_id, save_config
@@ -133,6 +135,8 @@ class Orchestrator:
         self.config = config
         self.adapters: Dict[str, BaseAdapter] = {
             "apt": AptAdapter(),
+            "dnf": DnfAdapter(),
+            "pacman": PacmanAdapter(),
             "flatpak": FlatpakAdapter(),
             "snap": SnapAdapter(),
             "appimage": AppImageAdapter(),

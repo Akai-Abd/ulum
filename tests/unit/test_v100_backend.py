@@ -176,6 +176,20 @@ def test_doctor_delegates_checks_to_backend(tmp_path: Path):
     assert boot_res.details["installed_kernels_count"] == 0
     assert boot_res.details["reboot_required"] is True
     assert boot_res.details["reboot_packages"] == ["custom-kernel"]
+    assert "0 kernels installed" not in boot_res.message
+    assert "Booted kernel:" in boot_res.message
+    assert "custom" in boot_res.message
+
+    with (
+        patch("ulum.doctor.health.detect_backend", return_value=fake),
+        patch("ulum.doctor.health.KernelCleaner.list_kernel_packages"),
+        patch("ulum.doctor.health.shutil.disk_usage") as mock_usage,
+    ):
+        mock_usage.return_value = type("Usage", (), {"free": 50 * 1024 * 1024, "total": 500 * 1024 * 1024})()
+        low_boot_res = SystemDoctor.check_boot_health()
+    assert low_boot_res.status == "fail"
+    assert "ulum cleanup --kernels" not in low_boot_res.message
+    assert "Booted kernel:" in low_boot_res.message
 
     with (
         patch("ulum.doctor.health.detect_backend", return_value=fake),
@@ -184,3 +198,51 @@ def test_doctor_delegates_checks_to_backend(tmp_path: Path):
         lock_res = SystemDoctor.check_locks()
     assert lock_res.status == "ok"
     mock_pids.assert_called_once_with(fake_lock)
+
+
+def test_orchestrator_registers_dnf_and_pacman_and_config_defaults(temp_db, tmp_path: Path):
+    from ulum.adapters.dnf import DnfAdapter
+    from ulum.adapters.pacman import PacmanAdapter
+    from ulum.core.backend import ArchPacmanBackend, FedoraDnfBackend
+    from ulum.core.config import load_config
+
+    repo, _ = temp_db
+    base_defaults = ["apt", "flatpak", "snap", "appimage", "fwupd"]
+
+    with patch("ulum.core.backend.detect_backend", return_value=DebianAptBackend()):
+        ubuntu_cfg = UlumConfig()
+        assert ubuntu_cfg.enabled_adapters == base_defaults
+
+    with patch("ulum.core.backend.detect_backend", return_value=FedoraDnfBackend()):
+        fedora_cfg = UlumConfig()
+        assert fedora_cfg.enabled_adapters == [*base_defaults, "dnf"]
+        cfg_file = tmp_path / "fedora.toml"
+        cfg_file.write_text('require_confirmation = false\n', encoding="utf-8")
+        assert load_config(cfg_file).enabled_adapters == [*base_defaults, "dnf"]
+        cfg_file.write_text('enabled_adapters = ["flatpak"]\n', encoding="utf-8")
+        assert load_config(cfg_file).enabled_adapters == ["flatpak"]
+
+    with patch("ulum.core.backend.detect_backend", return_value=ArchPacmanBackend()):
+        arch_cfg = UlumConfig()
+        assert arch_cfg.enabled_adapters == [*base_defaults, "pacman"]
+
+    orc_ubuntu = Orchestrator(repo, ubuntu_cfg)
+    assert isinstance(orc_ubuntu.adapters["dnf"], DnfAdapter)
+    assert isinstance(orc_ubuntu.adapters["pacman"], PacmanAdapter)
+
+    for backend_cfg, expected_key in (
+        (ubuntu_cfg, "apt"),
+        (fedora_cfg, "dnf"),
+        (arch_cfg, "pacman"),
+    ):
+        orc = Orchestrator(repo, backend_cfg)
+        with (
+            patch.object(orc.adapters["apt"], "is_available", return_value=(expected_key == "apt")),
+            patch.object(orc.adapters["dnf"], "is_available", return_value=(expected_key == "dnf")),
+            patch.object(orc.adapters["pacman"], "is_available", return_value=(expected_key == "pacman")),
+            patch.object(orc.adapters["flatpak"], "is_available", return_value=False),
+            patch.object(orc.adapters["snap"], "is_available", return_value=False),
+            patch.object(orc.adapters["appimage"], "is_available", return_value=False),
+            patch.object(orc.adapters["fwupd"], "is_available", return_value=False),
+        ):
+            assert list(orc.get_available_adapters().keys()) == [expected_key]

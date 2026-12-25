@@ -40,6 +40,7 @@ from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.flatpak import is_flatpak_runtime
 from ulum.adapters.snap import is_snap_base
 from ulum.cli.display import format_bytes, format_version_transition
+from ulum.core.backend import detect_backend
 from ulum.core.config import load_config, save_config
 from ulum.core.duplicates import find_duplicate_apps
 from ulum.core.models import is_security_only
@@ -3096,18 +3097,22 @@ class MainWindow(Adw.ApplicationWindow):
                 show_error_dialog(self, "Lock Repair Failed", str(error))
                 return
             rem = len((res or {}).get("removed_stale_locks", []))
+            backend = detect_backend()
+            is_debian = backend.primary_source == "apt"
             if not (res or {}).get("success", True):
-                show_error_dialog(
-                    self,
-                    "Lock Repair Issues",
-                    f"Removed {rem} stale lock(s), but dpkg --configure or apt-get install -f reported an error.",
+                err_msg = (
+                    f"Removed {rem} stale lock(s), but dpkg --configure or apt-get install -f reported an error."
+                    if is_debian
+                    else f"Removed {rem} stale lock(s), but stale lock repair reported an error on {backend.name}."
                 )
+                show_error_dialog(self, "Lock Repair Issues", err_msg)
             else:
-                show_info_dialog(
-                    self,
-                    "Lock Repair Complete",
-                    f"Removed {rem} stale lock(s) and verified dpkg/apt state.",
+                ok_msg = (
+                    f"Removed {rem} stale lock(s) and verified dpkg/apt state."
+                    if is_debian
+                    else f"Removed {rem} stale lock(s) for {backend.name}."
                 )
+                show_info_dialog(self, "Lock Repair Complete", ok_msg)
             self.reload_doctor_data()
 
         self.run_in_background(task, done)

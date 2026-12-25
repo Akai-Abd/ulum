@@ -260,8 +260,9 @@ class SystemDoctor:
             free_pct = 0.0
 
         backend = detect_backend()
+        supports_kernels = backend.supports_kernel_cleanup()
         booted_kernel = KernelCleaner.get_running_kernel()
-        kernels = KernelCleaner.list_kernel_packages() if backend.supports_kernel_cleanup() else []
+        kernels = KernelCleaner.list_kernel_packages() if supports_kernels else []
         installed_images = [
             k for k in kernels
             if k.get("package", "").startswith("linux-image-")
@@ -275,15 +276,23 @@ class SystemDoctor:
             pkg_hint = f" ({', '.join(reboot_info['packages'][:4])})" if reboot_info["packages"] else ""
             reboot_note = f" [Reboot Required{pkg_hint}]"
 
+        if supports_kernels:
+            kernel_summary = f"{kernel_count} kernels installed (Booted: {booted_kernel})"
+        else:
+            kernel_summary = f"Booted kernel: {booted_kernel} (APT kernel cleanup not applicable on {backend.name})"
+
         if free_mb > 0 and free_mb < 100:
             status = "fail"
-            msg = f"Critically low disk space on /boot: {free_mb:.1f} MB remaining ({free_pct:.1f}% free). Purge old kernels with 'ulum cleanup --kernels'!{reboot_note}"
+            if supports_kernels:
+                msg = f"Critically low disk space on /boot: {free_mb:.1f} MB remaining ({free_pct:.1f}% free). Purge old kernels with 'ulum cleanup --kernels'!{reboot_note}"
+            else:
+                msg = f"Critically low disk space on /boot: {free_mb:.1f} MB remaining ({free_pct:.1f}% free). {kernel_summary}{reboot_note}"
         elif free_mb > 0 and free_mb < 250:
             status = "warn"
-            msg = f"Low disk space on /boot: {free_mb:.1f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel}){reboot_note}"
+            msg = f"Low disk space on /boot: {free_mb:.1f} MB free ({free_pct:.1f}%), {kernel_summary}{reboot_note}"
         else:
             status = "ok"
-            msg = f"{free_mb:.0f} MB free ({free_pct:.1f}%), {kernel_count} kernels installed (Booted: {booted_kernel}){reboot_note}"
+            msg = f"{free_mb:.0f} MB free ({free_pct:.1f}%), {kernel_summary}{reboot_note}"
 
         return HealthCheckResult(
             name="boot_health",
@@ -610,7 +619,7 @@ class SystemDoctor:
             if is_stale and (is_root() or command_exists("sudo") or command_exists("pkexec")):
                 try:
                     res_rm = run_cmd(["rm", "-f", str(lock)], require_root=True)
-                    if res_rm is None or res_rm.returncode == 0:
+                    if res_rm is not None and res_rm.returncode == 0:
                         removed_locks.append(str(lock))
                     else:
                         lock_remove_failed = True

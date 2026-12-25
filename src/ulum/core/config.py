@@ -51,9 +51,25 @@ def get_config_dir() -> Path:
         base = Path(xdg) if xdg else get_user_home() / ".config"
     return base / "ulum"
 
+_BASE_DEFAULT_ADAPTERS = ("apt", "flatpak", "snap", "appimage", "fwupd")
+
+
+def _default_enabled_adapters() -> List[str]:
+    adapters = list(_BASE_DEFAULT_ADAPTERS)
+    try:
+        from ulum.core.backend import detect_backend
+
+        primary = detect_backend().primary_source
+        if primary and primary not in adapters:
+            adapters.append(primary)
+    except Exception as exc:
+        logger.debug("Failed to detect primary backend adapter: %s", exc)
+    return adapters
+
+
 @dataclass
 class UlumConfig:
-    enabled_adapters: List[str] = field(default_factory=lambda: ["apt", "flatpak", "snap", "appimage", "fwupd"])
+    enabled_adapters: List[str] = field(default_factory=_default_enabled_adapters)
     excluded_packages: List[str] = field(default_factory=list)
     ignored_leftovers: List[str] = field(default_factory=list)
     require_confirmation: bool = True
@@ -89,7 +105,7 @@ def load_config(config_path: Path | None = None) -> UlumConfig:
         raw_channel = str(data.get("update_channel", "stable")).strip().lower()
         channel = raw_channel if raw_channel in ("stable", "nightly") else "stable"
         cfg = UlumConfig(
-            enabled_adapters=data.get("enabled_adapters", ["apt", "flatpak", "snap", "appimage", "fwupd"]),
+            enabled_adapters=data.get("enabled_adapters", _default_enabled_adapters()),
             excluded_packages=data.get("excluded_packages", []),
             ignored_leftovers=data.get("ignored_leftovers", []),
             require_confirmation=data.get("require_confirmation", True),
