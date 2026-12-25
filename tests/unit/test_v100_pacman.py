@@ -474,3 +474,36 @@ def test_repair_stale_locks_non_debian_backend_guard(tmp_path: Path):
     assert res_fail["dpkg_configured"] is False
     assert res_fail["apt_fixed"] is False
     assert res_fail["success"] is False
+
+
+def test_pacman_adapter_rejects_invalid_package_ids_before_cli_calls():
+    adapter = PacmanAdapter()
+    bad_ids = (
+        "",
+        "-d",
+        "--nodeps",
+        "../evil",
+        "curl/extra",
+        "curl;id",
+        "evil.pkg.tar.zst",
+        "curl\n-Sy",
+    )
+
+    with (
+        patch("ulum.adapters.pacman.command_exists", side_effect=lambda b: b == "pacman"),
+        patch("ulum.adapters.pacman.run_cmd") as mock_run,
+    ):
+        for bad_id in bad_ids:
+            assert adapter.get_dependencies(bad_id) == {"depends": [], "rdepends": []}
+            assert adapter.verify_state(bad_id) is False
+            target = ApplicationRecord(
+                source=SourceType.PACMAN,
+                source_scope=ScopeType.SYSTEM,
+                package_id=bad_id,
+                display_name=bad_id,
+                installed_version="1.0-1",
+            )
+            with pytest.raises(ValueError, match="Invalid Pacman package ID"):
+                adapter.build_removal_plan(target, complete=True)
+
+    mock_run.assert_not_called()

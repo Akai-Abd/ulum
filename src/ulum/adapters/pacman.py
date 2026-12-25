@@ -20,7 +20,15 @@ from ulum.core.models import (
 from ulum.utils.logging import logger
 from ulum.utils.process import command_exists, run_cmd, run_cmd_stream
 
-_PACMAN_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
+_PACMAN_PKG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9@._+-]*\Z")
+
+
+def _is_valid_pacman_pkg_id(package_id: str) -> bool:
+    return bool(
+        package_id
+        and ".pkg.tar" not in package_id.lower()
+        and _PACMAN_PKG_RE.fullmatch(package_id)
+    )
 _CHECKUPDATES_LINE_RE = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9@._+-]*)\s+(\S+)\s+->\s+(\S+)$"
 )
@@ -274,7 +282,7 @@ class PacmanAdapter(BaseAdapter):
         )
 
     def get_dependencies(self, package_id: str) -> Dict[str, List[str]]:
-        if not self.is_available():
+        if not self.is_available() or not _is_valid_pacman_pkg_id(package_id):
             return {"depends": [], "rdepends": []}
         res = run_cmd(["pacman", "-Qi", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=15)
         if res.returncode != 0 or not res.stdout:
@@ -282,6 +290,8 @@ class PacmanAdapter(BaseAdapter):
         return _parse_pacman_qi_deps(res.stdout)
 
     def build_removal_plan(self, target: ApplicationRecord, complete: bool = False) -> RemovalPlan:
+        if not _is_valid_pacman_pkg_id(target.package_id):
+            raise ValueError(f"Invalid Pacman package ID: {target.package_id!r}")
         native_cmd = ["pacman", "-Rns", "--noconfirm", target.package_id]
         safety_warnings: List[str] = []
 
@@ -292,7 +302,7 @@ class PacmanAdapter(BaseAdapter):
             )
 
         cleanup_items: List[CleanupCandidate] = []
-        if complete and "/" not in target.package_id and target.package_id not in (".", ".."):
+        if complete:
             home = get_user_home()
             user_candidates = [
                 (home / ".config" / target.package_id, "config"),
@@ -345,7 +355,7 @@ class PacmanAdapter(BaseAdapter):
         )
 
     def verify_state(self, package_id: str) -> bool:
-        if not self.is_available():
+        if not self.is_available() or not _is_valid_pacman_pkg_id(package_id):
             return False
         res = run_cmd(["pacman", "-Q", package_id], env={"LC_ALL": "C.UTF-8"}, timeout=10)
         return res.returncode == 0
