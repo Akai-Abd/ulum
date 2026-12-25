@@ -115,6 +115,12 @@ exec /usr/bin/python3 -c "from ulum.gui.window import run_gui; run_gui()" "$@"
 EOF
 chmod 0755 "$PKG_DIR/usr/bin/ulum-gui"
 
+cat << 'EOF' > "$PKG_DIR/usr/bin/ulum-tray"
+#!/usr/bin/env bash
+exec /usr/bin/python3 -c "import sys; from ulum.gui.tray import run_tray; sys.exit(run_tray())" "$@"
+EOF
+chmod 0755 "$PKG_DIR/usr/bin/ulum-tray"
+
 # Desktop launcher, polkit policy, icon, and documentation
 cp "$DIR/assets/ulum.desktop" "$PKG_DIR/usr/share/applications/ulum.desktop"
 cp "$DIR/assets/org.ulum.pkexec.policy" "$PKG_DIR/usr/share/polkit-1/actions/org.ulum.pkexec.policy"
@@ -190,7 +196,7 @@ find "$PKG_DIR/DEBIAN" -type f -exec chmod 0644 {} +
 chmod 0755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm"
 find "$PKG_DIR/usr" -type f -exec chmod 0644 {} +
 chmod 0644 "$PKG_DIR/usr/share/doc/ulum/copyright" "$PKG_DIR/usr/share/doc/ulum/changelog.gz"
-chmod 0755 "$PKG_DIR/usr/bin/ulum" "$PKG_DIR/usr/bin/ulum-helper" "$PKG_DIR/usr/bin/ulum-gui"
+chmod 0755 "$PKG_DIR/usr/bin/ulum" "$PKG_DIR/usr/bin/ulum-helper" "$PKG_DIR/usr/bin/ulum-gui" "$PKG_DIR/usr/bin/ulum-tray"
 
 # Build package
 dpkg-deb --build --root-owner-group "$PKG_DIR" "$DIR/dist/ulum_${VERSION}_${ARCH}.deb"
