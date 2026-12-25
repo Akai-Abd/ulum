@@ -21,6 +21,7 @@ _MAX_SHSTRTAB_BYTES = 4 * 1024 * 1024
 _MAX_UPD_INFO_BYTES = 64 * 1024
 _UPD_INFO_SECTION = b".upd_info"
 _GH_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GH_TAG_RE = re.compile(r"^[A-Za-z0-9._+/-]+$")
 
 
 def _read_c_string(buf: bytes, offset: int) -> Optional[bytes]:
@@ -140,6 +141,20 @@ def _is_valid_gh_slug(value: str) -> bool:
     return bool(value) and value not in (".", "..") and bool(_GH_SLUG_RE.match(value))
 
 
+def _is_valid_gh_tag(value: str) -> bool:
+    """Validate a GitHub release tag.
+
+    Permits single interior `/` segments for namespaced tags (e.g. ``release/v1.0.0``),
+    and rejects ``..``, ``\\``, ``?``, ``#``, whitespace, control characters,
+    leading/trailing ``/``, and ``//``.
+    """
+    if not value or value in (".", ".."):
+        return False
+    if ".." in value or value.startswith("/") or value.endswith("/") or "//" in value:
+        return False
+    return bool(_GH_TAG_RE.match(value))
+
+
 def parse_upd_info(raw: str) -> Optional[dict]:
     """Parse an AppImage update-info string into a structured dict.
 
@@ -161,7 +176,7 @@ def parse_upd_info(raw: str) -> Optional[dict]:
         _, owner, repo, tag, pattern = (p.strip() for p in parts)
         if not _is_valid_gh_slug(owner) or not _is_valid_gh_slug(repo):
             return None
-        if not tag or not pattern:
+        if not _is_valid_gh_tag(tag) or not pattern:
             return None
         if "/" in pattern or "\\" in pattern or ".." in pattern:
             return None

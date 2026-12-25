@@ -220,6 +220,18 @@ def test_parse_upd_info_zsync_https():
     assert parse_upd_info(f"zsync|{url}") == {"kind": "zsync", "url": url}
 
 
+@pytest.mark.parametrize("tag", ["latest", "v1.2.3", "v1.2.3-rc.1+build.4", "release/v1.0.0"])
+def test_parse_upd_info_gh_releases_valid_tags(tag: str):
+    parsed = parse_upd_info(f"gh-releases-zsync|owner|repo|{tag}|App-*.AppImage.zsync")
+    assert parsed == {
+        "kind": "gh-releases-zsync",
+        "owner": "owner",
+        "repo": "repo",
+        "tag": tag,
+        "pattern": "App-*.AppImage.zsync",
+    }
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -232,6 +244,17 @@ def test_parse_upd_info_zsync_https():
         "gh-releases-zsync|owner|../evil|latest|App.zsync",
         "gh-releases-zsync|owner|repo|latest|../App.zsync",
         "gh-releases-zsync|owner|repo|latest|dir/App.zsync",
+        "gh-releases-zsync|owner|repo|../../evil|App.zsync",
+        "gh-releases-zsync|owner|repo|latest?x=1|App.zsync",
+        "gh-releases-zsync|owner|repo|latest#frag|App.zsync",
+        "gh-releases-zsync|owner|repo|latest tag|App.zsync",
+        "gh-releases-zsync|owner|repo|latest\ttag|App.zsync",
+        "gh-releases-zsync|owner|repo|latest\x07|App.zsync",
+        "gh-releases-zsync|owner|repo|foo\\bar|App.zsync",
+        "gh-releases-zsync|owner|repo|/leading|App.zsync",
+        "gh-releases-zsync|owner|repo|trailing/|App.zsync",
+        "gh-releases-zsync|owner|repo|a//b|App.zsync",
+        "gh-releases-zsync|owner|repo|.|App.zsync",
         "zsync|http://example.com/App.zsync",
         "zsync|file:///tmp/App.zsync",
         "zsync|https://",
