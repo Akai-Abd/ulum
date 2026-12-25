@@ -8,3 +8,4 @@ dist/
 build/
 .coverage
 *.db
+ulum-release-ed25519.pem
