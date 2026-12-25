@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.9.0  
-**Status:** Release v0.9.0 (Trust, visibility & safety: APT phased/kept-back transparency, real pre-flight guards, post-update systemd health diffing, Snap/Flatpak revert recovery & Schema v5 — **348/348 tests passing, 4 warnings**)  
+**Document version:** 0.10.0  
+**Status:** Release v0.10.0 (Complete Desktop Maintenance: `fwupd` firmware adapter with AC/battery guard, expanded system cleanup & Flatpak runtime attribution, cross-source duplicate detection, GPG keyring & APT repo manager, CVE/USN links & Flatpak permissions tab, offline source backoff & emergency TTY `ulum repair` — **460/460 tests passing, 4 warnings**)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -508,30 +508,57 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Added allow-listed `ulum-helper` actions `snap-revert` and `flatpak-system-update-commit` with strict commit SHA (`\A[0-9a-f]{40,64}\Z`) and package/ref validation.
   - Captured active commits/revisions for rollback, implemented `SnapAdapter.revert_package()`, `FlatpakAdapter.revert_to_commit()`, and `Orchestrator.revert_update()`, added `ulum revert <history_id> [--dry-run] [--yes]`, added monospace **Versions** columns (`format_version_transition()`) in CLI/GUI History, and added the **Revert Selected** button in GUI History.
 
+### 7.27 Complete desktop maintenance enhancements (v0.10.0)
+
+- **Firmware Updates Adapter with Strict AC/Battery Guard (`src/ulum/adapters/fwupd.py`, `core/models.py`, `core/config.py`, `core/orchestrator.py`, `utils/helper.py`, `gui/widgets.py`, `gui/views/{updates,settings}.py`)**:
+  - Added `SourceType.FWUPD` and `FwupdAdapter` querying `fwupdmgr get-devices --json` and `fwupdmgr get-updates --json` (validating device IDs via `_is_valid_device_id()`).
+  - Enforced `FwupdAdapter.check_power_guard()` before executing updates: requires `on_ac is True` or `battery_percent >= 30`, failing closed on unreadable `/sys/class/power_supply` or low battery.
+  - Refused unattended/scheduled firmware updates (`Orchestrator.execute_updates()` excludes `fwupd` when `unattended=True`), added allow-listed `ulum-helper` actions `fwupd-refresh` and `fwupd-update`, wired `"fwupd"` into default `enabled_adapters` and Settings **Firmware (fwupd)** switch, and surfaced `lbl_upd_fwupd_banner` in GUI Updates.
+- **Expanded System Cleanup, Flatpak Runtime Owners & Cautious `~/.local/share` (`utils/helper.py`, `removal/system_cleanup.py`, `adapters/flatpak.py`, `removal/leftovers.py`, `cli/app.py`, `gui/views/leftovers.py`)**:
+  - Added allow-listed `ulum-helper` actions `apt-purge-rc`, `snap-clean-cache` (regular files directly in `/var/lib/snapd/cache`, skipping symlinks/subdirectories), `journal-vacuum` (strictly restricted to `100M`, `200M`, `500M`, `1G`), and `clear-crash-reports` (regular `.crash`/`.upload`/`.uploaded` files directly in `/var/crash`, skipping symlinks/subdirectories).
+  - Extended `SystemCleaner` (`get_dpkg_rc_packages()`, `get_snap_cache_size()`, `get_journal_disk_usage()`, `get_crash_reports()`) and `FlatpakAdapter.get_runtime_owners()`, exposed `--rc`, `--journal-max`, and `--crash-reports` in `ulum cleanup`, and added **Runtime Owners** plus the **Extended System Cleanup** `Adw.PreferencesGroup` in GUI Leftovers.
+  - Extended `LeftoverScanner` to scan `~/.local/share` cautiously (only with exact residual evidence and removal-history verification requiring `status == "success"` and `exit_code in (0, None)`).
+- **Cross-Source Duplicate App Detection (`src/ulum/core/duplicates.py`, `cli/app.py`, `gui/models.py`, `gui/views/{installed,leftovers,doctor}.py`, `gui/window.py`)**:
+  - Implemented `find_duplicate_apps()` normalizing package IDs and `.desktop` `Name=` entries across APT, Flatpak, Snap, and AppImage while excluding runtimes/bases (`is_flatpak_runtime()`, `is_snap_base()`) and `lib*` APT packages and restricting dotted-token fallback.
+  - Added `ulum duplicates [--json]`, the Installed **Duplicates Only** pill (`Duplicates Only (N)`), Leftovers **Duplicates: N** jump button, and Diagnostics **Cross-Source Duplicates** summary row.
+- **GPG Keyring Expiry Check & Structured APT Repository Manager (`src/ulum/doctor/keyring.py`, `doctor/repos.py`, `doctor/health.py`, `cli/app.py`, `gui/views/doctor.py`, `gui/window.py`)**:
+  - Added `inspect_keyrings()`, `parse_deb822_stanzas()`, and `collect_signed_by_keyrings()` executing `gpg --batch --no-tty --show-keys --with-colons --` (never crashing on malformed stanzas or unreadable keyrings) to flag deprecated `/etc/apt/trusted.gpg`, expired keys, and keys expiring within 30 days.
+  - Added `AptRepoDoctor.list_repositories()`, `set_repository_enabled()`, `disable_repository()`, and `enable_repository()` detecting duplicate entries, Ubuntu/Mint codename mismatches, inline `Signed-By`, and last `repo_fixes` failures across `.list` and DEB822 `.sources` (`Enabled: yes/no` while preserving ULUM-disabled comments).
+  - Integrated keyring/repo warnings into `SystemDoctor.check_repositories()`, added `ulum repos [--json] [--disable <id>] [--enable <id>]`, and added the **APT Repositories and Keyrings** `Adw.ExpanderRow` panel in GUI Diagnostics.
+- **Security Advisory Links, Change Badges & Flatpak Permissions Insights (`gui/dialogs.py`, `adapters/flatpak.py`, `gui/window.py`)**:
+  - Added `extract_security_refs()` (rendering clickable `CVE-*` / `USN-*` `Gtk.LinkButton` links to `ubuntu.com/security`) and `classify_change_badges()` (**What changed** pills: `Kernel`, `Mesa/GPU`, `Browser`, `ABI/Runtime` with package-boundary matching) in `show_changelog_dialog()`.
+  - Added `FlatpakAdapter.get_permissions()` parsing `flatpak info --show-permissions` (system & user scopes) and added a **Permissions** tab in `show_dependencies_dialog()` (**Dependencies & Permissions**) highlighting broad host/network/device permissions.
+- **Offline Source Backoff & Emergency TTY Recovery (`core/orchestrator.py`, `cli/app.py`)**:
+  - Added persistent exponential backoff (`60s` base, `3600s` max) stored under `source_backoff_state` in SQLite `settings` for transient offline/timeout adapter errors (`_is_offline_or_timeout_error()`), skipping backed-off sources in `check_updates_detailed()` and clearing state on success.
+  - Added `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` for emergency TTY recovery, summarizing recent `operation_history` entries, snapshot guidance, and interactive allow-listed repair steps (`dpkg --configure -a`, `apt-get install -f -y`, `snap revert`) with exception handling and audit logging.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**21** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
+Executable: `ulum` (**24** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
 
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.9.0`) |
+| `ulum version` | Show ULUM version (`0.10.0`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
-| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
+| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, offline source backoff, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
 | `ulum list [--updates] [--source <src>] [--security-only] [--json]` | List installed application records or pending updates (table or JSON) |
+| `ulum duplicates [--json]` | Detect applications installed across multiple package sources or scopes (rich table or JSON) |
 | `ulum info <identifier>` | Show details for a source-qualified application |
-| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes] [--skip-running]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with pre-flight safety guards, post-update health diffing, and reboot reminders |
+| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes] [--skip-running]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with pre-flight safety guards, `fwupd` AC/battery guard, post-update health diffing, and reboot reminders |
 | `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and display read-only native APT holds |
 | `ulum remove <identifier> [--scope <system\|user>] [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with running-app warnings, scope targeting, and preview support |
-| `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers or manage the persistent ignore list |
-| `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT caches |
+| `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers (including cautious `~/.local/share` matches) or manage the persistent ignore list |
+| `ulum cleanup [--kernels] [--orphans] [--cache] [--rc] [--journal-max <100M\|200M\|500M\|1G>] [--crash-reports] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, obsolete APT caches, residual `dpkg` `rc` configs, systemd journal logs, or `/var/crash` reports |
 | `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |
 | `ulum changelog <identifier> [--scope <system\|user>]` | Display package changelog or release notes |
 | `ulum history [--limit <n>]` | Show update history including version transitions (`prev → new`) |
 | `ulum revert <history_id> [--dry-run] [--yes]` | Revert a previous Snap or Flatpak update by history ID via allow-listed `ulum-helper` actions |
 | `ulum removal-history [--limit <n>]` | Show removal history |
-| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
+| `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` | Emergency TTY recovery summarizing recent operations, snapshot guidance, and interactive allow-listed `dpkg`/`apt`/`snap` repair steps |
+| `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health (including GPG keyrings and repo duplicates/codename mismatches), repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
+| `ulum repos [--json] [--disable <id>] [--enable <id>]` | Inspect configured APT `.list` / DEB822 `.sources` repositories and GPG keyrings, or enable/disable entries by ID |
 | `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications (JSON-backed) |
 | `ulum integrate [path] [--all] [--remove <id>]` | Register standalone AppImages into desktop application menu or remove launchers |
 | `ulum self-update [--check] [--channel <stable\|nightly>] [--rollback] [--yes]` | Check for new ULUM releases on GitHub (`stable` or rolling `nightly` channel), apply SHA256-verified updates, or roll back to an archived `.deb` |
@@ -661,7 +688,7 @@ Never manually delete shared libraries or assume a dependency is unused based on
 Security is a release-blocking requirement.
 
 1. Run discovery and read-only operations without root whenever possible.
-2. Run the desktop GUI unprivileged as the normal user (native Wayland and theme compatibility) and request elevated privileges through PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary (`org.ulum.pkexec.policy`, 12 actions: `apt-update`, `apt-upgrade`, `apt-remove`, `apt-purge`, `apt-fix-broken`, `dpkg-configure`, `snap-refresh`, `snap-remove`, `flatpak-system-update`, `flatpak-system-uninstall`, `kernel-purge`, `deb-install`) — no root GUI or `xhost +SI:localuser:root`.
+2. Run the desktop GUI unprivileged as the normal user (native Wayland and theme compatibility) and request elevated privileges through PolicyKit (`pkexec`) exclusively on the narrow allow-listed `/usr/bin/ulum-helper` binary (`org.ulum.pkexec.policy`, strictly validated allow-listed actions including `apt-*`, `dpkg-configure`, `snap-*`, `flatpak-system-*`, `fwupd-*`, `journal-vacuum`, `clear-crash-reports`, `rm-stale-lock`, `repo-copy`, `kernel-purge`, `snapshot-create`, `deb-install`) — no root GUI or `xhost +SI:localuser:root`.
 3. Automatically resolve invoking user context (`PKEXEC_UID` / `SUDO_USER`) when CLI commands are elevated so processes preserve and update the user's local inventory database (`~/.local/share/ulum/ulum.db`) and configuration rather than isolating state to `/root`.
 4. Never collect or store the user's sudo password.
 5. Use subprocess argument arrays; do not construct shell commands from untrusted input.
@@ -753,7 +780,7 @@ An adapter must declare unsupported operations rather than pretending to support
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (348 tests across 26 modules) |
+| Testing | Pytest (460 tests across 32 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -999,21 +1026,21 @@ The TUI is optional. Every core operation must remain available from the CLI.
 ├── scripts/
 │   └── build_deb.sh
 ├── src/ulum/
-│   ├── __init__.py                # Package version (__version__ = "0.6.2")
+│   ├── __init__.py                # Package version (__version__ = "0.10.0")
 │   ├── main.py
-│   ├── adapters/                  # base.py, apt.py, flatpak.py, snap.py, appimage.py
-│   ├── cli/                       # app.py (18 commands), display.py
-│   ├── core/                      # config.py, models.py, orchestrator.py, system.py
-│   ├── db/                        # database.py, migrations.py (v3), repository.py
-│   ├── doctor/                    # __init__.py, health.py, repos.py
-│   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, window.py
-│   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py
-│   └── utils/                     # fs.py, helper.py, logging.py, process.py, self_update.py
-├── tests/                         # Automated test suite (108 tests)
+│   ├── adapters/                  # base.py, apt.py, flatpak.py, snap.py, appimage.py, fwupd.py
+│   ├── cli/                       # app.py (24 commands), display.py
+│   ├── core/                      # config.py, duplicates.py, health_diff.py, models.py, orchestrator.py, preflight.py, system.py
+│   ├── db/                        # database.py, migrations.py (v5), repository.py
+│   ├── doctor/                    # __init__.py, health.py, keyring.py, repos.py
+│   ├── gui/                       # __init__.py, dialogs.py, drawer.py, health.py, models.py, shortcuts.py, widgets.py, window.py, views/
+│   ├── removal/                   # executor.py, kernels.py, leftovers.py, planner.py, safety.py, system_cleanup.py
+│   └── utils/                     # fs.py, helper.py, logging.py, oplock.py, process.py, self_update.py
+├── tests/                         # Automated test suite (460 tests)
 │   ├── conftest.py
 │   ├── integration/
 │   │   └── test_cli.py            # 6 tests
-│   └── unit/                      # 12 modules, 102 tests
+│   └── unit/                      # 31 unit modules, 454 tests
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── LICENSE

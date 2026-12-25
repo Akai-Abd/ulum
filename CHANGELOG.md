@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.10.0] - 2026-12-25
+
+### ✨ Added
+
+- **LVFS Firmware Adapter with Strict AC/Battery Guard (`src/ulum/adapters/fwupd.py`, `src/ulum/core/models.py`, `src/ulum/core/config.py`, `src/ulum/core/orchestrator.py`, `src/ulum/utils/helper.py`, `src/ulum/gui/widgets.py`, `src/ulum/gui/views/{updates,settings}.py`)**: Added `SourceType.FWUPD`, `FwupdAdapter` (`fwupdmgr get-devices --json`, `fwupdmgr get-updates --json`, `_is_valid_device_id()`), and allow-listed `ulum-helper` actions `fwupd-refresh` and `fwupd-update`. Enforced `FwupdAdapter.check_power_guard()` (`on_ac is True` or `battery_percent >= 30`, failing closed on low battery or unreadable `/sys/class/power_supply`), strictly refused unattended/scheduled firmware updates in `Orchestrator.execute_updates()`, wired `"fwupd"` into default `enabled_adapters` and Settings **Firmware (fwupd)** toggle, and surfaced `lbl_upd_fwupd_banner` in GUI Updates.
+- **Expanded System Cleanup, Flatpak Runtime Owners & Cautious `~/.local/share` (`src/ulum/utils/helper.py`, `src/ulum/removal/system_cleanup.py`, `src/ulum/adapters/flatpak.py`, `src/ulum/removal/leftovers.py`, `src/ulum/cli/app.py`, `src/ulum/gui/views/leftovers.py`)**: Added allow-listed `ulum-helper` actions `apt-purge-rc`, `snap-clean-cache` (regular files directly inside `/var/lib/snapd/cache`), `journal-vacuum` (`100M`, `200M`, `500M`, `1G`), and `clear-crash-reports` (regular `.crash`/`.upload`/`.uploaded` files directly inside `/var/crash`, skipping symlinks and subdirectories). Added `SystemCleaner` scanners, `FlatpakAdapter.get_runtime_owners()`, CLI `ulum cleanup --rc --journal-max <size> --crash-reports`, GUI **Runtime Owners** inspector + **Extended System Cleanup** `Adw.PreferencesGroup`, and cautious `~/.local/share` scanning in `LeftoverScanner` requiring `status == "success"` and `exit_code in (0, None)` on removal history.
+- **Cross-Source Duplicate App Detection (`src/ulum/core/duplicates.py`, `src/ulum/cli/app.py`, `src/ulum/gui/models.py`, `src/ulum/gui/views/{installed,leftovers,doctor}.py`, `src/ulum/gui/window.py`)**: Added `find_duplicate_apps()` normalizing package IDs and `.desktop` `Name=` entries across APT, Flatpak, Snap, and AppImage while excluding runtimes/bases and `lib*` APT packages and restricting dotted-token fallback. Exposed `ulum duplicates [--json]` (**24** total CLI commands), the Installed **Duplicates Only** pill, Leftovers **Duplicates: N** button, and Diagnostics **Cross-Source Duplicates** row.
+- **GPG Keyring Expiry & Structured APT Repository Manager (`src/ulum/doctor/keyring.py`, `src/ulum/doctor/repos.py`, `src/ulum/doctor/health.py`, `src/ulum/cli/app.py`, `src/ulum/gui/views/doctor.py`, `src/ulum/gui/window.py`)**: Added `inspect_keyrings()`, `parse_deb822_stanzas()`, and `collect_signed_by_keyrings()` invoking `gpg --batch --no-tty --show-keys --with-colons --` to flag deprecated `/etc/apt/trusted.gpg`, expired keys, and keys expiring within 30 days without crashing on malformed stanzas or unreadable keyrings. Extended `AptRepoDoctor` with `list_repositories()` and `set_repository_enabled()` (`.list` and DEB822 `.sources` `Enabled: yes/no`, preserving ULUM-disabled comments), integrated warnings into `SystemDoctor.check_repositories()`, added `ulum repos [--json] [--disable <id>] [--enable <id>]`, and added the **APT Repositories and Keyrings** panel in GUI Diagnostics.
+- **Security Advisory Links, Change Badges & Flatpak Permissions Tab (`src/ulum/gui/dialogs.py`, `src/ulum/adapters/flatpak.py`, `src/ulum/gui/window.py`)**: Added `extract_security_refs()` (`CVE-*` / `USN-*` clickable `Gtk.LinkButton` pills) and `classify_change_badges()` (**What changed** pills: `Kernel`, `Mesa/GPU`, `Browser`, `ABI/Runtime` with package-boundary matching) in `show_changelog_dialog()`, plus `FlatpakAdapter.get_permissions()` and a **Permissions** tab inside `show_dependencies_dialog()` (**Dependencies & Permissions**).
+- **Offline Source Backoff & Emergency TTY `ulum repair` (`src/ulum/core/orchestrator.py`, `src/ulum/cli/app.py`)**: Persisted exponential offline/timeout backoff (`60s` base, `3600s` max) under `source_backoff_state` in SQLite `settings`, skipping backed-off sources in `check_updates_detailed()` and clearing state upon recovery. Added `ulum repair [--dry-run] [--yes] [--json] [--limit <n>]` summarizing recent `operation_history` entries, snapshot rollback guidance, and interactive allow-listed recovery (`dpkg --configure -a`, `apt-get install -f -y`, `snap revert`).
+
+### 🔄 Changed
+
+- **Shared Privileged Helper Runner (`src/ulum/utils/process.py`, `src/ulum/cli/app.py`, `src/ulum/gui/views/leftovers.py`)**: Extracted shared `run_helper_action()` runner and avoided clobbering completion toasts during extended cleanup actions.
+- **Version Bump (`pyproject.toml`, `src/ulum/__init__.py`)**: Bumped package version from `0.9.0` to `0.10.0`.
+
+### 🔧 Fixed
+
+- **GUI Background Repo Refresh & Plain Copy (`src/ulum/gui/window.py`, `src/ulum/gui/views/leftovers.py`)**: Isolated `reload_repos_data()` onto its own daemon thread + `GLib.idle_add` callback so `reload_doctor_data()` busy-guard and offline-report tests remain unintercepted, and replaced internal helper references in Extended System Cleanup subtitles with plain user-facing copy.
+- **Emergency Repair & Version-Independent Updater Mocks (`src/ulum/cli/app.py`, `tests/unit/test_new_features.py`)**: Handled `PermissionError`, `TimeoutExpired`, and `OSError` cleanly in `ulum repair`, and pinned explicit `current_version="0.9.0"` in `test_self_updater_mock` / `test_self_updater_prefers_labeled_sha256`.
+- **Test Suite**: Expanded to **460 passed, 4 warnings** across **32** test modules (added 111 new v0.10.0 tests: 25 in `tests/unit/test_v0100_cleanup.py`, 18 in `tests/unit/test_v0100_duplicates.py`, 9 in `tests/unit/test_v0100_fwupd.py`, 35 in `tests/unit/test_v0100_insights.py`, 12 in `tests/unit/test_v0100_keyring.py`, and 12 in `tests/unit/test_v0100_repair_and_offline.py`).
+
+---
+
 ## [0.9.0] - 2026-12-25
 
 ### ✨ Added
