@@ -11,6 +11,7 @@ from ulum.adapters.apt import AptAdapter
 from ulum.adapters.appimage import AppImageAdapter
 from ulum.adapters.base import BaseAdapter
 from ulum.adapters.flatpak import FlatpakAdapter
+from ulum.adapters.fwupd import FwupdAdapter
 from ulum.adapters.snap import SnapAdapter
 from ulum.core.config import UlumConfig, normalize_qualified_id, save_config
 from ulum.core.health_diff import capture_system_baseline, compute_health_diff
@@ -76,6 +77,7 @@ class Orchestrator:
             "flatpak": FlatpakAdapter(),
             "snap": SnapAdapter(),
             "appimage": AppImageAdapter(),
+            "fwupd": FwupdAdapter(),
         }
         self._last_download_summary: Optional[Dict[str, Any]] = None
         self._last_health_diff: Optional[Dict[str, Any]] = None
@@ -478,6 +480,7 @@ class Orchestrator:
         on_line=None,
         cancel_event=None,
         target_scopes: Optional[Dict[str, str]] = None,
+        unattended: bool = False,
     ) -> List[Tuple[str, ExecutionResult]]:
         def _resolve_scope(src: str, pkg: str) -> Optional[str]:
             if target_scopes:
@@ -523,12 +526,15 @@ class Orchestrator:
             pkg_scope: Optional[str],
             pending_row: Optional[dict],
             rollback_meta: Optional[Dict[str, Any]] = None,
+            src: Optional[str] = None,
         ) -> Optional[str]:
             meta: Dict[str, Any] = {}
             if pkg_scope:
                 meta["source_scope"] = pkg_scope
             if pending_row and pending_row.get("urgency"):
                 meta["urgency"] = pending_row["urgency"]
+            if src == "fwupd":
+                meta["reboot_required"] = True
             if rollback_meta:
                 meta.update(rollback_meta)
             return json.dumps(meta) if meta else None
@@ -626,6 +632,12 @@ class Orchestrator:
                     grouped.setdefault(src, []).append(pkg)
 
                 for src, pkgs in grouped.items():
+                    if unattended and src == "fwupd":
+                        reason = "Firmware updates (fwupd) are never allowed in unattended mode."
+                        results.append(
+                            (src, ExecutionResult(success=False, exit_code=1, stderr=reason, error_summary=reason))
+                        )
+                        continue
                     adapter = self.adapters.get(src)
                     if not adapter or not adapter.is_available():
                         reason = (
@@ -692,6 +704,7 @@ class Orchestrator:
                                         pkg_scope,
                                         pending_row,
                                         rollback_meta=rollback_by_pkg.get(pkg),
+                                        src=src,
                                     ),
                                 )
                                 self.repo.record_operation_history(
@@ -708,6 +721,8 @@ class Orchestrator:
                         results.append((src, res))
             else:
                 sources_to_run = [source] if source else list(active_adapters.keys())
+                if unattended:
+                    sources_to_run = [s for s in sources_to_run if s != "fwupd"]
                 cache_stale = self._is_update_cache_stale()
                 for src in sources_to_run:
                     adapter = self.adapters.get(src)
@@ -803,6 +818,7 @@ class Orchestrator:
                                             r_scope,
                                             row,
                                             rollback_meta=bulk_rollback.get((r_scope, r_pkg)),
+                                            src=src,
                                         ),
                                     )
                             else:

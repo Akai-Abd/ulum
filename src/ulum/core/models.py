@@ -8,6 +8,7 @@ class SourceType(str, Enum):
     FLATPAK = "flatpak"
     SNAP = "snap"
     APPIMAGE = "appimage"
+    FWUPD = "fwupd"
 
 class ScopeType(str, Enum):
     SYSTEM = "system"

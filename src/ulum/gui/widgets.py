@@ -69,13 +69,14 @@ def _make_sorter(key_fn: Callable[[Any], Any]) -> Gtk.CustomSorter:
     return Gtk.CustomSorter.new(_compare, None)
 
 URGENCY_OPTIONS = ["All Urgencies", "Security", "Critical", "Feature", "Unknown"]
-SOURCE_OPTIONS = ["All Sources", "apt", "flatpak", "snap", "appimage"]
+SOURCE_OPTIONS = ["All Sources", "apt", "flatpak", "snap", "appimage", "fwupd"]
 KIND_OPTIONS = ["All Types", "Apps Only", "Runtimes & Bases"]
 ADAPTER_DESCRIPTIONS = {
     "apt": "System Debian packages and security repositories",
     "flatpak": "Sandboxed applications and shared runtimes (system and user)",
     "snap": "Containerized Snap packages managed by snapd",
     "appimage": "Standalone AppImage binaries in ~/Applications and ~/Downloads",
+    "fwupd": "System and peripheral firmware via LVFS/fwupd (AC power and reboot required)",
 }
 
 

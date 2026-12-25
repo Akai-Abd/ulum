@@ -19,6 +19,7 @@ _KERNEL_PKG_RE = re.compile(r"^linux-(image|headers|modules|modules-extra)-[\d.]
 _PKG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_/~-]*\Z")
 _APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _SNAP_REV_RE = re.compile(r"^\d+$")
+_FWUPD_DEVICE_ID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[A-Za-z0-9][A-Za-z0-9._-]*)\Z")
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
 _SNAPSHOT_COMMENT_RE = re.compile(r"^[A-Za-z0-9 ._:/()+-]{1,120}$")
 _APT_LIST_LINE_RE = re.compile(
@@ -595,6 +596,19 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         cmd = ["flatpak", "uninstall", "-y", "--noninteractive", "--system", rest[0]]
         return cmd, {"LC_ALL": "C.UTF-8"}, ""
 
+    if action == "fwupd-refresh":
+        if rest:
+            return None, {}, "fwupd-refresh accepts no extra arguments."
+        return ["fwupdmgr", "refresh", "--force"], {"LC_ALL": "C.UTF-8"}, ""
+
+    if action == "fwupd-update":
+        if len(rest) != 1:
+            return None, {}, "fwupd-update expects exactly one <device-id>."
+        dev_id = rest[0]
+        if not dev_id or dev_id.startswith("-") or not _FWUPD_DEVICE_ID_RE.fullmatch(dev_id):
+            return None, {}, f"Invalid fwupd device ID: {dev_id!r}"
+        return ["fwupdmgr", "update", "-y", dev_id], {"LC_ALL": "C.UTF-8"}, ""
+
     if action == "kernel-purge":
         if not rest:
             return None, {}, "kernel-purge requires at least one kernel package."
@@ -716,6 +730,14 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
                 ok, _ = _validate_pkg_tokens(rest, require_non_empty=True)
                 if ok:
                     return ["snap-revert", rest[0]]
+
+    if prog == "fwupdmgr":
+        if args == ["refresh", "--force"]:
+            return ["fwupd-refresh"]
+        if len(args) == 3 and args[:2] == ["update", "-y"]:
+            dev_id = args[2]
+            if dev_id and not dev_id.startswith("-") and _FWUPD_DEVICE_ID_RE.fullmatch(dev_id):
+                return ["fwupd-update", dev_id]
 
     if prog == "timeshift" and len(args) == 5 and args[0] == "--create" and args[1] == "--comments" and args[3] == "--tags" and args[4] == "O":
         if _SNAPSHOT_COMMENT_RE.match(args[2]) and not args[2].startswith("-"):

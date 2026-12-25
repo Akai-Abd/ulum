@@ -94,6 +94,15 @@ def build_updates_view(win: "MainWindow") -> None:
     )
     box.append(win.lbl_upd_deferred_banner)
 
+    win.lbl_upd_fwupd_banner = Gtk.Label(
+        label="Firmware updates require AC power (or >=30% battery) and a reboot. Never run unattended."
+    )
+    win.lbl_upd_fwupd_banner.add_css_class("caption")
+    win.lbl_upd_fwupd_banner.add_css_class("cell-warning")
+    win.lbl_upd_fwupd_banner.set_xalign(0)
+    win.lbl_upd_fwupd_banner.set_visible(False)
+    box.append(win.lbl_upd_fwupd_banner)
+
     win.upd_store = Gio.ListStore.new(UpdateItem)
     win.upd_filter = Gtk.CustomFilter.new(win._upd_filter_func)
     win.upd_filter_model = Gtk.FilterListModel.new(win.upd_store, win.upd_filter)
@@ -110,10 +119,18 @@ def build_updates_view(win: "MainWindow") -> None:
         _make_two_line_column(
             "Package",
             lambda it: it.package_id,
-            lambda it: f"{it.source} · {it.source_scope}",
+            lambda it: (
+                f"Firmware · {it.source_scope} · AC power & reboot"
+                if it.source == "fwupd"
+                else f"{it.source} · {it.source_scope}"
+            ),
             expand=True,
             sorter=_make_sorter(lambda it: it.package_id),
-            tooltip_fn=lambda it: getattr(it, "deferral_note", "") or "",
+            tooltip_fn=lambda it: (
+                "Firmware update — requires AC power (or >=30% battery) and a reboot."
+                if it.source == "fwupd"
+                else (getattr(it, "deferral_note", "") or "")
+            ),
         )
     )
     win.upd_view.append_column(
@@ -184,10 +201,18 @@ def build_updates_view(win: "MainWindow") -> None:
         "items-changed",
         lambda *_a: win._sync_updates_stack_state(),
     )
+    def _sync_fwupd_banner(*_a) -> None:
+        has_fwupd = any(
+            getattr(win.upd_store.get_item(i), "source", "") == "fwupd"
+            for i in range(win.upd_store.get_n_items())
+        )
+        win.lbl_upd_fwupd_banner.set_visible(has_fwupd)
+
     win.upd_store.connect(
         "items-changed",
-        lambda *_a: win._sync_updates_stack_state(),
+        lambda *_a: (win._sync_updates_stack_state(), _sync_fwupd_banner()),
     )
+    _sync_fwupd_banner()
     win._sync_updates_stack_state()
     box.append(win.upd_stack)
 
