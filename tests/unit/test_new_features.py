@@ -155,7 +155,7 @@ def test_self_updater_mock():
     mock_opener.open.return_value = mock_resp
 
     with patch("urllib.request.build_opener", return_value=mock_opener):
-        res = SelfUpdater.check_latest_release()
+        res = SelfUpdater.check_latest_release(current_version="0.9.0")
         assert res["success"] is True
         assert res["update_available"] is True
         assert res["latest_version"] == "0.9.9"
@@ -392,7 +392,7 @@ def test_self_updater_prefers_labeled_sha256():
     mock_opener = MagicMock()
     mock_opener.open.return_value = mock_resp
     with patch("urllib.request.build_opener", return_value=mock_opener):
-        res = SelfUpdater.check_latest_release()
+        res = SelfUpdater.check_latest_release(current_version="0.9.0")
         assert res["sha256"] == real_hash
 
 
