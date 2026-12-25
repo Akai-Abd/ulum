@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Narrow Pytest Filters for Upstream PyGObject 3.56.2 Warnings (`pyproject.toml`)**: Added strictly module-scoped `filterwarnings` entries under `[tool.pytest.ini_options]` for two upstream PyGObject 3.56.2 deprecation warnings that ULUM cannot avoid without monkey-patching `gi`:
   - `^gi\.overrides$` (`gi/overrides/__init__.py:159`): `PyGIDeprecationWarning` for `GLib.unix_signal_add_full` emitted during `import gi.repository.Gtk` via `getattr(proxy, attr)` (ULUM does not call `GLib.unix_signal_add_full`).
   - `^gi\.events$` (`gi/events.py:803` and `gi/events.py:890`): Python 3.14 `DeprecationWarning`s for `asyncio.AbstractEventLoopPolicy` and `asyncio.get_event_loop_policy` emitted when `GLib.MainContext.iteration()` initializes `gi.events`.
-- **Test Suite**: Expanded from **630** (`v1.0.0` + deprecation fix) to **764 passed, 0 warnings** across **43** test modules (added 134 new tests: 65 in `tests/unit/test_v0110_appimage_update.py`, 33 in `tests/unit/test_v0110_automation.py`, 22 in `tests/unit/test_v0110_manifest.py`, 11 in `tests/unit/test_v0110_signed_updates.py`, 2 in `tests/unit/test_gui.py`, and 1 in `tests/unit/test_process_and_helper.py`).
+- **Test Suite**: Expanded from **630** (`v1.0.0` + deprecation fix) to **765 passed, 0 warnings** across **43** test modules (added 135 new tests: 65 in `tests/unit/test_v0110_appimage_update.py`, 33 in `tests/unit/test_v0110_automation.py`, 23 in `tests/unit/test_v0110_manifest.py`, 11 in `tests/unit/test_v0110_signed_updates.py`, 2 in `tests/unit/test_gui.py`, and 1 in `tests/unit/test_process_and_helper.py`).
 
 ### 🔒 Security
 

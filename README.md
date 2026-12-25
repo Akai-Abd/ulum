@@ -3,7 +3,7 @@
 <div align="center">
 
 [![Version](https://img.shields.io/badge/version-1.1.0-informational.svg?style=flat-square)](https://github.com/Akai-Abd/ulum/releases/tag/v1.1.0)
-[![Tests](https://img.shields.io/badge/tests-764%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
+[![Tests](https://img.shields.io/badge/tests-765%20passed-brightgreen.svg?style=flat-square)](#-development--testing)
 [![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg?style=flat-square&logo=python)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Mint%20%7C%20Ubuntu%20%7C%20Fedora%20%7C%20Arch)-orange.svg?style=flat-square&logo=linux)](https://github.com/Akai-Abd/ulum)
 [![Package Managers](https://img.shields.io/badge/sources-APT%20%7C%20DNF%20%7C%20Pacman%20%7C%20Flatpak%20%7C%20Snap%20%7C%20AppImage%20%7C%20fwupd-success.svg?style=flat-square)](https://github.com/Akai-Abd/ulum)
@@ -236,8 +236,8 @@ xvfb-run -a .venv/bin/python -m pytest -v
 ```
 
 ```text
-764 passed, 0 warnings across 43 test modules (including 65 in test_v0110_appimage_update.py,
-33 in test_v0110_automation.py, 22 in test_v0110_manifest.py, and 11 in
+765 passed, 0 warnings across 43 test modules (including 65 in test_v0110_appimage_update.py,
+33 in test_v0110_automation.py, 23 in test_v0110_manifest.py, and 11 in
 test_v0110_signed_updates.py, plus v1.0.0, v0.10.0, v0.9.0, UI/UX overhaul,
 security/safety, and core/CLI/integration suites)
 ```

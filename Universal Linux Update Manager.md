@@ -2,7 +2,7 @@
 # Universal Linux Update Manager (ULUM)
 
 **Document version:** 1.1.0  
-**Status:** Release v1.1.0 (Automation & Portability: ELF64 `.upd_info`/GitHub AppImage updates with verified atomic swaps, Python-backed `ulum background-run` automation with quiet hours/pre-staging/HTTPS webhooks, Settings Automation & Export controls, portable manifest `export`/`import` with recursive redaction & allow-listed install helpers, and Ed25519 signed self-update verification — **764/764 tests passing, 0 warnings**)  
+**Status:** Release v1.1.0 (Automation & Portability: ELF64 `.upd_info`/GitHub AppImage updates with verified atomic swaps, Python-backed `ulum background-run` automation with quiet hours/pre-staging/HTTPS webhooks, Settings Automation & Export controls, portable manifest `export`/`import` with recursive redaction & allow-listed install helpers, and Ed25519 signed self-update verification — **765/765 tests passing, 0 warnings**)  
 **Product type:** Open-source Linux CLI utility, Native GTK4 + Libadwaita Desktop GUI, and `StatusNotifierItem` Tray Indicator  
 **Target platforms:** Tier 1: Linux Mint `22*` and Ubuntu `24.04*` LTS; Tier 2: Fedora `41*`/`42*`, Arch Linux, EndeavourOS, Manjaro, CachyOS  
 **Primary implementation language:** Python 3.12+  
