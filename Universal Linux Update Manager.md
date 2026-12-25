@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD)
 # Universal Linux Update Manager (ULUM)
 
-**Document version:** 0.8.1  
-**Status:** Release v0.8.1 (Security, data-safety, reliability, packaging/CI hardening & GTK4 + Libadwaita UI/UX overhaul — **252/252 tests passing**)  
+**Document version:** 0.9.0  
+**Status:** Release v0.9.0 (Trust, visibility & safety: APT phased/kept-back transparency, real pre-flight guards, post-update systemd health diffing, Snap/Flatpak revert recovery & Schema v5 — **348/348 tests passing, 4 warnings**)  
 **Product type:** Open-source Linux CLI utility and Modern Native GTK4 + Libadwaita Desktop GUI  
 **Initial target platforms:** Linux Mint 22–22.3 and Ubuntu 24.04–24.04.3 LTS  
 **Primary implementation language:** Python 3.12+  
@@ -488,27 +488,48 @@ Notifications must be opt-in or configurable and must not execute updates or rem
   - Switched `SUPPORTED_DISTROS` to family matching (`"22*"`, `"24.04*"`), invalidated update caches when `/var/lib/dpkg/status` `mtime` is newer than `last_check_at`, preserved existing inventory rows on unexpected empty adapter scans, and surfaced non-zero bulk `apt-get update` refresh errors as failed `ExecutionResult`s.
 - **Packaging & CI Verification (`scripts/build_deb.sh`, `assets/ulum.desktop`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `src/ulum/gui/views/home.py`)**: Added `pkexec` and `psmisc` (provides `fuser` for `rm-stale-lock`) dependencies, executable `postinst`/`prerm` maintainer scripts, generated Debian changelog + copyright docs, normalized file permissions, fixed `assets/ulum.desktop` to `Categories=System;PackageManager;`, pinned GitHub Actions to commit SHAs, added PR CI (`.github/workflows/ci.yml`), gated both CI and release workflows on `pytest`, `desktop-file-validate`, `lintian --fail-on error`, and a real `dpkg`/APT install + `/usr/bin/ulum-helper` rejection smoke test, and enabled wrapping on Home bento card headings so Ubuntu runner fonts stay within the `560px` minimum-width budget.
 
+### 7.26 Trust, visibility & safety enhancements (v0.9.0)
+
+- **Foundations, `apt-mark` Preservation & Audit Wiring (`utils/logging.py`, `doctor/health.py`, `adapters/apt.py`, `utils/helper.py`, `core/orchestrator.py`, `cli/app.py`, `gui/window.py`)**:
+  - Honored `config.log_level` safely in `setup_logger()` (with `ULUM_DEBUG=1` taking precedence).
+  - Passed `load_config().update_channel` to System Doctor check 8 and accepted `pkexec` in Doctor check 3; kept `Recommends: dpkg-repack` in `scripts/build_deb.sh`.
+  - Snapshotted `apt-mark showauto` before targeted APT updates and restored auto status only for previously auto-installed packages (native architecture aliasing only) via allow-listed `apt-mark-auto` without masking `apt-get` failure exit codes.
+  - Enforced `config.require_confirmation` via `should_prompt_update_confirmation()` while still prompting on critical safety warnings (battery `< 15%`, battery `< 30%` on kernel updates, kernel/reboot updates, running Snap target, metered large/unknown download) unless `--yes` is explicitly passed in CLI.
+  - Populated `previous_version`/`new_version` history records and wired `record_self_update()`, `record_repo_fix()`, `record_kernel_clean()`, and `record_appimage_integration()` into CLI workflows; required successful self-updates before setting `verified=1`; isolated live bulk update snapshots with `<bulk>` fallback when unfiltered cache is stale.
+- **APT Phased & Kept-Back Update Transparency (`adapters/apt.py`, `core/orchestrator.py`, `db/repository.py`, `cli/app.py`, `cli/display.py`, `gui/models.py`, `gui/views/updates.py`, `gui/window.py`)**:
+  - Parsed multi-line `"deferred due to phasing"` and `"kept back"` blocks from `apt-get -s dist-upgrade` via `parse_apt_deferred_updates()`, with optional `apt-cache policy` phasing percentage lookup (`AptAdapter.lookup_phasing_note()`).
+  - Persisted `update_status` and `deferral_note` in Schema v5, keeping deferred packages excluded from default `Update All` / CLI upgrades while surfacing them via `print_deferred_updates_table()`, additive `deferred_updates` in `ulum check --json`, and the GUI Updates **Show deferred** toggle, hidden-count banner, and hover tooltips.
+- **Unprivileged Pre-Flight Safety Guards (`src/ulum/core/preflight.py`, `cli/app.py`, `gui/dialogs.py`, `gui/views/home.py`, `gui/window.py`)**:
+  - Added graceful, locale-pinned (`LC_ALL=C`) probes handling missing binaries or unreadable `/sys`/`/proc` entries: `check_metered_connection()` (`nmcli` / `gdbus`), `check_power_state()` (sysfs ignoring peripheral device batteries, with `upower` fallback), and `find_running_apps()` (`/proc/<pid>/comm` and `cmdline`).
+  - Integrated `evaluate_preflight()` into `ulum check` (human warnings + additive `preflight` JSON key), `ulum update` (including `--skip-running` with token-boundary filtering, honoring `excluded_packages`, and deduplicating large-download warnings), `ulum remove`, async Home dashboard pre-flight chips, and `show_update_confirm_dialog()`.
+- **Post-Update Systemd Health Diffing (`src/ulum/core/health_diff.py`, `core/orchestrator.py`, `cli/app.py`, `gui/window.py`)**:
+  - Captured `systemctl --failed` units and running kernel version before and after updates via `capture_system_baseline()` / `compute_health_diff()`, alerting on newly failed units in CLI summaries (Rich-markup-escaped) and aggregated GUI post-update dialogs while clearing stale diff state on cancel/re-runs.
+- **Snap & Flatpak Revert Recovery (`adapters/snap.py`, `adapters/flatpak.py`, `utils/helper.py`, `core/orchestrator.py`, `cli/app.py`, `cli/display.py`, `gui/models.py`, `gui/views/history.py`, `gui/window.py`)**:
+  - Added allow-listed `ulum-helper` actions `snap-revert` and `flatpak-system-update-commit` with strict commit SHA (`\A[0-9a-f]{40,64}\Z`) and package/ref validation.
+  - Captured active commits/revisions for rollback, implemented `SnapAdapter.revert_package()`, `FlatpakAdapter.revert_to_commit()`, and `Orchestrator.revert_update()`, added `ulum revert <history_id> [--dry-run] [--yes]`, added monospace **Versions** columns (`format_version_transition()`) in CLI/GUI History, and added the **Revert Selected** button in GUI History.
+
 ## 8. CLI command specification
 
-Executable: `ulum` (**20** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
+Executable: `ulum` (**21** implemented commands in `src/ulum/cli/app.py`, plus `ulum-gui` launcher):
 
 | Command | Purpose |
 |---|---|
 | `ulum gui` | Launch the native GTK4 + Libadwaita desktop GUI |
-| `ulum version` | Show ULUM version (`0.8.1`) |
+| `ulum version` | Show ULUM version (`0.9.0`) |
 | `ulum sources` | Show detected package managers and availability |
 | `ulum scan` | Scan installed software and detected sources concurrently |
-| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with per-source timings, download estimates, reboot status, and JSON output |
+| `ulum check [--refresh] [--source <src>] [--security-only] [--json]` | Check for available updates concurrently with deferred/phased visibility, per-source timings, download estimates, pre-flight warnings, reboot status, and JSON output |
 | `ulum list [--updates] [--source <src>] [--security-only] [--json]` | List installed application records or pending updates (table or JSON) |
 | `ulum info <identifier>` | Show details for a source-qualified application |
-| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with reboot reminders |
+| `ulum update [<identifier>] [--all] [--source <src>] [--security-only] [--dry-run] [--yes] [--skip-running]` | Preview or execute updates for a target, source, security-only set (APT-only), or all eligible packages with pre-flight safety guards, post-update health diffing, and reboot reminders |
 | `ulum hold [--add <id>] [--remove <id>] [--list] [--json]` | Manage ULUM package exclusions (`config.toml`) and display read-only native APT holds |
-| `ulum remove <identifier> [--scope <system\|user>] [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with scope targeting and preview support |
+| `ulum remove <identifier> [--scope <system\|user>] [--complete] [--dry-run] [--yes]` | Standard or complete uninstallation with running-app warnings, scope targeting, and preview support |
 | `ulum leftovers [--json] [--ignore <path>] [--unignore <path>]` | Find and classify possible residual leftovers or manage the persistent ignore list |
 | `ulum cleanup [--kernels] [--orphans] [--cache] [--dry-run] [--yes] [--json]` | Review and remove verified leftovers, obsolete kernels, orphaned APT/Flatpak/Snap packages, or obsolete APT caches |
 | `ulum dependencies <identifier>` | Show native dependency and reverse-dependency information |
 | `ulum changelog <identifier> [--scope <system\|user>]` | Display package changelog or release notes |
-| `ulum history [--limit <n>]` | Show update history |
+| `ulum history [--limit <n>]` | Show update history including version transitions (`prev → new`) |
+| `ulum revert <history_id> [--dry-run] [--yes]` | Revert a previous Snap or Flatpak update by history ID via allow-listed `ulum-helper` actions |
 | `ulum removal-history [--limit <n>]` | Show removal history |
 | `ulum doctor [--fix] [--fix-repos] [--restore-repos] [--json]` | Diagnose health, repair stale locks, disable 404 PPAs, restore repo backups, and emit structured JSON |
 | `ulum schedule [--install] [--uninstall] [--status]` | Manage systemd user timer for scheduled background update notifications (JSON-backed) |
@@ -728,11 +749,11 @@ An adapter must declare unsupported operations rather than pretending to support
 | CLI framework | Typer (`>=0.12.0`) |
 | Terminal rendering | Rich (`>=13.0.0`) |
 | Desktop GUI | Native GTK 4.14 + Libadwaita 1.5 (`gir1.2-gtk-4.0`, `gir1.2-adw-1`, PyGObject) |
-| Database | SQLite (WAL mode, foreign keys enabled, Schema v4, 12 tables) |
+| Database | SQLite (WAL mode, foreign keys enabled, Schema v5, 12 tables) |
 | Configuration | TOML (`~/.config/ulum/config.toml`) |
 | Privilege elevation | PolicyKit (`pkexec /usr/bin/ulum-helper`) |
 | Logging | Python standard logging with `RotatingFileHandler` (`~/.local/state/ulum/ulum.log`, 1 MB × 3) |
-| Testing | Pytest (252 tests across 22 modules) |
+| Testing | Pytest (348 tests across 26 modules) |
 | Build & packaging | `flit_core` + Debian `.deb` (`scripts/build_deb.sh`) |
 | Distribution / CI | GitHub Releases + GitHub Actions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) |
 
@@ -758,7 +779,7 @@ Use SQLite for inventory, settings, and operation history. Store only informatio
 
 Use a uniqueness constraint appropriate to source, scope, and package ID.
 
-### 13.2 `updates` (Schema v4 — scope-aware + download sizes)
+### 13.2 `updates` (Schema v5 — scope-aware, download sizes & deferral state)
 
 - `id`
 - `source`
@@ -770,6 +791,8 @@ Use a uniqueness constraint appropriate to source, scope, and package ID.
 - `details`
 - `urgency` (`Security`, `Critical`, `Feature`, `Optional`, `Unknown`)
 - `download_size_bytes` (`INTEGER DEFAULT NULL`, added in v4)
+- `update_status` (`TEXT NOT NULL DEFAULT 'available'`, added in v5; e.g. `available`, `phased`, `kept_back`)
+- `deferral_note` (`TEXT DEFAULT NULL`, added in v5)
 - Constraint: `UNIQUE(source, source_scope, package_id)` with indexes `idx_updates_urgency` and `idx_updates_source_scope`.
 
 ### 13.3 `update_history`
@@ -784,6 +807,7 @@ Use a uniqueness constraint appropriate to source, scope, and package ID.
 - `started_at`
 - `finished_at`
 - `error_summary`
+- `metadata_json` (`TEXT DEFAULT NULL`, added in v5 — stores rollback metadata such as previous Snap revision or Flatpak commit SHA)
 
 ### 13.4 `removal_history`
 
@@ -903,9 +927,9 @@ Unified history table extending individual history tables:
 - `finished_at`
 - `error_summary`
 
-### 13.13 Database Migrations (Schema v3)
+### 13.13 Database Migrations (Schema v5)
 
-Versioned migrations executed sequentially in `src/ulum/db/migrations.py` using `PRAGMA user_version` (currently `CURRENT_SCHEMA_VERSION = 3`, 12 tables total, WAL mode with `PRAGMA foreign_keys=ON`).
+Versioned migrations executed sequentially in `src/ulum/db/migrations.py` using `PRAGMA user_version` (currently `CURRENT_SCHEMA_VERSION = 5`, 12 tables total, WAL mode with `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout = 5000`, and atomic pre-migration `<db>.bak-v<old>` backups). Schema v5 adds `update_history.metadata_json`, `updates.update_status`, and `updates.deferral_note`.
 
 Avoid storing full file contents, secrets, or unnecessary personal data in the database.
 
