@@ -54,12 +54,34 @@ def test_extract_security_refs_empty_and_no_matches():
             ["Kernel", "Mesa/GPU", "Browser", "ABI/Runtime"],
         ),
         ("nano", "Minor translation updates", []),
+        ("libva2", "", ["Mesa/GPU"]),
+        ("microsoft-edge-stable", "", ["Browser"]),
+        ("com.microsoft.Edge", "", ["Browser"]),
+        ("libglib2.0-0", "Minor memory leak fix", ["ABI/Runtime"]),
+        ("libglade2-0", "", []),
+        ("bridge-utils", "", []),
+        ("qemu-bridge-helper", "", []),
+        ("ledger", "", []),
+        ("libvala-0.56-0", "", []),
     ],
 )
 def test_classify_change_badges(pkg_id, changelog, expected):
     from ulum.gui.dialogs import classify_change_badges
 
     assert classify_change_badges(pkg_id, changelog) == expected
+
+
+def test_classify_change_badges_avoids_substring_false_positives():
+    from ulum.gui.dialogs import classify_change_badges
+
+    assert "Mesa/GPU" not in classify_change_badges("libglib2.0-0", "")
+    assert "Mesa/GPU" not in classify_change_badges("libvala-0.56-0", "")
+    assert "Browser" not in classify_change_badges("bridge-utils", "")
+    assert "Browser" not in classify_change_badges("ledger", "")
+    assert classify_change_badges("mesa-vulkan-drivers", "") == ["Mesa/GPU"]
+    assert classify_change_badges("libgl1-mesa-dri", "") == ["Mesa/GPU"]
+    assert classify_change_badges("libva2", "") == ["Mesa/GPU"]
+    assert classify_change_badges("microsoft-edge-stable", "") == ["Browser"]
 
 
 # ---------------------------------------------------------------------------

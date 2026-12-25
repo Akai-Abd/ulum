@@ -14,79 +14,52 @@ from ulum.core.models import RemovalPlan
 
 _SECURITY_REF_RE = re.compile(r"\b(CVE-\d{4}-\d+|USN-\d+-\d+)\b", re.IGNORECASE)
 
-_BADGE_ORDER: List[tuple[str, tuple[str, ...], re.Pattern[str]]] = [
+_BADGE_ORDER: List[tuple[str, re.Pattern[str], re.Pattern[str]]] = [
     (
         "Kernel",
-        (
-            "linux-image",
-            "linux-headers",
-            "linux-modules",
-            "linux-generic",
-            "linux-firmware",
-            "linux-base",
-            "initramfs-tools",
-            "dkms",
+        re.compile(
+            r"(?:^|[._-])(?:"
+            r"linux-(?:image|headers|modules|generic|firmware|base|[0-9])"
+            r"|initramfs-tools|dkms"
+            r")(?:$|[._-])",
+            re.IGNORECASE,
         ),
         re.compile(r"\b(?:kernel|vmlinuz|initramfs|drm/(?:i915|amdgpu)|syscall)\b", re.IGNORECASE),
     ),
     (
         "Mesa/GPU",
-        (
-            "mesa",
-            "libgl",
-            "libegl",
-            "libgbm",
-            "libvulkan",
-            "vulkan-",
-            "nvidia-",
-            "libdrm",
-            "xserver-xorg-video",
-            "intel-media",
-            "va-driver",
-            "libva",
-            "org.freedesktop.platform.gl",
-            "org.freedesktop.platform.vaapi",
+        re.compile(
+            r"(?:^|[._-])(?:"
+            r"(?:mesa|libegl|libgbm|libvulkan|libdrm|intel-media|va-driver)(?:$|[._0-9-])"
+            r"|(?:libgl1|libglx|libgles|libglvnd|libva2)(?:$|[._-])"
+            r"|(?:vulkan-|nvidia-|libva-|xserver-xorg-video-)"
+            r"|org\.freedesktop\.platform\.(?:gl|vaapi)(?:$|[._-])"
+            r")",
+            re.IGNORECASE,
         ),
         re.compile(r"\b(?:mesa|vulkan|opengl|amdgpu|nvidia|gpu|graphics driver|shader)\b", re.IGNORECASE),
     ),
     (
         "Browser",
-        (
-            "firefox",
-            "chromium",
-            "google-chrome",
-            "brave",
-            "vivaldi",
-            "edge",
-            "epiphany",
-            "libwebkit",
-            "webkit2gtk",
-            "org.mozilla.firefox",
-            "org.chromium.chromium",
-            "com.brave.browser",
-            "com.google.chrome",
+        re.compile(
+            r"(?:^|[._-])(?:"
+            r"(?:firefox|chromium|google-chrome|brave|vivaldi|microsoft-edge|epiphany)(?:$|[._-])"
+            r"|(?:libwebkit|webkit2gtk)(?:$|[._0-9-])"
+            r"|(?:org\.mozilla\.firefox|org\.chromium\.chromium|com\.brave\.browser|com\.google\.chrome|com\.microsoft\.edge)(?:$|[._-])"
+            r")",
+            re.IGNORECASE,
         ),
         re.compile(r"\b(?:firefox|chromium|browser|webkit|gecko)\b", re.IGNORECASE),
     ),
     (
         "ABI/Runtime",
-        (
-            "libc6",
-            "glibc",
-            "libstdc++",
-            "libgcc",
-            "libssl",
-            "openssl",
-            "libglib",
-            "libgtk",
-            "python3",
-            "systemd",
-            "zlib",
-            "org.freedesktop.platform",
-            "org.gnome.platform",
-            "org.kde.platform",
-            "core22",
-            "core24",
+        re.compile(
+            r"(?:^|[._-])(?:"
+            r"(?:libc6|glibc|libstdc\+\+|libgcc|libssl|openssl|systemd|zlib|core22|core24)(?:$|[._0-9-])"
+            r"|(?:libglib|libgtk|python3)(?:$|[._0-9-])"
+            r"|(?:org\.freedesktop\.platform|org\.gnome\.platform|org\.kde\.platform)(?:$|[._-])"
+            r")",
+            re.IGNORECASE,
         ),
         re.compile(r"\b(?:abi|soname|shared library|runtime|glibc|libc6)\b", re.IGNORECASE),
     ),
@@ -118,8 +91,8 @@ def classify_change_badges(package_id: str, changelog_text: str = "") -> List[st
     bare_pkg = raw_pkg.split(":", 1)[-1].split("//", 1)[0]
     text = changelog_text or ""
     badges: List[str] = []
-    for label, pkg_tokens, text_re in _BADGE_ORDER:
-        pkg_match = any(tok in raw_pkg or tok in bare_pkg for tok in pkg_tokens)
+    for label, pkg_re, text_re in _BADGE_ORDER:
+        pkg_match = bool(bare_pkg and pkg_re.search(bare_pkg))
         if label == "Kernel" and bare_pkg.startswith("linux-"):
             pkg_match = True
         if label == "ABI/Runtime" and (".platform" in bare_pkg or bare_pkg.endswith(".platform")):
