@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger("ulum.tray")
@@ -36,7 +37,7 @@ MENU_ID_QUIT = 7
 # Fixed argv lists; never invoked with shell=True.
 MENU_COMMANDS: dict[int, tuple[str, ...]] = {
     MENU_ID_CHECK_NOW: ("ulum", "check", "--refresh"),
-    MENU_ID_INSTALL_SECURITY: ("ulum", "update", "--security-only", "--yes"),
+    MENU_ID_INSTALL_SECURITY: ("ulum-gui",),
     MENU_ID_OPEN_ULUM: ("ulum-gui",),
     MENU_ID_REBOOT_REQUIRED: ("ulum-gui",),
 }
@@ -264,6 +265,7 @@ def dispatch_menu_action(
     popen: Callable[..., Any] = subprocess.Popen,
     on_quit: Optional[Callable[[], None]] = None,
     on_check: Optional[Callable[[], None]] = None,
+    on_process: Optional[Callable[[Any, int], None]] = None,
 ) -> bool:
     """Execute a tray menu action using fixed argv lists (never shell=True)."""
     if menu_id == MENU_ID_QUIT:
@@ -280,10 +282,19 @@ def dispatch_menu_action(
         return False
 
     try:
-        popen(list(argv), shell=False, start_new_session=True)
+        proc = popen(
+            list(argv),
+            shell=False,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except OSError as exc:
         logger.warning("Failed to launch tray action %s: %s", argv[0], exc)
         return False
+    if on_process is not None and proc is not None:
+        on_process(proc, menu_id)
     return True
 
 
@@ -378,36 +389,100 @@ def _load_tray_counts() -> tuple[int, int, bool]:
 class _StatusNotifierTray:
     """Minimal pure-Gio.DBus StatusNotifierItem + DBusMenu host."""
 
-    def __init__(self, gio: Any, glib: Any, connection: Any, loop: Any) -> None:
+    def __init__(
+        self,
+        gio: Any,
+        glib: Any,
+        connection: Any,
+        loop: Any,
+        *,
+        on_quit: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._gio = gio
         self._glib = glib
         self._conn = connection
         self._loop = loop
+        self._on_quit = on_quit or loop.quit
         self._revision = 1
-        self._update_count, self._security_count, self._reboot_required = _load_tray_counts()
-        self._state = compute_tray_state(
-            self._update_count, self._security_count, self._reboot_required
-        )
+        self._refresh_lock = threading.Lock()
+        self._refresh_in_flight = False
+        self._closing = False
+        self._children: dict[int, Any] = {}
+        self._child_watches: dict[int, int] = {}
+        self._update_count = 0
+        self._security_count = 0
+        self._reboot_required = False
+        self._state = compute_tray_state(0, 0, False)
         self._menu_items = build_tray_menu(
             self._state,
-            update_count=self._update_count,
-            security_count=self._security_count,
-            reboot_required=self._reboot_required,
+            update_count=0,
+            security_count=0,
+            reboot_required=False,
         )
 
-    def refresh(self) -> bool:
-        """Reload counts and emit SNI/DBusMenu signals if state changed."""
-        new_counts = _load_tray_counts()
+    @staticmethod
+    def _attention_icon_for(state: dict[str, str]) -> str:
+        if state.get("status") == "NeedsAttention":
+            return state.get("icon_name", "")
+        return ""
+
+    def close(self) -> None:
+        """Stop accepting refresh results and detach active GLib child watches."""
+        self._closing = True
+        for source_id in list(self._child_watches.values()):
+            try:
+                self._glib.source_remove(source_id)
+            except Exception as exc:
+                logger.debug("Failed to remove child watch %s: %s", source_id, exc)
+        self._child_watches.clear()
+        self._children.clear()
+
+    def refresh_async(self) -> bool:
+        """Load counts on a worker thread and marshal state updates to GLib."""
+        if self._closing:
+            return False
+        with self._refresh_lock:
+            if self._refresh_in_flight:
+                return True
+            self._refresh_in_flight = True
+
+        worker = threading.Thread(
+            target=self._refresh_worker,
+            name="ulum-tray-refresh",
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    def _refresh_worker(self) -> None:
+        try:
+            new_counts = _load_tray_counts()
+        except Exception:
+            logger.exception("Background tray refresh failed.")
+            with self._refresh_lock:
+                self._refresh_in_flight = False
+            return
+
+        with self._refresh_lock:
+            self._refresh_in_flight = False
+        if not self._closing:
+            self._glib.idle_add(self._apply_counts, new_counts)
+
+    def _apply_counts(self, new_counts: tuple[int, int, bool]) -> bool:
+        """Apply refreshed counts on the GLib main loop and emit changed signals."""
+        if self._closing:
+            return False
         new_state = compute_tray_state(*new_counts)
         if new_state == self._state and new_counts == (
             self._update_count,
             self._security_count,
             self._reboot_required,
         ):
-            return True
+            return False
 
         old_status = self._state["status"]
         old_icon = self._state["icon_name"]
+        old_attention_icon = self._attention_icon_for(self._state)
         old_tooltip = self._state["tooltip"]
 
         self._update_count, self._security_count, self._reboot_required = new_counts
@@ -422,6 +497,8 @@ class _StatusNotifierTray:
 
         if self._state["icon_name"] != old_icon:
             self._emit(SNI_OBJECT_PATH, SNI_IFACE, "NewIcon", None)
+        if self._attention_icon_for(self._state) != old_attention_icon:
+            self._emit(SNI_OBJECT_PATH, SNI_IFACE, "NewAttentionIcon", None)
         if self._state["tooltip"] != old_tooltip:
             self._emit(SNI_OBJECT_PATH, SNI_IFACE, "NewToolTip", None)
         if self._state["status"] != old_status:
@@ -437,7 +514,7 @@ class _StatusNotifierTray:
             "LayoutUpdated",
             self._glib.Variant("(ui)", (self._revision, MENU_ID_ROOT)),
         )
-        return True
+        return False
 
     def _emit(self, path: str, iface: str, signal_name: str, params: Any) -> None:
         try:
@@ -445,17 +522,50 @@ class _StatusNotifierTray:
         except Exception as exc:
             logger.debug("Failed to emit %s.%s: %s", iface, signal_name, exc)
 
+    def _on_process(self, proc: Any, menu_id: int) -> None:
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return
+        self._children[pid] = proc
+        try:
+            watch_id = self._glib.child_watch_add(
+                self._glib.PRIORITY_DEFAULT,
+                pid,
+                self._on_child_exit,
+                menu_id,
+            )
+            self._child_watches[pid] = watch_id
+        except Exception as exc:
+            logger.debug("Failed to register child watch for pid %s: %s", pid, exc)
+            self._children.pop(pid, None)
+
+    def _on_child_exit(self, pid: int, wait_status: int, menu_id: int) -> None:
+        self._child_watches.pop(pid, None)
+        proc = self._children.pop(pid, None)
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            try:
+                proc.returncode = os.waitstatus_to_exitcode(wait_status)
+            except ValueError:
+                proc.returncode = wait_status
+        if menu_id in (MENU_ID_CHECK_NOW, MENU_ID_INSTALL_SECURITY) and not self._closing:
+            self.refresh_async()
+
     def _dispatch(self, menu_id: int) -> None:
         item = next((entry for entry in self._menu_items if entry["id"] == menu_id), None)
         if item is None or not item.get("enabled", False):
             return
-        dispatch_menu_action(menu_id, on_quit=self._loop.quit)
-        if menu_id == MENU_ID_CHECK_NOW:
-            self._glib.timeout_add_seconds(5, self._one_shot_refresh)
+        dispatch_menu_action(
+            menu_id,
+            on_quit=self._on_quit,
+            on_process=self._on_process,
+        )
 
-    def _one_shot_refresh(self) -> bool:
-        self.refresh()
-        return False
+    def _unknown_property_error(self, iface: str, prop_name: str) -> Exception:
+        return self._glib.Error.new_literal(
+            self._gio.DBusError.quark(),
+            f"Unknown property {prop_name!r} on interface {iface}",
+            int(self._gio.DBusError.UNKNOWN_PROPERTY),
+        )
 
     def handle_sni_method(
         self,
@@ -467,9 +577,21 @@ class _StatusNotifierTray:
         _params: Any,
         invocation: Any,
     ) -> None:
-        if method_name == "Activate":
-            dispatch_menu_action(MENU_ID_OPEN_ULUM)
-        invocation.return_value(None)
+        try:
+            if method_name == "Activate":
+                dispatch_menu_action(MENU_ID_OPEN_ULUM, on_process=self._on_process)
+                invocation.return_value(None)
+                return
+            if method_name in ("SecondaryActivate", "ContextMenu", "Scroll"):
+                invocation.return_value(None)
+                return
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown StatusNotifierItem method: {method_name}",
+            )
+        except Exception as exc:
+            logger.exception("Unhandled error in SNI method %s", method_name)
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
 
     def get_sni_property(
         self,
@@ -485,7 +607,9 @@ class _StatusNotifierTray:
             "Title": self._glib.Variant("s", "ULUM"),
             "Status": self._glib.Variant("s", self._state["status"]),
             "IconName": self._glib.Variant("s", self._state["icon_name"]),
-            "AttentionIconName": self._glib.Variant("s", "software-update-urgent"),
+            "AttentionIconName": self._glib.Variant(
+                "s", self._attention_icon_for(self._state)
+            ),
             "ToolTip": self._glib.Variant(
                 "(sa(iiay)ss)",
                 (self._state["icon_name"], [], "ULUM", self._state["tooltip"]),
@@ -493,7 +617,9 @@ class _StatusNotifierTray:
             "ItemIsMenu": self._glib.Variant("b", False),
             "Menu": self._glib.Variant("o", DBUSMENU_OBJECT_PATH),
         }
-        return props.get(prop_name)
+        if prop_name not in props:
+            raise self._unknown_property_error(SNI_IFACE, prop_name)
+        return props[prop_name]
 
     def handle_menu_method(
         self,
@@ -505,71 +631,75 @@ class _StatusNotifierTray:
         params: Any,
         invocation: Any,
     ) -> None:
-        if method_name == "GetLayout":
-            parent_id, depth, _prop_names = params.unpack()
-            variant = build_dbusmenu_layout_variant(
-                self._glib,
-                self._revision,
-                self._menu_items,
-                parent_id=parent_id,
-                recursion_depth=depth,
-            )
-            invocation.return_value(variant)
-            return
-
-        if method_name == "GetGroupProperties":
-            ids, _prop_names = params.unpack()
-            wanted = set(ids) if ids else None
-            entries = [
-                (item["id"], _item_to_dbus_props(self._glib, item))
-                for item in self._menu_items
-                if wanted is None or item["id"] in wanted
-            ]
-            invocation.return_value(self._glib.Variant("(a(ia{sv}))", (entries,)))
-            return
-
-        if method_name == "GetProperty":
-            item_id, prop_name = params.unpack()
-            match = next((item for item in self._menu_items if item["id"] == item_id), None)
-            props = _item_to_dbus_props(self._glib, match) if match is not None else {}
-            if prop_name not in props:
-                invocation.return_dbus_error(
-                    "org.freedesktop.DBus.Error.InvalidArgs",
-                    f"Property {prop_name!r} not found on menu item {item_id}",
+        try:
+            if method_name == "GetLayout":
+                parent_id, depth, _prop_names = params.unpack()
+                variant = build_dbusmenu_layout_variant(
+                    self._glib,
+                    self._revision,
+                    self._menu_items,
+                    parent_id=parent_id,
+                    recursion_depth=depth,
                 )
+                invocation.return_value(variant)
                 return
-            invocation.return_value(self._glib.Variant("(v)", (props[prop_name],)))
-            return
 
-        if method_name == "Event":
-            item_id, event_id, _data, _ts = params.unpack()
-            if event_id == "clicked":
-                self._dispatch(int(item_id))
-            invocation.return_value(None)
-            return
+            if method_name == "GetGroupProperties":
+                ids, _prop_names = params.unpack()
+                wanted = set(ids) if ids else None
+                entries = [
+                    (item["id"], _item_to_dbus_props(self._glib, item))
+                    for item in self._menu_items
+                    if wanted is None or item["id"] in wanted
+                ]
+                invocation.return_value(self._glib.Variant("(a(ia{sv}))", (entries,)))
+                return
 
-        if method_name == "EventGroup":
-            events = params.unpack()[0]
-            for item_id, event_id, _data, _ts in events:
+            if method_name == "GetProperty":
+                item_id, prop_name = params.unpack()
+                match = next((item for item in self._menu_items if item["id"] == item_id), None)
+                props = _item_to_dbus_props(self._glib, match) if match is not None else {}
+                if prop_name not in props:
+                    invocation.return_dbus_error(
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        f"Property {prop_name!r} not found on menu item {item_id}",
+                    )
+                    return
+                invocation.return_value(self._glib.Variant("(v)", (props[prop_name],)))
+                return
+
+            if method_name == "Event":
+                item_id, event_id, _data, _ts = params.unpack()
                 if event_id == "clicked":
                     self._dispatch(int(item_id))
-            invocation.return_value(self._glib.Variant("(ai)", ([],)))
-            return
+                invocation.return_value(None)
+                return
 
-        if method_name == "AboutToShow":
-            self.refresh()
-            invocation.return_value(self._glib.Variant("(b)", (True,)))
-            return
+            if method_name == "EventGroup":
+                events = params.unpack()[0]
+                for item_id, event_id, _data, _ts in events:
+                    if event_id == "clicked":
+                        self._dispatch(int(item_id))
+                invocation.return_value(self._glib.Variant("(ai)", ([],)))
+                return
 
-        if method_name == "AboutToShowGroup":
-            self.refresh()
-            invocation.return_value(self._glib.Variant("(aiai)", ([], [])))
-            return
+            if method_name == "AboutToShow":
+                self.refresh_async()
+                invocation.return_value(self._glib.Variant("(b)", (True,)))
+                return
 
-        invocation.return_dbus_error(
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            f"Unknown DBusMenu method: {method_name}",
-        )
+            if method_name == "AboutToShowGroup":
+                self.refresh_async()
+                invocation.return_value(self._glib.Variant("(aiai)", ([], [])))
+                return
+
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown DBusMenu method: {method_name}",
+            )
+        except Exception as exc:
+            logger.exception("Unhandled error in DBusMenu method %s", method_name)
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
 
     def get_menu_property(
         self,
@@ -585,7 +715,9 @@ class _StatusNotifierTray:
             "Status": self._glib.Variant("s", "normal"),
             "IconThemePath": self._glib.Variant("as", []),
         }
-        return props.get(prop_name)
+        if prop_name not in props:
+            raise self._unknown_property_error(DBUSMENU_IFACE, prop_name)
+        return props[prop_name]
 
 
 def run_tray() -> int:
@@ -632,13 +764,56 @@ def run_tray() -> int:
         return 0
 
     loop = glib.MainLoop()
-    tray = _StatusNotifierTray(gio, glib, connection, loop)
     bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
 
     owner_id = 0
     sni_reg_id = 0
     menu_reg_id = 0
     timer_id = 0
+    should_exit = False
+
+    def _request_exit() -> None:
+        nonlocal should_exit
+        should_exit = True
+        tray.close()
+        if loop.is_running():
+            loop.quit()
+
+    tray = _StatusNotifierTray(gio, glib, connection, loop, on_quit=_request_exit)
+
+    def _on_name_acquired(_conn: Any, acquired_name: str) -> None:
+        nonlocal timer_id
+        if should_exit:
+            return
+        try:
+            connection.call_sync(
+                SNI_WATCHER_BUS,
+                SNI_WATCHER_PATH,
+                SNI_WATCHER_IFACE,
+                "RegisterStatusNotifierItem",
+                glib.Variant("(s)", (acquired_name,)),
+                None,
+                gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+        except (glib.Error, OSError) as exc:
+            logger.info(
+                "Could not register with %s; exiting ulum-tray gracefully (%s).",
+                SNI_WATCHER_BUS,
+                exc,
+            )
+            _request_exit()
+            return
+        tray.refresh_async()
+        timer_id = glib.timeout_add_seconds(REFRESH_INTERVAL_SECONDS, tray.refresh_async)
+
+    def _on_name_lost(_conn: Any, lost_name: str) -> None:
+        logger.info(
+            "Lost D-Bus name %s; exiting ulum-tray gracefully.",
+            lost_name or bus_name,
+        )
+        _request_exit()
 
     try:
         sni_node = gio.DBusNodeInfo.new_for_xml(_SNI_INTROSPECTION_XML)
@@ -662,22 +837,11 @@ def run_tray() -> int:
             connection,
             bus_name,
             gio.BusNameOwnerFlags.NONE,
-            None,
-            None,
+            _on_name_acquired,
+            _on_name_lost,
         )
-        connection.call_sync(
-            SNI_WATCHER_BUS,
-            SNI_WATCHER_PATH,
-            SNI_WATCHER_IFACE,
-            "RegisterStatusNotifierItem",
-            glib.Variant("(s)", (bus_name,)),
-            None,
-            gio.DBusCallFlags.NONE,
-            -1,
-            None,
-        )
-        timer_id = glib.timeout_add_seconds(REFRESH_INTERVAL_SECONDS, tray.refresh)
-        loop.run()
+        if not should_exit:
+            loop.run()
     except KeyboardInterrupt:
         logger.info("ulum-tray interrupted; exiting cleanly.")
     except (glib.Error, OSError) as exc:
@@ -687,6 +851,7 @@ def run_tray() -> int:
             exc,
         )
     finally:
+        tray.close()
         if timer_id:
             glib.source_remove(timer_id)
         if owner_id:
