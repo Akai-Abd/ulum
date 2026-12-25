@@ -2807,14 +2807,19 @@ class MainWindow(Adw.ApplicationWindow):
             }
 
         def done(data, error):
+            self._bg_jobs = max(0, self._bg_jobs - 1)
             self._set_fetch_busy("repos", False)
+            if self._is_destroyed:
+                return False
+            if self._bg_jobs == 0:
+                self.spinner.stop()
             if hasattr(self, "btn_refresh_repos"):
                 self.btn_refresh_repos.set_sensitive(True)
             if error:
                 if hasattr(self, "repos_expander_row"):
                     self.repos_expander_row.set_subtitle(f"Failed to load repositories: {error}")
                 show_error_dialog(self, "Repository Scan Failed", str(error))
-                return
+                return False
             payload = data or {}
             self._repos_loaded = True
             self._apply_repos_data(
@@ -2822,8 +2827,21 @@ class MainWindow(Adw.ApplicationWindow):
                 payload.get("keyrings") or {},
                 keyring_error=payload.get("keyring_error"),
             )
+            return False
 
-        self.run_in_background(task, done)
+        self._bg_jobs += 1
+        self.spinner.start()
+
+        def worker() -> None:
+            res = None
+            err = None
+            try:
+                res = task()
+            except Exception as e:
+                err = e
+            GLib.idle_add(done, res, err)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
     def _make_plain_row(row_cls: Any, title: str, subtitle: str = "") -> Any:

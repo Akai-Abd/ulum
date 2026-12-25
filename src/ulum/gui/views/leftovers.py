@@ -443,7 +443,7 @@ def build_leftovers_view(win: "MainWindow") -> None:
         Adw.ActionRow(
             use_markup=False,
             title="Safe direct-file cleanup",
-            subtitle="Only removes regular files inside /var/lib/snapd/cache via ulum-helper.",
+            subtitle="Only removes regular files directly inside /var/lib/snapd/cache.",
         )
     )
     win.extended_cleanup_group.add(win.row_clean_snap_cache)
@@ -461,7 +461,7 @@ def build_leftovers_view(win: "MainWindow") -> None:
     journal_size_row = Adw.ActionRow(
         use_markup=False,
         title="Maximum journal size",
-        subtitle="Allowed vacuum targets enforced by ulum-helper",
+        subtitle="Target maximum disk size to retain for archived journal logs",
     )
     win.journal_size_dropdown = Gtk.DropDown.new(Gtk.StringList.new(_JOURNAL_SIZE_CHOICES), None)
     win.journal_size_dropdown.set_selected(_JOURNAL_SIZE_CHOICES.index("500M"))
