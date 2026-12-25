@@ -109,9 +109,9 @@ def test_webhook_rejects_unsafe_urls(bad_url):
 
     assert is_valid_webhook_url(bad_url) is False
     if bad_url is not None:
-        with patch("ulum.core.automation.urllib.request.urlopen") as mock_open:
+        with patch("ulum.core.automation.urllib.request.build_opener") as mock_opener:
             assert send_webhook(bad_url, {"title": "Test", "message": "Body"}) is False
-            mock_open.assert_not_called()
+            mock_opener.assert_not_called()
 
 
 def test_webhook_allows_loopback_only_with_env_override(monkeypatch):
@@ -138,13 +138,14 @@ def test_webhook_payload_generic_ntfy_and_gotify():
         def __exit__(self, *args):
             return False
 
-    def _fake_urlopen(req, timeout=None):
-        captured["url"] = req.full_url
-        captured["timeout"] = timeout
-        captured["method"] = req.get_method()
-        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
-        captured["data"] = req.data
-        return _FakeResp()
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["method"] = req.get_method()
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["data"] = req.data
+            return _FakeResp()
 
     summary = {
         "title": "ULUM Updates",
@@ -155,7 +156,7 @@ def test_webhook_payload_generic_ntfy_and_gotify():
         "errors": [],
     }
 
-    with patch("ulum.core.automation.urllib.request.urlopen", side_effect=_fake_urlopen):
+    with patch("ulum.core.automation.urllib.request.build_opener", return_value=_FakeOpener()):
         # Generic JSON
         assert send_webhook("https://hooks.example.com/ulum", summary) is True
         assert captured["timeout"] == 10
@@ -184,10 +185,42 @@ def test_webhook_payload_generic_ntfy_and_gotify():
 def test_webhook_does_not_log_secret_token(caplog):
     from ulum.core.automation import send_webhook
 
-    with patch("ulum.core.automation.urllib.request.urlopen", side_effect=OSError("boom")):
+    fake_opener = MagicMock()
+    fake_opener.open.side_effect = OSError("boom")
+    with patch("ulum.core.automation.urllib.request.build_opener", return_value=fake_opener):
         with caplog.at_level("WARNING"):
             assert send_webhook("https://gotify.example.com/message?token=SUPERSECRET", {"title": "T", "message": "M"}) is False
     assert "SUPERSECRET" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://example.com/downgraded",
+        "https://127.0.0.1/internal",
+        "https://localhost/internal",
+    ],
+)
+def test_webhook_rejects_unsafe_redirects(redirect_target):
+    import urllib.error
+    import urllib.request
+    from ulum.core.automation import _SafeWebhookRedirectHandler
+
+    handler = _SafeWebhookRedirectHandler()
+    req = urllib.request.Request("https://hooks.example.com/start", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.URLError, match="unsafe webhook redirect"):
+        handler.redirect_request(req, None, 302, "Found", {}, redirect_target)
+
+
+def test_webhook_allows_safe_https_redirect():
+    import urllib.request
+    from ulum.core.automation import _SafeWebhookRedirectHandler
+
+    handler = _SafeWebhookRedirectHandler()
+    req = urllib.request.Request("https://hooks.example.com/start", data=b"{}", method="POST")
+    redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://hooks.example.org/final")
+    assert redirected is not None
+    assert redirected.full_url == "https://hooks.example.org/final"
 
 
 # --- Background cycle: pre-staging, quiet hours, notifications ---
@@ -235,6 +268,7 @@ def test_prestage_runs_apt_and_flatpak_when_unmetered():
 
     with patch("ulum.core.automation.check_metered_connection", return_value={"metered": False, "source": "nmcli", "detail": "no"}), \
          patch("ulum.core.automation.get_reboot_status", return_value={"required": False, "packages": []}), \
+         patch("ulum.core.automation._has_noninteractive_root", return_value=True), \
          patch("ulum.core.automation.run_cmd", side_effect=_fake_run) as mock_run_cmd, \
          patch("ulum.core.automation._send_desktop_notification", return_value=True):
         summary = run_background_cycle(orc, now_time=datetime.time(12, 0))
@@ -246,6 +280,49 @@ def test_prestage_runs_apt_and_flatpak_when_unmetered():
     assert all("fwupd" not in " ".join(c) for c in called_cmds)
     assert set(summary["prestaged"]) == {"apt", "flatpak"}
     assert summary["prestage_skipped_reason"] is None
+
+
+def test_prestage_skips_apt_without_noninteractive_root():
+    from ulum.core.automation import run_background_cycle
+
+    orc_apt_only = _make_orchestrator(
+        automation=AutomationConfig(prestage_downloads=True),
+        detailed_result={
+            "updates": [_make_update(SourceType.APT, "curl")],
+            "source_status": {"apt": {"status": "success", "count": 1, "error": None}},
+        },
+    )
+    with patch("ulum.core.automation.check_metered_connection", return_value={"metered": False, "source": "nmcli", "detail": "no"}), \
+         patch("ulum.core.automation.get_reboot_status", return_value={"required": False, "packages": []}), \
+         patch("ulum.core.automation._has_noninteractive_root", return_value=False), \
+         patch("ulum.core.automation.run_cmd") as mock_run_cmd, \
+         patch("ulum.core.automation._send_desktop_notification", return_value=True):
+        summary_apt = run_background_cycle(orc_apt_only, now_time=datetime.time(12, 0))
+
+    mock_run_cmd.assert_not_called()
+    assert summary_apt["prestaged"] == []
+    assert summary_apt["prestage_skipped_reason"] == "privilege_required"
+
+    # Mixed APT + Flatpak skips APT (no require_root call) but still pre-stages Flatpak
+    orc_mixed = _make_orchestrator(
+        automation=AutomationConfig(prestage_downloads=True),
+        detailed_result={
+            "updates": [_make_update(SourceType.APT, "curl"), _make_update(SourceType.FLATPAK, "org.test.App")],
+            "source_status": {"apt": {"status": "success", "count": 1, "error": None}},
+        },
+    )
+    with patch("ulum.core.automation.check_metered_connection", return_value={"metered": False, "source": "nmcli", "detail": "no"}), \
+         patch("ulum.core.automation.get_reboot_status", return_value={"required": False, "packages": []}), \
+         patch("ulum.core.automation._has_noninteractive_root", return_value=False), \
+         patch("ulum.core.automation.run_cmd", return_value=subprocess.CompletedProcess(["flatpak"], 0, "", "")) as mock_run_cmd, \
+         patch("ulum.core.automation._send_desktop_notification", return_value=True):
+        summary_mixed = run_background_cycle(orc_mixed, now_time=datetime.time(12, 0))
+
+    assert mock_run_cmd.call_count == 1
+    assert mock_run_cmd.call_args.args[0] == ["flatpak", "update", "--no-deploy", "-y"]
+    assert mock_run_cmd.call_args.kwargs.get("require_root") is False
+    assert summary_mixed["prestaged"] == ["flatpak"]
+    assert summary_mixed["prestage_skipped_reason"] is None
 
 
 def test_quiet_hours_suppresses_non_security_but_security_bypasses():

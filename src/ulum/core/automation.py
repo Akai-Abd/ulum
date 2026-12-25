@@ -19,7 +19,7 @@ from ulum.core.config import AutomationConfig, VALID_AUTOMATION_CADENCES
 from ulum.core.models import is_security_only
 from ulum.core.preflight import check_metered_connection
 from ulum.core.system import get_reboot_status
-from ulum.utils.process import run_cmd
+from ulum.utils.process import is_root, run_cmd
 
 if TYPE_CHECKING:
     from ulum.core.orchestrator import Orchestrator
@@ -153,6 +153,17 @@ def build_webhook_payload(url: str, payload: dict[str, Any]) -> tuple[bytes, dic
     return json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json"}
 
 
+class _SafeWebhookRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject webhook redirects that downgrade from HTTPS or target blocked hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_valid_webhook_url(newurl):
+            raise urllib.error.URLError(
+                f"Rejected unsafe webhook redirect target: {_redact_url_for_log(newurl)}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def send_webhook(url: str, payload: dict[str, Any]) -> bool:
     """POST a notification payload to an HTTPS webhook URL with a 10s timeout."""
     if not is_valid_webhook_url(url):
@@ -161,8 +172,9 @@ def send_webhook(url: str, payload: dict[str, Any]) -> bool:
 
     body, headers = build_webhook_payload(url, payload)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_SafeWebhookRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
+        with opener.open(req, timeout=WEBHOOK_TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", 200)
             return 200 <= int(status) < 300
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
@@ -193,6 +205,25 @@ def _update_source_name(update: Any) -> str:
     return str(getattr(src, "value", src)).lower()
 
 
+def _has_noninteractive_root() -> bool:
+    """Return True if root commands can run unattended without prompting."""
+    if is_root():
+        return True
+    if not shutil.which("sudo"):
+        return False
+    try:
+        return (
+            subprocess.run(
+                ["sudo", "-n", "true"],
+                capture_output=True,
+                timeout=5,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _prestage_updates(
     has_apt_updates: bool,
     has_flatpak_updates: bool,
@@ -206,17 +237,22 @@ def _prestage_updates(
 
     prestaged: list[str] = []
     errors: list[str] = []
+    skipped_reason: Optional[str] = None
 
     if has_apt_updates:
-        try:
-            res = run_cmd(["apt-get", "dist-upgrade", "-d", "-y"], require_root=True, timeout=300)
-            if res.returncode == 0:
-                prestaged.append("apt")
-            else:
-                detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                errors.append(f"APT pre-stage failed: {detail}")
-        except (OSError, PermissionError, subprocess.SubprocessError) as exc:
-            errors.append(f"APT pre-stage failed: {exc}")
+        if not _has_noninteractive_root():
+            logger.info("Skipping unattended APT pre-stage: non-interactive root unavailable.")
+            skipped_reason = "privilege_required"
+        else:
+            try:
+                res = run_cmd(["apt-get", "dist-upgrade", "-d", "-y"], require_root=True, timeout=300)
+                if res.returncode == 0:
+                    prestaged.append("apt")
+                else:
+                    detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    errors.append(f"APT pre-stage failed: {detail}")
+            except (OSError, PermissionError, subprocess.SubprocessError) as exc:
+                errors.append(f"APT pre-stage failed: {exc}")
 
     if has_flatpak_updates:
         try:
@@ -229,7 +265,7 @@ def _prestage_updates(
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"Flatpak pre-stage failed: {exc}")
 
-    return prestaged, None, errors
+    return prestaged, (skipped_reason if not prestaged else None), errors
 
 
 def run_background_cycle(
