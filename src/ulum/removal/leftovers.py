@@ -169,7 +169,7 @@ def _collect_removal_history_evidence(repo: Repository) -> Dict[str, str]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get("status") != "success" and row.get("exit_code") != 0:
+        if row.get("status") != "success" or row.get("exit_code") not in (0, None):
             continue
         pkg_id = str(row.get("package_id") or "").strip()
         if not pkg_id:

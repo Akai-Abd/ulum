@@ -333,3 +333,71 @@ def test_leftover_scanner_cautious_local_share(temp_db, tmp_path: Path, monkeypa
     assert (local_share / "active-app") not in by_path
     assert (local_share / "icons") not in by_path
     assert (local_share / "fonts") not in by_path
+
+
+def test_leftover_scanner_removal_history_filter_and_mixed_case_generic_dir(temp_db, tmp_path: Path, monkeypatch):
+    repo, _ = temp_db
+    fake_home = tmp_path / "home"
+    local_share = fake_home / ".local" / "share"
+    local_share.mkdir(parents=True)
+
+    repo.save_applications([
+        ApplicationRecord(SourceType.APT, ScopeType.SYSTEM, "active-app", "Active App", "1.0"),
+    ])
+
+    # Cancelled/failed removal with exit_code=0 must NOT be treated as successful evidence
+    repo.record_removal_history(
+        source="apt",
+        package_id="cancelled-app",
+        application_name="Cancelled App",
+        removal_mode="standard",
+        removed_packages=[],
+        removed_paths=[],
+        preserved_paths=[],
+        status="cancelled",
+        exit_code=0,
+        started_at="2026-12-25T00:00:00+00:00",
+        finished_at="2026-12-25T00:00:01+00:00",
+    )
+    # status=success with non-zero exit_code must NOT be treated as successful evidence
+    repo.record_removal_history(
+        source="apt",
+        package_id="failed-nonzero",
+        application_name="Failed Nonzero",
+        removal_mode="standard",
+        removed_packages=[],
+        removed_paths=[],
+        preserved_paths=[],
+        status="success",
+        exit_code=1,
+        started_at="2026-12-25T00:00:00+00:00",
+        finished_at="2026-12-25T00:00:01+00:00",
+    )
+    # Mixed-case protected dir in GENERIC_SYSTEM_DIRS ("JetBrains") must remain protected
+    repo.record_removal_history(
+        source="apt",
+        package_id="jetbrains",
+        application_name="JetBrains",
+        removal_mode="standard",
+        removed_packages=["jetbrains"],
+        removed_paths=[],
+        preserved_paths=[],
+        status="success",
+        exit_code=0,
+        started_at="2026-12-25T00:00:00+00:00",
+        finished_at="2026-12-25T00:00:01+00:00",
+    )
+
+    (local_share / "cancelled-app").mkdir()
+    (local_share / "failed-nonzero").mkdir()
+    (local_share / "JetBrains").mkdir()
+
+    monkeypatch.setattr("ulum.removal.leftovers.get_user_home", lambda: fake_home)
+    monkeypatch.setattr("ulum.removal.safety.get_user_home", lambda: fake_home)
+    monkeypatch.setattr("ulum.removal.leftovers._get_desktop_dirs", lambda h: [])
+
+    candidates = LeftoverScanner(repo).scan_leftovers()
+    flagged = {c.path.name for c in candidates}
+    assert "cancelled-app" not in flagged
+    assert "failed-nonzero" not in flagged
+    assert "JetBrains" not in flagged
