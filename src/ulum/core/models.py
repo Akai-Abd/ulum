@@ -5,6 +5,7 @@ from typing import Optional
 
 class SourceType(str, Enum):
     APT = "apt"
+    DNF = "dnf"
     FLATPAK = "flatpak"
     SNAP = "snap"
     APPIMAGE = "appimage"

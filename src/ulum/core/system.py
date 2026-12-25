@@ -9,6 +9,13 @@ from ulum.utils.process import command_exists
 SUPPORTED_DISTROS = {
     "linuxmint": ["22*"],
     "ubuntu": ["24.04*"],
+    "fedora": ["41*", "42*"],
+}
+
+DISTRO_TIERS = {
+    "linuxmint": "tier1",
+    "ubuntu": "tier1",
+    "fedora": "tier2",
 }
 
 
@@ -52,6 +59,7 @@ def get_system_info(os_release_path: Path = Path("/etc/os-release")) -> SystemIn
 def detect_package_managers() -> Dict[str, bool]:
     return {
         "apt": command_exists("apt-get") and command_exists("dpkg-query"),
+        "dnf": command_exists("dnf5") or command_exists("dnf"),
         "flatpak": command_exists("flatpak"),
         "snap": command_exists("snap"),
         "appimage": True,

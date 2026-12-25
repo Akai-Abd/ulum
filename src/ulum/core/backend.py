@@ -1,6 +1,7 @@
-"""Distribution backend protocol and default Debian/Ubuntu/Mint implementation."""
+"""Distribution backend protocol and distro-specific implementations."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -28,6 +29,27 @@ _DEBIAN_DISTRO_IDS = frozenset({
     "neon",
     "raspbian",
 })
+
+_FEDORA_LOCK_FILES: tuple[Path, ...] = (
+    Path("/var/lib/rpm/.rpm.lock"),
+    Path("/var/cache/dnf/metadata_lock.pid"),
+    Path("/run/dnf/dnf.pid"),
+)
+
+_FEDORA_DISTRO_IDS = frozenset({
+    "fedora",
+})
+
+_VERSIONLOCK_SKIP_PREFIXES = (
+    "#",
+    "updating and loading repositories",
+    "repositories loaded",
+    "last metadata expiration check",
+    "loaded plugins",
+    "package name",
+)
+
+_NEEDS_RESTARTING_PKG_RE = re.compile(r"^\*\s+(\S+)")
 
 
 @runtime_checkable
@@ -120,6 +142,78 @@ class DebianAptBackend:
         return True
 
 
+class FedoraDnfBackend:
+    """Backend for Fedora hosts using DNF5 (preferred on 41+) or DNF4."""
+
+    name: str = "fedora"
+    primary_source: str = "dnf"
+
+    def get_reboot_status(self) -> Dict[str, Any]:
+        """Detect pending reboot requirement via needs-restarting -r."""
+        if command_exists("needs-restarting"):
+            cmd = ["needs-restarting", "-r"]
+        elif command_exists("dnf5"):
+            cmd = ["dnf5", "needs-restarting", "-r"]
+        else:
+            return {"required": False, "packages": []}
+
+        try:
+            res = run_cmd(cmd, env={"LC_ALL": "C.UTF-8"}, timeout=15)
+        except Exception as exc:
+            logger.debug("Failed checking Fedora reboot status via %s: %s", cmd[0], exc)
+            return {"required": False, "packages": []}
+
+        if res.returncode == 0:
+            return {"required": False, "packages": []}
+        if res.returncode != 1:
+            logger.debug("Unexpected exit %d from %s", res.returncode, " ".join(cmd))
+            return {"required": False, "packages": []}
+
+        packages: List[str] = []
+        seen = set()
+        for line in (res.stdout or "").splitlines():
+            match = _NEEDS_RESTARTING_PKG_RE.match(line.strip())
+            if match:
+                pkg = match.group(1)
+                if pkg not in seen:
+                    seen.add(pkg)
+                    packages.append(pkg)
+        return {"required": True, "packages": packages}
+
+    def get_native_holds(self) -> List[str]:
+        """Return packages pinned via dnf/dnf5 versionlock (read-only)."""
+        binary = "dnf5" if command_exists("dnf5") else ("dnf" if command_exists("dnf") else None)
+        if binary is None:
+            return []
+        try:
+            res = run_cmd([binary, "versionlock", "list"], env={"LC_ALL": "C.UTF-8"}, timeout=10)
+            if res.returncode != 0 or not res.stdout:
+                return []
+            holds = set()
+            for raw_line in res.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                lower = line.lower()
+                if any(lower.startswith(prefix) for prefix in _VERSIONLOCK_SKIP_PREFIXES):
+                    continue
+                holds.add(line)
+            return sorted(holds)
+        except Exception as exc:
+            logger.debug("Failed reading %s versionlock holds: %s", binary, exc)
+        return []
+
+    def get_lock_files(self) -> List[Path]:
+        """Return RPM and DNF lock file paths."""
+        return list(_FEDORA_LOCK_FILES)
+
+    def supports_kernel_cleanup(self) -> bool:
+        return False
+
+    def supports_repo_doctor(self) -> bool:
+        return False
+
+
 def detect_backend(distro_id: Optional[str] = None) -> DistroBackend:
     """Resolve the DistroBackend for a distro ID, falling back to DebianAptBackend."""
     if distro_id is None:
@@ -128,6 +222,8 @@ def detect_backend(distro_id: Optional[str] = None) -> DistroBackend:
         distro_id = parse_os_release().get("ID", "")
 
     norm_id = str(distro_id).strip().lower()
+    if norm_id in _FEDORA_DISTRO_IDS:
+        return FedoraDnfBackend()
     if norm_id in _DEBIAN_DISTRO_IDS:
         return DebianAptBackend()
 
