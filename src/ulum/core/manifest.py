@@ -289,40 +289,74 @@ def _collect_secret_values(value: Any, secrets: set[str]) -> None:
             _collect_secret_values(item, secrets)
 
 
+_ENUM_VALUE_PATHS = frozenset({
+    ("os", "distro_id"),
+    ("os", "arch"),
+    ("automation", "cadence"),
+    ("enabled_adapters", "*"),
+    ("packages", "flatpak", "*", "scope"),
+    ("history", "*", "action"),
+    ("history", "*", "source"),
+    ("history", "*", "status"),
+    ("doctor", "overall_status"),
+    ("doctor", "checks", "*", "name"),
+    ("doctor", "checks", "*", "status"),
+})
+_FREE_FORM_KEY_MAP_PATHS = frozenset({
+    ("appimage_sources",),
+})
+
+
+def _matches_enum_path(path: Tuple[str, ...]) -> bool:
+    for pattern in _ENUM_VALUE_PATHS:
+        if len(pattern) != len(path):
+            continue
+        if all(pat == "*" or pat == seg for pat, seg in zip(pattern, path)):
+            return True
+    return False
+
+
 def _build_redactor(
     username: str,
     home_dir: str,
     hostname: str,
     secret_values: set[str],
 ):
-    rules: List[Tuple[re.Pattern[str], str]] = []
+    sensitive_rules: List[Tuple[re.Pattern[str], str]] = []
 
     for secret in sorted(secret_values, key=len, reverse=True):
-        rules.append((re.compile(re.escape(secret)), "<redacted>"))
+        sensitive_rules.append((re.compile(re.escape(secret)), "<redacted>"))
 
     home_clean = home_dir.rstrip("/") if home_dir else ""
     if home_clean and home_clean != "/":
-        rules.append(
+        sensitive_rules.append(
             (re.compile(re.escape(home_clean) + r"(?=/|$|[^A-Za-z0-9._-])"), "~")
         )
 
+    identity_rules: List[Tuple[re.Pattern[str], str]] = []
     if hostname and hostname != "<hostname>":
-        rules.append(
+        identity_rules.append(
             (re.compile(r"(?<![A-Za-z0-9])" + re.escape(hostname) + r"(?![A-Za-z0-9])"), "<hostname>")
         )
 
     if username and username != "<user>":
-        rules.append(
+        identity_rules.append(
             (re.compile(r"(?<![A-Za-z0-9])" + re.escape(username) + r"(?![A-Za-z0-9])"), "<user>")
         )
 
-    def sanitize_str(text: str) -> str:
+    def _apply(text: str, rules: List[Tuple[re.Pattern[str], str]]) -> str:
         result = text
         for pattern, repl in rules:
             result = pattern.sub(repl, result)
         return result
 
-    return sanitize_str
+    def sanitize_sensitive(text: str) -> str:
+        return _apply(text, sensitive_rules)
+
+    def sanitize_all(text: str) -> str:
+        return _apply(_apply(text, sensitive_rules), identity_rules)
+
+    return sanitize_all, sanitize_sensitive
 
 
 def redact_manifest(
@@ -335,27 +369,31 @@ def redact_manifest(
     cloned = copy.deepcopy(manifest)
     secret_values: set[str] = set()
     _collect_secret_values(cloned, secret_values)
-    sanitize_str = _build_redactor(username, home_dir, hostname, secret_values)
+    sanitize_all, sanitize_sensitive = _build_redactor(username, home_dir, hostname, secret_values)
 
-    def _walk(node: Any) -> Any:
+    def _walk(node: Any, path: Tuple[str, ...]) -> Any:
         if isinstance(node, dict):
+            sanitize_keys = path in _FREE_FORM_KEY_MAP_PATHS
             out: Dict[Any, Any] = {}
             for k, v in node.items():
-                new_key = sanitize_str(k) if isinstance(k, str) else k
+                key_str = str(k)
+                new_key = sanitize_all(k) if (sanitize_keys and isinstance(k, str)) else k
                 if isinstance(k, str) and _is_secret_key(k):
                     out[new_key] = None
                 else:
-                    out[new_key] = _walk(v)
+                    out[new_key] = _walk(v, path + (key_str,))
             return out
         if isinstance(node, list):
-            return [_walk(item) for item in node]
+            return [_walk(item, path + ("*",)) for item in node]
         if isinstance(node, tuple):
-            return [_walk(item) for item in node]
+            return [_walk(item, path + ("*",)) for item in node]
         if isinstance(node, str):
-            return sanitize_str(node)
+            if _matches_enum_path(path):
+                return sanitize_sensitive(node)
+            return sanitize_all(node)
         return node
 
-    redacted = _walk(cloned)
+    redacted = _walk(cloned, ())
     host = redacted.get("host")
     if isinstance(host, dict):
         if username:

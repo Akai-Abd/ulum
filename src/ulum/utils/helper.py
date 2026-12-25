@@ -21,6 +21,7 @@ _PKG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_/~-]*\Z")
 _APT_UPGRADE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:_-]*[A-Za-z0-9.+:_]$|^[A-Za-z0-9]$")
 _DNF_PKG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9.+:_-]*\Z")
 _PACMAN_PKG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9@._+-]*\Z")
+_SNAP_NAME_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
 _SNAP_REV_RE = re.compile(r"^\d+$")
 _FWUPD_DEVICE_ID_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[A-Za-z0-9][A-Za-z0-9._-]*)\Z")
 _COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40,64}\Z")
@@ -343,6 +344,32 @@ def _validate_repo_copy(src_str: str, dst_str: str) -> Tuple[bool, str]:
     return (raw is not None), err
 
 
+def _validate_apt_install_tokens(tokens: Sequence[str]) -> Tuple[bool, str]:
+    if not tokens:
+        return False, "At least one package argument is required."
+    for tok in tokens:
+        if (
+            not tok
+            or tok.startswith("-")
+            or tok.endswith(("-", "+", "_"))
+            or ".." in tok
+            or "/" in tok
+            or "~" in tok
+            or not _APT_UPGRADE_PKG_RE.fullmatch(tok)
+        ):
+            return False, f"Invalid apt-install package argument: {tok!r}"
+    return True, ""
+
+
+def _validate_snap_install_name(tokens: Sequence[str]) -> Tuple[bool, str]:
+    if len(tokens) != 1:
+        return False, "snap-install expects exactly one <snap-name>."
+    name = tokens[0]
+    if not name or name.startswith("-") or name.lower().endswith(".snap") or not _SNAP_NAME_RE.fullmatch(name):
+        return False, f"Invalid snap name: {name!r}"
+    return True, ""
+
+
 def _validate_flatpak_install_pair(tokens: Sequence[str]) -> Tuple[bool, str]:
     if len(tokens) != 2:
         return False, "flatpak-system-install expects <remote> <ref>."
@@ -352,7 +379,7 @@ def _validate_flatpak_install_pair(tokens: Sequence[str]) -> Tuple[bool, str]:
     remote, ref = tokens[0], tokens[1]
     if ".." in remote or "/" in remote or ":" in remote:
         return False, f"Invalid flatpak remote: {remote!r}"
-    if ".." in ref or ":" in ref:
+    if ".." in ref or ":" in ref or ref.lower().endswith((".flatpakref", ".flatpak")):
         return False, f"Invalid flatpak ref: {ref!r}"
     return True, ""
 
@@ -581,12 +608,9 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         return ["apt-get", "dist-upgrade", "-d", "-y"], dict(_ENV_SAFE), ""
 
     if action == "apt-install":
-        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        ok, err = _validate_apt_install_tokens(rest)
         if not ok:
             return None, {}, err
-        for tok in rest:
-            if ".." in tok or "/" in tok or tok.endswith("-"):
-                return None, {}, f"Invalid apt-install package argument: {tok!r}"
         return ["apt-get", "install", "-y"] + rest, dict(_ENV_SAFE), ""
 
     if action == "apt-upgrade":
@@ -707,13 +731,9 @@ def resolve_helper_command(argv: Sequence[str]) -> Tuple[Optional[List[str]], di
         return ["snap", "refresh"] + rest, {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "snap-install":
-        if len(rest) != 1:
-            return None, {}, "snap-install expects exactly one <snap-name>."
-        ok, err = _validate_pkg_tokens(rest, require_non_empty=True)
+        ok, err = _validate_snap_install_name(rest)
         if not ok:
             return None, {}, err
-        if ".." in rest[0] or "/" in rest[0]:
-            return None, {}, f"Invalid snap name: {rest[0]!r}"
         return ["snap", "install", rest[0]], {"LC_ALL": "C.UTF-8"}, ""
 
     if action == "snap-remove":
@@ -947,11 +967,9 @@ def map_command_to_helper_args(cmd: Sequence[str]) -> Optional[List[str]]:
 
     if prog == "snap":
         if args and args[0] == "install":
-            rest = args[1:]
-            if len(rest) == 1 and ".." not in rest[0] and "/" not in rest[0]:
-                ok, _ = _validate_pkg_tokens(rest, require_non_empty=True)
-                if ok:
-                    return ["snap-install", rest[0]]
+            ok, _ = _validate_snap_install_name(args[1:])
+            if ok:
+                return ["snap-install", args[1]]
         if args and args[0] == "refresh":
             pkgs = args[1:]
             if all(_PKG_ID_RE.match(p) and not p.startswith("-") for p in pkgs):

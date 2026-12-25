@@ -308,6 +308,82 @@ class TestRedactManifest:
         assert redacted["nested"]["deep_list"][0]["api_token"] is None
         assert "secret-token" not in redacted["nested"]["deep_list"][0]["echo"]
 
+    def test_redact_preserves_schema_keys_and_enum_values_for_common_usernames(self):
+        from ulum.core.manifest import diff_manifest, redact_manifest
+
+        raw = {
+            "schema_version": 1,
+            "os": {
+                "distro_id": "ubuntu",
+                "distro_name": "Ubuntu",
+                "distro_version": "24.04",
+                "kernel": "6.8.0-50-generic",
+                "arch": "x86_64",
+            },
+            "host": {
+                "username": "user",
+                "home_dir": "/home/user",
+                "hostname": "host",
+            },
+            "enabled_adapters": ["apt", "flatpak", "snap", "appimage"],
+            "ignored_leftovers": ["/home/user/.config/old-app"],
+            "automation": {
+                "cadence": "daily",
+                "webhook_url": "https://hooks.example.com/secret",
+            },
+            "packages": {
+                "apt_manual": ["git"],
+                "flatpak": [
+                    {"package_id": "org.gnome.Calculator", "scope": "user", "remote": "flathub"}
+                ],
+                "snap": ["vlc"],
+                "appimage": [],
+            },
+            "history": [
+                {
+                    "timestamp": "2026-12-25T01:00:00+00:00",
+                    "action": "update",
+                    "source": "snap",
+                    "package_id": "vlc",
+                    "status": "success",
+                    "error_summary": "user ran update on host in /home/user/tmp",
+                }
+            ],
+        }
+
+        redacted = redact_manifest(raw, username="user", home_dir="/home/user", hostname="host")
+        assert redacted["host"]["username"] == "<user>"
+        assert redacted["host"]["home_dir"] == "~"
+        assert redacted["host"]["hostname"] == "<hostname>"
+        assert redacted["packages"]["flatpak"][0]["scope"] == "user"
+        assert redacted["ignored_leftovers"] == ["~/.config/old-app"]
+        assert redacted["automation"]["webhook_url"] is None
+        assert redacted["history"][0]["error_summary"] == "<user> ran update on <hostname> in ~/tmp"
+        assert "host" in redacted
+        assert "snap" in redacted["packages"]
+        assert "user" in redacted["packages"]["flatpak"][0]["scope"]
+
+        diff = diff_manifest(redacted, [])
+        assert diff["apt"] == ["git"]
+        assert diff["flatpak"] == [
+            {"package_id": "org.gnome.Calculator", "scope": "user", "remote": "flathub"}
+        ]
+        assert diff["snap"] == ["vlc"]
+
+        # Username matching adapter/source/distro names must not corrupt schema keys or enums
+        snap_user_redacted = redact_manifest(
+            {**raw, "host": {"username": "snap", "home_dir": "/home/snap", "hostname": "ubuntu"}},
+            username="snap",
+            home_dir="/home/snap",
+            hostname="ubuntu",
+        )
+        assert "snap" in snap_user_redacted["packages"]
+        assert snap_user_redacted["enabled_adapters"] == ["apt", "flatpak", "snap", "appimage"]
+        assert snap_user_redacted["os"]["distro_id"] == "ubuntu"
+        assert snap_user_redacted["history"][0]["source"] == "snap"
+        assert snap_user_redacted["host"]["username"] == "<user>"
+        assert snap_user_redacted["host"]["hostname"] == "<hostname>"
+
 
 class TestDiffManifest:
     def test_diff_manifest_returns_only_missing_items(self):
@@ -473,9 +549,20 @@ class TestFormatManifest:
 
 class TestHelperInstallActions:
     def test_apt_install_valid_and_rejections(self):
-        cmd, env, err = resolve_helper_command(["apt-install", "curl", "git", "libssl3:amd64"])
+        cmd, env, err = resolve_helper_command(
+            ["apt-install", "curl", "git", "libssl3:amd64", "libstdc++6", "python3.12"]
+        )
         assert err == ""
-        assert cmd == ["apt-get", "install", "-y", "curl", "git", "libssl3:amd64"]
+        assert cmd == [
+            "apt-get",
+            "install",
+            "-y",
+            "curl",
+            "git",
+            "libssl3:amd64",
+            "libstdc++6",
+            "python3.12",
+        ]
         assert env["DEBIAN_FRONTEND"] == "noninteractive"
 
         for bad in (
@@ -487,6 +574,9 @@ class TestHelperInstallActions:
             ["apt-install", "../evil"],
             ["apt-install", "foo;id"],
             ["apt-install", "curl-"],
+            ["apt-install", "pkg+"],
+            ["apt-install", "pkg_"],
+            ["apt-install", "pkg~1"],
             ["apt-install", "/tmp/evil.deb"],
         ):
             cmd, _, err = resolve_helper_command(bad)
@@ -527,6 +617,8 @@ class TestHelperInstallActions:
             ["flatpak-system-install", "flathub", "org.app;id"],
             ["flatpak-system-install", "flathub", "file:///tmp/evil.flatpakref"],
             ["flatpak-system-install", "flathub", "https://evil.example/app.flatpakref"],
+            ["flatpak-system-install", "flathub", "evil.flatpakref"],
+            ["flatpak-system-install", "flathub", "evil.flatpak"],
             ["flatpak-system-install", "bad:remote", "org.gnome.Calculator"],
             ["flatpak-system-install", "", "org.gnome.Calculator"],
         ):
@@ -549,6 +641,13 @@ class TestHelperInstallActions:
             ["snap-install", "../evil"],
             ["snap-install", "vlc;id"],
             ["snap-install", "foo/bar"],
+            ["snap-install", "evil.snap"],
+            ["snap-install", "bad_name"],
+            ["snap-install", "bad:name"],
+            ["snap-install", "bad+name"],
+            ["snap-install", "bad~name"],
+            ["snap-install", "bad-"],
+            ["snap-install", "BadCase"],
         ):
             cmd, _, err = resolve_helper_command(bad)
             assert cmd is None, f"expected rejection for {bad!r}, got {cmd!r}"
@@ -574,4 +673,8 @@ class TestHelperInstallActions:
             ["flatpak", "install", "--system", "--from", "flathub", "org.gnome.Calculator"]
         ) is None
         assert map_command_to_helper_args(["snap", "install", "vlc"]) == ["snap-install", "vlc"]
+        assert map_command_to_helper_args(["snap", "install", "evil.snap"]) is None
         assert map_command_to_helper_args(["snap", "install", "--classic", "code"]) is None
+        assert map_command_to_helper_args(
+            ["flatpak", "install", "--system", "flathub", "evil.flatpakref"]
+        ) is None
