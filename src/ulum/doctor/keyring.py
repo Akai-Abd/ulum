@@ -158,7 +158,7 @@ def inspect_keyrings(
                 logger.debug("Skipping unreadable or missing keyring: %s", kr_path)
                 continue
             res = run_cmd(
-                ["gpg", "--show-keys", "--with-colons", str(kr_path)],
+                ["gpg", "--batch", "--no-tty", "--show-keys", "--with-colons", "--", str(kr_path)],
                 require_root=False,
                 timeout=15,
                 env={"LC_ALL": "C.UTF-8"},
@@ -224,13 +224,16 @@ def parse_deb822_stanzas(content: str, file_path: Optional[Path] = None) -> List
         if not non_empty:
             continue
 
-        # Detect stanzas previously commented out line-by-line by ULUM.
-        all_ulum_disabled = all(_ULUM_DISABLED_RE.match(ln.strip()) for ln in non_empty)
+        # Detect stanzas previously commented out line-by-line by ULUM (allowing plain # comments).
+        has_ulum_disabled = any(_ULUM_DISABLED_RE.match(ln.strip()) for ln in non_empty)
+        all_ulum_disabled = has_ulum_disabled and all(
+            _ULUM_DISABLED_RE.match(ln.strip()) or ln.strip().startswith("#") for ln in non_empty
+        )
         working_lines: List[str] = []
         if all_ulum_disabled:
             for ln in block_lines:
                 m = _ULUM_DISABLED_RE.match(ln.strip())
-                working_lines.append(m.group(1) if m else "")
+                working_lines.append(m.group(1) if m else ln)
         else:
             working_lines = list(block_lines)
 

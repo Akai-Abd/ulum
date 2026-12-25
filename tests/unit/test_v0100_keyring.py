@@ -47,9 +47,9 @@ def test_inspect_keyrings_flags_expired_and_expiring_soon_only(tmp_path: Path):
     }
 
     def fake_run(cmd, **_kw):
-        assert cmd[:3] == ["gpg", "--show-keys", "--with-colons"]
+        assert cmd[:6] == ["gpg", "--batch", "--no-tty", "--show-keys", "--with-colons", "--"]
         assert _kw.get("require_root", False) is False
-        return subprocess.CompletedProcess(cmd, 0, stdout=outputs[cmd[3]], stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=outputs[cmd[6]], stderr="")
 
     with patch("ulum.doctor.keyring.command_exists", return_value=True), \
          patch("ulum.doctor.keyring.run_cmd", side_effect=fake_run):
@@ -102,7 +102,8 @@ def test_inspect_keyrings_ignores_unreadable_and_missing_and_flags_legacy(tmp_pa
     missing_kr = tmp_path / "does-not-exist.gpg"
 
     def fake_run(cmd, **_kw):
-        if cmd[3] == str(bad_kr):
+        assert cmd[:6] == ["gpg", "--batch", "--no-tty", "--show-keys", "--with-colons", "--"]
+        if cmd[6] == str(bad_kr):
             return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="gpg: no valid OpenPGP data found")
         raise PermissionError("Permission denied")
 
@@ -346,4 +347,42 @@ def test_set_repository_enabled_uses_privileged_copy_when_unwritable(tmp_path: P
 
     assert ok, msg
     assert any(cmd[0] == "cp" and cmd[2] == str(primary) and kw.get("require_root") is True for cmd, kw in copied_cmds)
+
+
+def test_list_repositories_preserves_ulum_disabled_deb822_with_leading_comment(tmp_path: Path, monkeypatch):
+    sources_dir = tmp_path / "sources.list.d"
+    sources_dir.mkdir()
+    primary = tmp_path / "sources.list"
+    deb822 = sources_dir / "vendor.sources"
+    deb822.write_text(
+        "# Vendor repository added by installer\n"
+        "# DISABLED BY ULUM (404 Not Found): Types: deb\n"
+        "# DISABLED BY ULUM (404 Not Found): URIs: https://vendor.example.com/apt\n"
+        "# DISABLED BY ULUM (404 Not Found): Suites: stable\n"
+        "# DISABLED BY ULUM (404 Not Found): Components: main\n",
+        encoding="utf-8",
+    )
+    os_release = tmp_path / "os-release"
+    os_release.write_text('ID=ubuntu\nVERSION_CODENAME=noble\n', encoding="utf-8")
+    db_file = tmp_path / "ulum.db"
+    init_db(db_file).close()
+
+    monkeypatch.setattr(AptRepoDoctor, "PRIMARY_SOURCES", primary)
+    monkeypatch.setattr(AptRepoDoctor, "SOURCES_DIR", sources_dir)
+
+    entries = AptRepoDoctor.list_repositories(db_path=db_file, os_release_path=os_release)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["format"] == "sources"
+    assert entry["uri"] == "https://vendor.example.com/apt"
+    assert entry["suites"] == ["stable"]
+    assert entry["enabled"] is False
+
+    ok, msg = AptRepoDoctor.enable_repository(entry["id"], db_path=db_file, os_release_path=os_release)
+    assert ok, msg
+    updated = deb822.read_text(encoding="utf-8")
+    assert "# Vendor repository added by installer" in updated
+    assert "DISABLED BY ULUM" not in updated
+    assert "URIs: https://vendor.example.com/apt" in updated
+
 
